@@ -49,8 +49,6 @@ const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? "")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const diagnosticToken = process.env.DIAGNOSTIC_TOKEN?.trim() || "";
-
 const server = createBrokerServer({
   store,
   createCustomToken: (uid) => auth.createCustomToken(uid),
@@ -66,15 +64,6 @@ const server = createBrokerServer({
     process.env.RESEND_API_KEY && process.env.EMAIL_FROM ? sendResetEmailViaResend : undefined,
   allowedOrigins,
   resetUrlBase: process.env.PASSWORD_RESET_URL_BASE?.trim() || undefined,
-  diagnostic:
-    diagnosticToken.length >= 24
-      ? {
-          token: diagnosticToken,
-          databaseId,
-          firebaseAdminInitialized: Boolean(app && auth),
-          probeFirestore: () => store.probeConnectivity(),
-        }
-      : undefined,
 });
 
 server.listen(port, "0.0.0.0", () => {

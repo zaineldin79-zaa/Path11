@@ -197,7 +197,6 @@ async function withServer(options, fn) {
     },
     allowedOrigins: options?.allowedOrigins ?? ["https://allowed.path.app"],
     resetUrlBase: "https://path.app/reset",
-    diagnostic: options?.diagnostic,
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const addr = server.address();
@@ -523,103 +522,5 @@ test("Weekly parent report enforces active approved parent link", async () => {
     assert.equal(allowed.status, 200);
     assert.equal((await allowed.json()).report.studentId, "usr_google_1");
   });
-});
-
-test("Diagnostic endpoint is disabled by default, requires strong Bearer token, and reports sanitized status", async () => {
-  const expectedDb = "ai-studio-android-path10-c9ce8a4e-c7d5-4125-9e19-4d1eff160499";
-  const strongToken = "diag_test_token_0123456789_abcdef";
-
-  // Disabled when DIAGNOSTIC_TOKEN is unset
-  await withServer({}, async ({ baseUrl }) => {
-    const r = await fetch(`${baseUrl}/diag/firebase`);
-    assert.equal(r.status, 404);
-  });
-
-  // Disabled when token is too short
-  await withServer(
-    {
-      diagnostic: {
-        token: "too_short",
-        databaseId: expectedDb,
-        firebaseAdminInitialized: true,
-        probeFirestore: async () => {},
-      },
-    },
-    async ({ baseUrl }) => {
-      const r = await fetch(`${baseUrl}/diag/firebase`, {
-        headers: { Authorization: "Bearer too_short" },
-      });
-      assert.equal(r.status, 404);
-    },
-  );
-
-  // Enforces Bearer auth and returns sanitized probe status without leaking secrets/tokens
-  let probeCalls = 0;
-  await withServer(
-    {
-      diagnostic: {
-        token: strongToken,
-        databaseId: expectedDb,
-        firebaseAdminInitialized: true,
-        probeFirestore: async () => {
-          probeCalls += 1;
-        },
-      },
-    },
-    async ({ baseUrl }) => {
-      const noAuth = await fetch(`${baseUrl}/diag/firebase`);
-      assert.equal(noAuth.status, 401);
-      const badAuth = await fetch(`${baseUrl}/diag/firebase`, {
-        headers: { Authorization: "Bearer wrong_token_0123456789_abcdef" },
-      });
-      assert.equal(badAuth.status, 401);
-      assert.equal(probeCalls, 0);
-
-      const okRes = await fetch(`${baseUrl}/diag/firebase`, {
-        headers: { Authorization: `Bearer ${strongToken}` },
-      });
-      assert.equal(okRes.status, 200);
-      const rawText = await okRes.text();
-      assert.equal(rawText.includes(strongToken), false);
-      assert.equal(rawText.includes("custom_tok_"), false);
-      const body = JSON.parse(rawText);
-      assert.equal(body.ok, true);
-      assert.equal(body.firebaseAdminInitialized, true);
-      assert.equal(body.customTokenSigningOk, true);
-      assert.equal(body.firestoreConnected, true);
-      assert.equal(body.databaseId, expectedDb);
-      assert.equal(body.databaseMatchesExpected, true);
-      assert.equal(body.readOnlyProbe, "no_writes_no_user_data");
-      assert.equal(probeCalls, 1);
-    },
-  );
-
-  // Reports sanitized errorCode on Firestore failure with 503
-  await withServer(
-    {
-      diagnostic: {
-        token: strongToken,
-        databaseId: expectedDb,
-        firebaseAdminInitialized: true,
-        probeFirestore: async () => {
-          const err = new Error("secret private key detail must never leak");
-          err.code = "PERMISSION_DENIED";
-          throw err;
-        },
-      },
-    },
-    async ({ baseUrl }) => {
-      const failRes = await fetch(`${baseUrl}/diag/firebase`, {
-        headers: { Authorization: `Bearer ${strongToken}` },
-      });
-      assert.equal(failRes.status, 503);
-      const rawText = await failRes.text();
-      assert.equal(rawText.includes("secret private key"), false);
-      const body = JSON.parse(rawText);
-      assert.equal(body.ok, false);
-      assert.equal(body.firestoreConnected, false);
-      assert.equal(body.firestoreErrorCode, "PERMISSION_DENIED");
-    },
-  );
 });
 
