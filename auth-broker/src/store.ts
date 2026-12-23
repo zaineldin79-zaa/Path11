@@ -732,4 +732,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
       },
     };
   }
+
+  /** Strictly read-only probe against a non-user sentinel doc. Creates/modifies/deletes nothing. */
+  async probeConnectivity(): Promise<void> {
+    await this.db.collection("_diagnostics").doc("connectivity_probe").get();
+  }
 }

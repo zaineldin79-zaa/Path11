@@ -18,7 +18,10 @@ android {
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "PATH_RENDER_API_BASE", "\"https://path8.onrender.com\"")
-        val authBrokerUrl = (project.findProperty("PATH_AUTH_BROKER_BASE") as? String)?.trim().orEmpty()
+        val authBrokerUrl = (project.findProperty("PATH_AUTH_BROKER_BASE") as? String)
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: "https://path11-npen.onrender.com"
         buildConfigField("String", "PATH_AUTH_BROKER_BASE", "\"${authBrokerUrl.replace("\"", "\\\"")}\"")
     }
 

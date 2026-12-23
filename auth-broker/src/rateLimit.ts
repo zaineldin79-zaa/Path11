@@ -13,6 +13,7 @@ export const AUTH_RATE_LIMITS: Record<string, RateLimitRule> = {
   "volt-action": { maxRequests: 40, windowMs: 15 * 60 * 1000 },
   "scoring-award": { maxRequests: 60, windowMs: 15 * 60 * 1000 },
   "parent-weekly-report": { maxRequests: 20, windowMs: 15 * 60 * 1000 },
+  diagnostic: { maxRequests: 10, windowMs: 15 * 60 * 1000 },
 };
 
 export interface RateLimitResult {

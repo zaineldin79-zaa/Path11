@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import http from "node:http";
 import { URL } from "node:url";
 import {
@@ -16,6 +17,13 @@ import {
 import { SlidingWindowRateLimiter } from "./rateLimit.ts";
 import { generateUid, type AuthBrokerStore } from "./types.ts";
 
+export interface DiagnosticConfig {
+  token: string;
+  databaseId: string;
+  firebaseAdminInitialized: boolean;
+  probeFirestore: () => Promise<void>;
+}
+
 export interface BrokerDependencies {
   store: AuthBrokerStore;
   createCustomToken: (uid: string) => Promise<string>;
@@ -23,6 +31,29 @@ export interface BrokerDependencies {
   sendResetEmail?: (params: { to: string; username: string; resetUrl: string }) => Promise<boolean>;
   allowedOrigins?: string[];
   resetUrlBase?: string;
+  diagnostic?: DiagnosticConfig;
+}
+
+const EXPECTED_DATABASE_ID = "ai-studio-android-path10-c9ce8a4e-c7d5-4125-9e19-4d1eff160499";
+const MIN_DIAGNOSTIC_TOKEN_LENGTH = 24;
+
+function constantTimeTokenMatch(provided: string, expected: string): boolean {
+  const a = crypto.createHash("sha256").update(provided, "utf8").digest();
+  const b = crypto.createHash("sha256").update(expected, "utf8").digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+function sanitizeErrorCode(err: unknown): string {
+  if (err && typeof err === "object") {
+    const rec = err as { code?: unknown; name?: unknown };
+    if (typeof rec.code === "string" || typeof rec.code === "number") {
+      return String(rec.code).replace(/[^a-zA-Z0-9_/-]/g, "").slice(0, 64) || "UNKNOWN";
+    }
+    if (typeof rec.name === "string") {
+      return rec.name.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 64) || "UNKNOWN";
+    }
+  }
+  return "UNKNOWN";
 }
 
 const MAX_BODY_BYTES = 16 * 1024;
@@ -111,6 +142,72 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
     try {
       if (req.method === "GET" && path === "/health") {
         sendJson(res, 200, { ok: true, service: "path-auth-broker" }, corsHeaders);
+        return;
+      }
+
+      // Temporary, fail-closed diagnostic endpoint. Disabled (404) unless DIAGNOSTIC_TOKEN (>=24 chars) is set.
+      // Strictly read-only: performs zero writes, reads no user data, and returns no secrets or tokens.
+      if (req.method === "GET" && path === "/diag/firebase") {
+        const diag = deps.diagnostic;
+        if (!diag || diag.token.length < MIN_DIAGNOSTIC_TOKEN_LENGTH) {
+          sendJson(res, 404, { error: "Not found" }, corsHeaders);
+          return;
+        }
+        const rl = limiter.check("diagnostic", clientKey);
+        if (!rl.allowed) {
+          sendJson(res, 429, { error: "Too many requests. Please try again later." }, {
+            ...corsHeaders,
+            "Retry-After": String(rl.retryAfterSeconds),
+          });
+          return;
+        }
+        const authHeader = req.headers.authorization;
+        const provided =
+          typeof authHeader === "string" && authHeader.startsWith("Bearer ")
+            ? authHeader.slice(7).trim()
+            : "";
+        if (!provided || !constantTimeTokenMatch(provided, diag.token)) {
+          sendJson(res, 401, { error: "Unauthorized" }, corsHeaders);
+          return;
+        }
+
+        const startMs = Date.now();
+        let customTokenSigningOk = false;
+        let authErrorCode: string | null = null;
+        try {
+          const probeToken = await deps.createCustomToken("diag_probe_only");
+          customTokenSigningOk = typeof probeToken === "string" && probeToken.length > 0;
+        } catch (err) {
+          authErrorCode = sanitizeErrorCode(err);
+        }
+
+        let firestoreConnected = false;
+        let firestoreErrorCode: string | null = null;
+        try {
+          await diag.probeFirestore();
+          firestoreConnected = true;
+        } catch (err) {
+          firestoreErrorCode = sanitizeErrorCode(err);
+        }
+
+        const ok = diag.firebaseAdminInitialized && customTokenSigningOk && firestoreConnected;
+        sendJson(
+          res,
+          ok ? 200 : 503,
+          {
+            ok,
+            firebaseAdminInitialized: diag.firebaseAdminInitialized,
+            customTokenSigningOk,
+            firestoreConnected,
+            databaseId: diag.databaseId,
+            databaseMatchesExpected: diag.databaseId === EXPECTED_DATABASE_ID,
+            readOnlyProbe: "no_writes_no_user_data",
+            latencyMs: Date.now() - startMs,
+            ...(authErrorCode ? { authErrorCode } : {}),
+            ...(firestoreErrorCode ? { firestoreErrorCode } : {}),
+          },
+          corsHeaders,
+        );
         return;
       }
 

@@ -72,12 +72,8 @@ class DefaultPathRepository(
                 return when (val bRes = brokerClient.login(cleanUser, password)) {
                     is PathResult.Success -> completeBrokerSignIn(bRes.value)
                     is PathResult.Error -> {
-                        if (bRes.isOffline) {
-                            val existing = _snapshot.value.currentUser
-                            if (existing != null && existing.username.equals(cleanUser, ignoreCase = true)) {
-                                PathResult.Success(existing)
-                            } else bRes
-                        } else bRes
+                        if (bRes.isOffline) _isOnline.value = false
+                        bRes
                     }
                 }
             }
@@ -261,7 +257,9 @@ class DefaultPathRepository(
             val bundle = tokenStore?.read()
             val accessToken = bundle?.accessToken ?: _snapshot.value.sessionToken
             val refreshToken = bundle?.refreshToken
-            remote.logout(accessToken, refreshToken)
+            if (!accessToken.isNullOrBlank() || !refreshToken.isNullOrBlank()) {
+                remote.logout(accessToken, refreshToken)
+            }
             tokenStore?.clear()
             GoogleCredentialHelper.signOutAll(appContext)
             mutate { snap ->

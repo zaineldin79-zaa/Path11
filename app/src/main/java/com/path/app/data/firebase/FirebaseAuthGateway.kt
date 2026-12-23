@@ -31,7 +31,17 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.json.JSONObject
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
 import java.util.concurrent.TimeUnit
 
 private const val AUTH_TAG = "PathAuth"
@@ -229,11 +239,14 @@ object GoogleCredentialHelper {
 class PathAuthBrokerClient(
     private val baseUrl: String = BuildConfig.PATH_AUTH_BROKER_BASE.trim().trimEnd('/'),
     private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build(),
 ) {
+    val configuredBaseUrl: String
+        get() = baseUrl
+
     val isConfigured: Boolean
         get() = baseUrl.startsWith("https://") || baseUrl.startsWith("http://127.0.0.1") || baseUrl.startsWith("http://10.0.2.2")
 
@@ -249,7 +262,7 @@ class PathAuthBrokerClient(
                 isOffline = true,
             )
         }
-        val payload = JSONObject().apply {
+        val payload = buildJsonObject {
             put("username", username)
             put("password", password)
             put("fullName", fullName)
@@ -268,7 +281,7 @@ class PathAuthBrokerClient(
                 isOffline = true,
             )
         }
-        val payload = JSONObject().apply {
+        val payload = buildJsonObject {
             put("username", username)
             put("password", password)
         }
@@ -287,7 +300,7 @@ class PathAuthBrokerClient(
                 isOffline = true,
             )
         }
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("username", username)
             put("password", password)
             if (!recoveryEmail.isNullOrBlank()) put("recoveryEmail", recoveryEmail)
@@ -303,13 +316,16 @@ class PathAuthBrokerClient(
                 if (resp.isSuccessful) {
                     PathResult.Success("Username & password linked. You can now sign in with either method.")
                 } else {
-                    PathResult.Error(json.optString("error").ifBlank { "Could not link password." })
+                    PathResult.Error(
+                        httpErrorMessage(resp.code, json, "Could not link password."),
+                        isOffline = resp.code >= 500,
+                    )
                 }
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        } catch (_: Exception) {
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
         }
     }
 
@@ -320,7 +336,7 @@ class PathAuthBrokerClient(
                 isOffline = true,
             )
         }
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("emailOrUsername", emailOrUsername)
         }.toString().toRequestBody(JSON_MEDIA_TYPE)
         val req = Request.Builder()
@@ -332,18 +348,21 @@ class PathAuthBrokerClient(
                 val json = parseJson(resp.body?.string().orEmpty())
                 if (resp.isSuccessful) {
                     PathResult.Success(
-                        json.optString("message").ifBlank {
+                        json.stringOpt("message").ifBlank {
                             "If that account has a recovery email configured, reset instructions have been sent."
                         }
                     )
                 } else {
-                    PathResult.Error(json.optString("error").ifBlank { "Password reset request failed." })
+                    PathResult.Error(
+                        httpErrorMessage(resp.code, json, "Password reset request failed."),
+                        isOffline = resp.code >= 500,
+                    )
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
         }
     }
 
@@ -354,7 +373,7 @@ class PathAuthBrokerClient(
         if (!isConfigured) {
             return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
         }
-        val body = JSONObject().apply { put("actionType", actionType.take(64)) }
+        val body = buildJsonObject { put("actionType", actionType.take(64)) }
             .toString().toRequestBody(JSON_MEDIA_TYPE)
         val req = Request.Builder()
             .url("$baseUrl/api/volt/consume-action")
@@ -367,21 +386,21 @@ class PathAuthBrokerClient(
                 if (resp.isSuccessful) {
                     PathResult.Success(
                         VoltActionConsumePayload(
-                            allowed = json.optBoolean("allowed", true),
-                            date = json.optString("date"),
-                            countUsed = json.optInt("countUsed", 0),
-                            limit = json.optInt("limit", 10),
+                            allowed = json.boolOpt("allowed", true),
+                            date = json.stringOpt("date"),
+                            countUsed = json.intOpt("countUsed", 0),
+                            limit = json.intOpt("limit", 10),
                         )
                     )
                 } else {
-                    val msg = json.optString("error").ifBlank { "Daily VOLT action limit reached." }
-                    PathResult.Error(msg)
+                    val msg = httpErrorMessage(resp.code, json, "Daily VOLT action limit reached.")
+                    PathResult.Error(msg, isOffline = resp.code >= 500)
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
         }
     }
 
@@ -396,7 +415,7 @@ class PathAuthBrokerClient(
         if (!isConfigured) {
             return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
         }
-        val body = JSONObject().apply {
+        val body = buildJsonObject {
             put("sourceType", sourceType)
             put("sourceId", sourceId)
             put("classroomId", classroomId)
@@ -414,23 +433,26 @@ class PathAuthBrokerClient(
                 if (resp.isSuccessful) {
                     PathResult.Success(
                         VerifiedAwardPayload(
-                            studentId = json.optString("studentId"),
-                            basePoints = json.optDouble("basePoints", 0.0),
-                            bonusPoints = json.optDouble("bonusPoints", 0.0),
-                            finalPoints = json.optDouble("finalPoints", 0.0),
-                            newTotal = json.optDouble("newTotal", 0.0),
-                            rank = json.optInt("rank", 1),
-                            alreadyAwarded = json.optBoolean("alreadyAwarded", false),
+                            studentId = json.stringOpt("studentId"),
+                            basePoints = json.doubleOpt("basePoints", 0.0),
+                            bonusPoints = json.doubleOpt("bonusPoints", 0.0),
+                            finalPoints = json.doubleOpt("finalPoints", 0.0),
+                            newTotal = json.doubleOpt("newTotal", 0.0),
+                            rank = json.intOpt("rank", 1),
+                            alreadyAwarded = json.boolOpt("alreadyAwarded", false),
                         )
                     )
                 } else {
-                    PathResult.Error(json.optString("error").ifBlank { "Could not award points." })
+                    PathResult.Error(
+                        httpErrorMessage(resp.code, json, "Could not award points."),
+                        isOffline = resp.code >= 500,
+                    )
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
         }
     }
 
@@ -441,7 +463,7 @@ class PathAuthBrokerClient(
         if (!isConfigured) {
             return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
         }
-        val body = JSONObject().apply { put("studentId", studentId) }
+        val body = buildJsonObject { put("studentId", studentId) }
             .toString().toRequestBody(JSON_MEDIA_TYPE)
         val req = Request.Builder()
             .url("$baseUrl/api/parent/weekly-report")
@@ -452,32 +474,36 @@ class PathAuthBrokerClient(
             client.newCall(req).execute().use { resp ->
                 val json = parseJson(resp.body?.string().orEmpty())
                 if (resp.isSuccessful) {
-                    val r = json.optJSONObject("report") ?: return@use PathResult.Error("Invalid report response.")
+                    val r = runCatching { json["report"]?.jsonObject }.getOrNull()
+                        ?: return@use PathResult.Error("Invalid report response.")
                     PathResult.Success(
                         com.path.app.domain.model.ParentWeeklyReportRecord(
-                            id = r.optString("id"),
-                            studentId = r.optString("studentId"),
-                            weekStartDate = r.optString("weekStartDate"),
-                            weekEndDate = r.optString("weekEndDate"),
-                            totalFocusMinutes = r.optInt("totalFocusMinutes", 0),
-                            requiredCompletionPercent = r.optDouble("requiredCompletionPercent", 0.0),
-                            averageMarkPercent = r.optDouble("averageMarkPercent", 0.0),
-                            lowMarkCount = r.optInt("lowMarkCount", 0),
-                            summaryText = r.optString("summaryText"),
+                            id = r.stringOpt("id"),
+                            studentId = r.stringOpt("studentId"),
+                            weekStartDate = r.stringOpt("weekStartDate"),
+                            weekEndDate = r.stringOpt("weekEndDate"),
+                            totalFocusMinutes = r.intOpt("totalFocusMinutes", 0),
+                            requiredCompletionPercent = r.doubleOpt("requiredCompletionPercent", 0.0),
+                            averageMarkPercent = r.doubleOpt("averageMarkPercent", 0.0),
+                            lowMarkCount = r.intOpt("lowMarkCount", 0),
+                            summaryText = r.stringOpt("summaryText"),
                         )
                     )
                 } else {
-                    PathResult.Error(json.optString("error").ifBlank { "Could not generate weekly report." })
+                    PathResult.Error(
+                        httpErrorMessage(resp.code, json, "Could not generate weekly report."),
+                        isOffline = resp.code >= 500,
+                    )
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
         }
     }
 
-    private fun postAuth(path: String, payload: JSONObject): PathResult<BrokerAuthPayload> {
+    private fun postAuth(path: String, payload: JsonObject): PathResult<BrokerAuthPayload> {
         val req = Request.Builder()
             .url("$baseUrl$path")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -486,29 +512,29 @@ class PathAuthBrokerClient(
             client.newCall(req).execute().use { resp ->
                 val json = parseJson(resp.body?.string().orEmpty())
                 if (!resp.isSuccessful) {
-                    val msg = json.optString("error").ifBlank { "Authentication failed." }
-                    return PathResult.Error(msg)
+                    return PathResult.Error(
+                        httpErrorMessage(resp.code, json, "Authentication failed."),
+                        isOffline = resp.code >= 500,
+                    )
                 }
-                val customToken = json.optString("customToken")
-                val userObj = json.optJSONObject("user")
+                val customToken = json.stringOpt("customToken")
+                val userObj = runCatching { json["user"]?.jsonObject }.getOrNull()
                 if (customToken.isBlank() || userObj == null) {
                     return PathResult.Error("Invalid response from Auth Broker.")
                 }
-                val providersJson = userObj.optJSONArray("authProviders")
-                val providers = buildList {
-                    if (providersJson != null) {
-                        for (i in 0 until providersJson.length()) {
-                            add(providersJson.optString(i))
-                        }
-                    }
-                }
+                val providers = runCatching {
+                    userObj["authProviders"]?.jsonArray?.mapNotNull {
+                        (it as? JsonPrimitive)?.contentOrNull
+                    }.orEmpty()
+                }.getOrDefault(emptyList())
+                val username = userObj.stringOpt("username")
                 PathResult.Success(
                     BrokerAuthPayload(
                         customToken = customToken,
-                        uid = userObj.optString("id"),
-                        username = userObj.optString("username"),
-                        fullName = userObj.optString("fullName").ifBlank { userObj.optString("username") },
-                        recoveryEmail = userObj.optString("recoveryEmail"),
+                        uid = userObj.stringOpt("id"),
+                        username = username,
+                        fullName = userObj.stringOpt("fullName").ifBlank { username },
+                        recoveryEmail = userObj.stringOpt("recoveryEmail"),
                         authProviders = providers,
                     )
                 )
@@ -516,14 +542,39 @@ class PathAuthBrokerClient(
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
         }
     }
 
-    private fun parseJson(raw: String): JSONObject =
-        runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    private fun httpErrorMessage(code: Int, json: JsonObject, fallback: String): String {
+        val serverMsg = json.stringOpt("error").trim()
+        if (serverMsg.isNotEmpty()) return serverMsg
+        return if (code >= 500) {
+            "The PATH Auth Broker is temporarily unavailable (HTTP $code). Please try again in a moment."
+        } else {
+            fallback
+        }
+    }
+
+    private fun parseJson(raw: String): JsonObject =
+        runCatching { JSON_PARSER.parseToJsonElement(raw).jsonObject }.getOrDefault(JsonObject(emptyMap()))
+
+    private fun JsonObject.stringOpt(key: String): String =
+        (this[key] as? JsonPrimitive)?.contentOrNull.orEmpty()
+
+    private fun JsonObject.boolOpt(key: String, default: Boolean): Boolean =
+        (this[key] as? JsonPrimitive)?.booleanOrNull ?: default
+
+    private fun JsonObject.intOpt(key: String, default: Int): Int =
+        (this[key] as? JsonPrimitive)?.intOrNull ?: default
+
+    private fun JsonObject.doubleOpt(key: String, default: Double): Double =
+        (this[key] as? JsonPrimitive)?.doubleOrNull ?: default
 
     companion object {
+        private val JSON_PARSER = Json { ignoreUnknownKeys = true }
+        private const val CONNECTION_ERROR_MESSAGE =
+            "Could not reach the PATH Auth Broker. Check your connection and try again."
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }
