@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="PATH official glowing app icon">
+  <defs>
+    <clipPath id="path-clip-sq">
+      <rect width="1024" height="1024" />
+    </clipPath>
+    <radialGradient id="path-bg-aura" cx="54%" cy="50%" r="48%">
+      <stop offset="0%" stop-color="#FFD600" stop-opacity="0.16" />
+      <stop offset="55%" stop-color="#FFAA00" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="path-bolt-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFF038" />
+      <stop offset="55%" stop-color="#FFD600" />
+      <stop offset="100%" stop-color="#FFB400" />
+    </linearGradient>
+    <linearGradient id="path-p-gold" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#FFF040" />
+      <stop offset="40%" stop-color="#FFD600" />
+      <stop offset="100%" stop-color="#FFAE00" />
+    </linearGradient>
+    <filter id="path-electric-glow" x="-25%" y="-25%" width="150%" height="150%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceGraphic" stdDeviation="9" result="g-tight" />
+      <feGaussianBlur in="SourceGraphic" stdDeviation="24" result="g-wide" />
+      <feColorMatrix
+        in="g-wide"
+        type="matrix"
+        values="1 0 0 0 0  0 0.85 0 0 0  0 0 0 0 0  0 0 0 0.55 0"
+        result="g-wide-tint"
+      />
+      <feMerge>
+        <feMergeNode in="g-wide-tint" />
+        <feMergeNode in="g-tight" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#path-clip-sq)">
+    <rect width="1024" height="1024" fill="#000000" />
+    <rect width="1024" height="1024" fill="url(#path-bg-aura)" />
+
+    <g filter="url(#path-electric-glow)">
+      <path
+        d="M 360 302 L 762 62 L 584 288 L 712 288 L 698 302 Z"
+        fill="url(#path-bolt-gold)"
+      />
+      <path
+        d="M 326 320 L 732 320 C 844 320 888 370 880 436 C 874 508 812 572 722 572 L 536 572 L 500 666 L 622 666 L 260 918 L 440 486 L 694 486 C 740 486 760 468 760 444 C 760 416 738 402 694 402 L 436 402 L 356 612 L 192 674 Z"
+        fill="url(#path-p-gold)"
+      />
+    </g>
+  </g>
+</svg>

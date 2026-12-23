@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="1024"
+    android:viewportHeight="1024">
+    <group
+        android:scaleX="0.62"
+        android:scaleY="0.62"
+        android:pivotX="512"
+        android:pivotY="512">
+        <!-- Soft outer yellow glow halo -->
+        <path
+            android:pathData="M 360 302 L 762 62 L 584 288 L 712 288 L 698 302 Z"
+            android:fillColor="#26FFD600"
+            android:strokeColor="#33FFD600"
+            android:strokeWidth="26"
+            android:strokeLineJoin="round" />
+        <path
+            android:pathData="M 326 320 L 732 320 C 844 320 888 370 880 436 C 874 508 812 572 722 572 L 536 572 L 500 666 L 622 666 L 260 918 L 440 486 L 694 486 C 740 486 760 468 760 444 C 760 416 738 402 694 402 L 436 402 L 356 612 L 192 674 Z"
+            android:fillColor="#26FFD600"
+            android:strokeColor="#33FFD600"
+            android:strokeWidth="26"
+            android:strokeLineJoin="round" />
+        <!-- Exact PATH top lightning fin -->
+        <path android:pathData="M 360 302 L 762 62 L 584 288 L 712 288 L 698 302 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="360"
+                    android:startY="62"
+                    android:endX="762"
+                    android:endY="302">
+                    <item android:color="#FFFFF038" android:offset="0.0" />
+                    <item android:color="#FFFFD600" android:offset="0.55" />
+                    <item android:color="#FFFFB400" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <!-- Exact PATH lightning P mark -->
+        <path android:pathData="M 326 320 L 732 320 C 844 320 888 370 880 436 C 874 508 812 572 722 572 L 536 572 L 500 666 L 622 666 L 260 918 L 440 486 L 694 486 C 740 486 760 468 760 444 C 760 416 738 402 694 402 L 436 402 L 356 612 L 192 674 Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="280"
+                    android:startY="320"
+                    android:endX="780"
+                    android:endY="918">
+                    <item android:color="#FFFFF040" android:offset="0.0" />
+                    <item android:color="#FFFFD600" android:offset="0.4" />
+                    <item android:color="#FFFFAE00" android:offset="1.0" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+</vector>

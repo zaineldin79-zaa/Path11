@@ -1,0 +1,561 @@
+package com.path.app.data.firebase
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.util.Log
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.auth
+import com.path.app.BuildConfig
+import com.path.app.R
+import com.path.app.domain.model.UserProfile
+import com.path.app.domain.repository.PathResult
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+private const val AUTH_TAG = "PathAuth"
+
+tailrec fun Context?.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+sealed interface GoogleTokenResult {
+    data class Success(val idToken: String) : GoogleTokenResult
+    data object Cancelled : GoogleTokenResult
+    data class Error(val message: String) : GoogleTokenResult
+}
+
+data class BrokerAuthPayload(
+    val customToken: String,
+    val uid: String,
+    val username: String,
+    val fullName: String,
+    val recoveryEmail: String,
+    val authProviders: List<String>,
+)
+
+data class VoltActionConsumePayload(
+    val allowed: Boolean,
+    val date: String,
+    val countUsed: Int,
+    val limit: Int,
+)
+
+data class VerifiedAwardPayload(
+    val studentId: String,
+    val basePoints: Double,
+    val bonusPoints: Double,
+    val finalPoints: Double,
+    val newTotal: Double,
+    val rank: Int,
+    val alreadyAwarded: Boolean,
+)
+
+/**
+ * Handles Jetpack Credential Manager Google Sign-In, safe account linking,
+ * Firebase Custom Token sign-in, and NonCancellable teardown.
+ * Never calls signInAnonymously() or signInWithEmailAndPassword().
+ */
+object GoogleCredentialHelper {
+
+    suspend fun requestInteractiveGoogleIdToken(context: Context): GoogleTokenResult {
+        val activity = context.findActivity()
+            ?: return GoogleTokenResult.Error("Unable to launch Google Sign-In without an Activity context.")
+        val clientId = try {
+            context.getString(R.string.default_web_client_id)
+        } catch (_: Exception) {
+            return GoogleTokenResult.Error("Google Sign-In configuration is missing (default_web_client_id).")
+        }
+
+        val credentialManager = CredentialManager.create(context)
+        val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+        // Strictly one credential option per request for responsive API 36 bottom sheet.
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(signInOption)
+            .build()
+
+        return try {
+            val credential = credentialManager.getCredential(activity, request).credential
+            if (credential is CustomCredential && credential.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                val idToken = GoogleIdTokenCredential.createFrom(credential.data).idToken
+                GoogleTokenResult.Success(idToken)
+            } else {
+                GoogleTokenResult.Error("Unexpected credential type returned by Google Sign-In.")
+            }
+        } catch (e: GetCredentialCancellationException) {
+            Log.w(AUTH_TAG, "Google Sign-In cancelled or dismissed: ${e.message}", e)
+            GoogleTokenResult.Cancelled
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AUTH_TAG, "Google Sign-In failed", e)
+            GoogleTokenResult.Error(e.localizedMessage ?: "Google Sign-In failed. Please try again.")
+        }
+    }
+
+    suspend fun attemptSilentGoogleIdToken(context: Context): String? {
+        if (runCatching { Firebase.auth.currentUser }.getOrNull() != null) return null
+        val activity = context.findActivity() ?: return null
+        val clientId = runCatching { context.getString(R.string.default_web_client_id) }.getOrNull() ?: return null
+        val credentialManager = CredentialManager.create(context)
+        val googleIdOption = GetGoogleIdOption.Builder()
+            .setFilterByAuthorizedAccounts(true)
+            .setServerClientId(clientId)
+            .setAutoSelectEnabled(true)
+            .build()
+        val request = GetCredentialRequest.Builder()
+            .addCredentialOption(googleIdOption)
+            .build()
+        return try {
+            val cred = credentialManager.getCredential(activity, request).credential
+            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                GoogleIdTokenCredential.createFrom(cred.data).idToken
+            } else null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    suspend fun signInFirebaseWithGoogleIdToken(idToken: String): PathResult<FirebaseUser> {
+        return try {
+            val authResult = Firebase.auth
+                .signInWithCredential(GoogleAuthProvider.getCredential(idToken, null))
+                .await()
+            val user = authResult.user
+                ?: return PathResult.Error("Google Sign-In succeeded but returned no Firebase user.")
+            PathResult.Success(user)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AUTH_TAG, "Firebase Google credential sign-in failed", e)
+            PathResult.Error(e.localizedMessage ?: "Could not complete Google Sign-In.")
+        }
+    }
+
+    suspend fun signInFirebaseWithCustomToken(customToken: String): PathResult<FirebaseUser> {
+        return try {
+            val authResult = Firebase.auth.signInWithCustomToken(customToken).await()
+            val user = authResult.user
+                ?: return PathResult.Error("Authentication succeeded but returned no Firebase user.")
+            PathResult.Success(user)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AUTH_TAG, "Firebase custom token sign-in failed", e)
+            PathResult.Error(e.localizedMessage ?: "Could not finish signing in. Please try again.")
+        }
+    }
+
+    suspend fun linkGoogleCredentialToCurrentUser(idToken: String): PathResult<String> {
+        val current = runCatching { Firebase.auth.currentUser }.getOrNull()
+            ?: return PathResult.Error("Sign in first before linking a Google account.")
+        return try {
+            current.linkWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
+            PathResult.Success("Google account linked. You can now sign in with either method.")
+        } catch (e: FirebaseAuthUserCollisionException) {
+            PathResult.Error("That Google account is already linked to a different PATH account.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(AUTH_TAG, "Google account linking failed", e)
+            PathResult.Error(e.localizedMessage ?: "Could not link Google account.")
+        }
+    }
+
+    suspend fun currentIdToken(): String? = try {
+        Firebase.auth.currentUser?.getIdToken(false)?.await()?.token
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    fun currentProviders(): List<String> = runCatching {
+        Firebase.auth.currentUser?.providerData?.map { it.providerId }.orEmpty()
+    }.getOrDefault(emptyList())
+
+    fun currentUid(): String? = runCatching {
+        Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    suspend fun signOutAll(context: Context?) {
+        withContext(NonCancellable) {
+            if (context != null) {
+                try {
+                    CredentialManager.create(context).clearCredentialState(ClearCredentialStateRequest())
+                } catch (e: Exception) {
+                    runCatching { Log.w(AUTH_TAG, "Failed to clear credential state: ${e.message}") }
+                }
+            }
+            try {
+                Firebase.auth.signOut()
+            } catch (e: Exception) {
+                runCatching { Log.w(AUTH_TAG, "Firebase signOut failed: ${e.message}") }
+            }
+        }
+    }
+}
+
+/**
+ * Lightweight HTTPS client for the free external Node.js/TypeScript Auth Broker.
+ * Never hardcodes credentials, never logs passwords or tokens, and fails cleanly
+ * when PATH_AUTH_BROKER_BASE is not yet configured.
+ */
+class PathAuthBrokerClient(
+    private val baseUrl: String = BuildConfig.PATH_AUTH_BROKER_BASE.trim().trimEnd('/'),
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build(),
+) {
+    val isConfigured: Boolean
+        get() = baseUrl.startsWith("https://") || baseUrl.startsWith("http://127.0.0.1") || baseUrl.startsWith("http://10.0.2.2")
+
+    suspend fun register(
+        username: String,
+        password: String,
+        fullName: String,
+        recoveryEmail: String?,
+    ): PathResult<BrokerAuthPayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error(
+                "Auth Broker URL is not configured yet. Deploy auth-broker/ or use Continue with Google.",
+                isOffline = true,
+            )
+        }
+        val payload = JSONObject().apply {
+            put("username", username)
+            put("password", password)
+            put("fullName", fullName)
+            if (!recoveryEmail.isNullOrBlank()) put("recoveryEmail", recoveryEmail)
+        }
+        postAuth("/auth/register", payload)
+    }
+
+    suspend fun login(
+        username: String,
+        password: String,
+    ): PathResult<BrokerAuthPayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error(
+                "Auth Broker URL is not configured yet. Deploy auth-broker/ or use Continue with Google.",
+                isOffline = true,
+            )
+        }
+        val payload = JSONObject().apply {
+            put("username", username)
+            put("password", password)
+        }
+        postAuth("/auth/login", payload)
+    }
+
+    suspend fun setPasswordForCurrentUser(
+        firebaseIdToken: String,
+        username: String,
+        password: String,
+        recoveryEmail: String?,
+    ): PathResult<String> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error(
+                "Auth Broker URL is not configured yet. Deploy auth-broker/ first.",
+                isOffline = true,
+            )
+        }
+        val body = JSONObject().apply {
+            put("username", username)
+            put("password", password)
+            if (!recoveryEmail.isNullOrBlank()) put("recoveryEmail", recoveryEmail)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/auth/set-password")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    PathResult.Success("Username & password linked. You can now sign in with either method.")
+                } else {
+                    PathResult.Error(json.optString("error").ifBlank { "Could not link password." })
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        }
+    }
+
+    suspend fun requestPasswordReset(emailOrUsername: String): PathResult<String> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error(
+                "Auth Broker URL is not configured yet. Deploy auth-broker/ first.",
+                isOffline = true,
+            )
+        }
+        val body = JSONObject().apply {
+            put("emailOrUsername", emailOrUsername)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/auth/forgot-password")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    PathResult.Success(
+                        json.optString("message").ifBlank {
+                            "If that account has a recovery email configured, reset instructions have been sent."
+                        }
+                    )
+                } else {
+                    PathResult.Error(json.optString("error").ifBlank { "Password reset request failed." })
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        }
+    }
+
+    suspend fun consumeVoltAction(
+        firebaseIdToken: String,
+        actionType: String,
+    ): PathResult<VoltActionConsumePayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val body = JSONObject().apply { put("actionType", actionType.take(64)) }
+            .toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/api/volt/consume-action")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    PathResult.Success(
+                        VoltActionConsumePayload(
+                            allowed = json.optBoolean("allowed", true),
+                            date = json.optString("date"),
+                            countUsed = json.optInt("countUsed", 0),
+                            limit = json.optInt("limit", 10),
+                        )
+                    )
+                } else {
+                    val msg = json.optString("error").ifBlank { "Daily VOLT action limit reached." }
+                    PathResult.Error(msg)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        }
+    }
+
+    suspend fun awardVerifiedPoints(
+        firebaseIdToken: String,
+        sourceType: String,
+        sourceId: String,
+        classroomId: String,
+        studentId: String? = null,
+        title: String? = null,
+    ): PathResult<VerifiedAwardPayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val body = JSONObject().apply {
+            put("sourceType", sourceType)
+            put("sourceId", sourceId)
+            put("classroomId", classroomId)
+            if (!studentId.isNullOrBlank()) put("studentId", studentId)
+            if (!title.isNullOrBlank()) put("title", title.take(200))
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/api/scoring/award")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    PathResult.Success(
+                        VerifiedAwardPayload(
+                            studentId = json.optString("studentId"),
+                            basePoints = json.optDouble("basePoints", 0.0),
+                            bonusPoints = json.optDouble("bonusPoints", 0.0),
+                            finalPoints = json.optDouble("finalPoints", 0.0),
+                            newTotal = json.optDouble("newTotal", 0.0),
+                            rank = json.optInt("rank", 1),
+                            alreadyAwarded = json.optBoolean("alreadyAwarded", false),
+                        )
+                    )
+                } else {
+                    PathResult.Error(json.optString("error").ifBlank { "Could not award points." })
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        }
+    }
+
+    suspend fun generateWeeklyParentReport(
+        firebaseIdToken: String,
+        studentId: String,
+    ): PathResult<com.path.app.domain.model.ParentWeeklyReportRecord> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val body = JSONObject().apply { put("studentId", studentId) }
+            .toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/api/parent/weekly-report")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    val r = json.optJSONObject("report") ?: return@use PathResult.Error("Invalid report response.")
+                    PathResult.Success(
+                        com.path.app.domain.model.ParentWeeklyReportRecord(
+                            id = r.optString("id"),
+                            studentId = r.optString("studentId"),
+                            weekStartDate = r.optString("weekStartDate"),
+                            weekEndDate = r.optString("weekEndDate"),
+                            totalFocusMinutes = r.optInt("totalFocusMinutes", 0),
+                            requiredCompletionPercent = r.optDouble("requiredCompletionPercent", 0.0),
+                            averageMarkPercent = r.optDouble("averageMarkPercent", 0.0),
+                            lowMarkCount = r.optInt("lowMarkCount", 0),
+                            summaryText = r.optString("summaryText"),
+                        )
+                    )
+                } else {
+                    PathResult.Error(json.optString("error").ifBlank { "Could not generate weekly report." })
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        }
+    }
+
+    private fun postAuth(path: String, payload: JSONObject): PathResult<BrokerAuthPayload> {
+        val req = Request.Builder()
+            .url("$baseUrl$path")
+            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (!resp.isSuccessful) {
+                    val msg = json.optString("error").ifBlank { "Authentication failed." }
+                    return PathResult.Error(msg)
+                }
+                val customToken = json.optString("customToken")
+                val userObj = json.optJSONObject("user")
+                if (customToken.isBlank() || userObj == null) {
+                    return PathResult.Error("Invalid response from Auth Broker.")
+                }
+                val providersJson = userObj.optJSONArray("authProviders")
+                val providers = buildList {
+                    if (providersJson != null) {
+                        for (i in 0 until providersJson.length()) {
+                            add(providersJson.optString(i))
+                        }
+                    }
+                }
+                PathResult.Success(
+                    BrokerAuthPayload(
+                        customToken = customToken,
+                        uid = userObj.optString("id"),
+                        username = userObj.optString("username"),
+                        fullName = userObj.optString("fullName").ifBlank { userObj.optString("username") },
+                        recoveryEmail = userObj.optString("recoveryEmail"),
+                        authProviders = providers,
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            PathResult.Error("Could not reach Auth Broker. Check your connection.", isOffline = true)
+        }
+    }
+
+    private fun parseJson(raw: String): JSONObject =
+        runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+
+    companion object {
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+    }
+}
+
+fun buildGoogleUserProfile(
+    firebaseUser: FirebaseUser,
+    existing: UserProfile? = null,
+): UserProfile {
+    val sanitizedBase = (firebaseUser.displayName ?: firebaseUser.email?.substringBefore('@') ?: "student")
+        .replace(Regex("[^a-zA-Z0-9]"), "")
+        .lowercase()
+        .take(20)
+        .let { if (it.length < 3) "user${firebaseUser.uid.take(6).lowercase()}" else it }
+
+    return UserProfile(
+        id = firebaseUser.uid,
+        username = existing?.username?.takeIf { it.isNotBlank() } ?: sanitizedBase,
+        email = existing?.email?.takeIf { it.isNotBlank() } ?: firebaseUser.email.orEmpty(),
+        fullName = existing?.fullName?.takeIf { it.isNotBlank() }
+            ?: firebaseUser.displayName.orEmpty().ifBlank { sanitizedBase },
+        role = existing?.role,
+        language = existing?.language,
+        goals = existing?.goals.orEmpty(),
+        discoverySource = existing?.discoverySource,
+        screenTimeGuessMinutes = existing?.screenTimeGuessMinutes,
+        actualDailyScreenMinutes = existing?.actualDailyScreenMinutes,
+        screenTimePermissionStatus = existing?.screenTimePermissionStatus,
+        screenTimePeriod = existing?.screenTimePeriod,
+        avatarDataUrl = existing?.avatarDataUrl ?: firebaseUser.photoUrl?.toString(),
+        personalizationStep = existing?.personalizationStep,
+        onboardingCompleted = existing?.onboardingCompleted ?: false,
+        pathPoints = existing?.pathPoints ?: 0.0,
+        streakDays = existing?.streakDays ?: 0,
+    )
+}

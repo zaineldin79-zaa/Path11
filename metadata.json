@@ -1,0 +1,6 @@
+{
+  "name": "PATH",
+  "description": "Official visual identity, wordmark, colour palette, and app icon for PATH — Your time. Your goals. Your direction.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

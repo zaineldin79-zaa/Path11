@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: path-auth-broker
+    runtime: node
+    plan: free
+    rootDir: auth-broker
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: FIRESTORE_DATABASE_ID
+        value: ai-studio-android-path10-c9ce8a4e-c7d5-4125-9e19-4d1eff160499
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: CORS_ALLOWED_ORIGINS
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: PASSWORD_RESET_URL_BASE
+        sync: false

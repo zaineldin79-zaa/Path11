@@ -1,0 +1,707 @@
+package com.path.app.data.remote
+
+import com.path.app.BuildConfig
+import com.path.app.data.local.MobileTokenBundle
+import com.path.app.domain.model.*
+import com.path.app.domain.repository.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+sealed interface RemoteAuthResponse {
+    data class Authenticated(
+        val user: UserProfile,
+        val token: String?,
+        val refreshToken: String? = null,
+        val tokenBundle: MobileTokenBundle? = null,
+    ) : RemoteAuthResponse
+    data class Rejected(val message: String, val statusCode: Int? = null) : RemoteAuthResponse
+    data class Unreachable(val reason: String) : RemoteAuthResponse
+}
+
+sealed interface MobileRefreshResponse {
+    data class Refreshed(val user: UserProfile, val tokens: MobileTokenBundle) : MobileRefreshResponse
+    data class Revoked(val message: String) : MobileRefreshResponse
+    data class Unreachable(val reason: String) : MobileRefreshResponse
+}
+
+/**
+ * HTTPS gateway targeting the existing Render backend (https://path8.onrender.com)
+ * using exact routes verified from server route files:
+ * - P1 Lazy Dual-Verify login via /api/auth/mobile/login (fallback /api/auth/login)
+ * - Registration via /api/auth/mobile/register (fallback /api/auth/register)
+ * - Token refresh/logout, password reset, VOLT chat, SmartMark analysis & files, sync ping.
+ * Never requests, caches, or exposes legacy password hashes or salts.
+ */
+class RenderPathGateway(
+    private val baseUrl: String = BuildConfig.PATH_RENDER_API_BASE.trimEnd('/'),
+) : CloudSyncAdapter, VoltAiEngine, SmartMarkAiEngine {
+
+    private val json = Json { ignoreUnknownKeys = true }
+    private val mediaJson = "application/json; charset=utf-8".toMediaType()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(7, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    override val backendName: String = "Render ($baseUrl)"
+    override val providerName: String = "Render Backend AI Gateway"
+    override val isConfigured: Boolean = baseUrl.startsWith("https://")
+
+    override suspend fun ping(): Boolean = healthCheck()
+
+    suspend fun healthCheck(): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder().url("$baseUrl/api/health").get().build()
+            client.newCall(req).execute().use { it.isSuccessful }
+        }.getOrDefault(false)
+    }
+
+    suspend fun checkUsernameAvailable(username: String): PathResult<Boolean> = withContext(Dispatchers.IO) {
+        runCatching {
+            val encoded = URLEncoder.encode(username.trim(), "UTF-8")
+            val req = Request.Builder().url("$baseUrl/api/auth/check-username?username=$encoded").get().build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use PathResult.Error("Could not check username availability.")
+                val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                PathResult.Success(obj["available"]?.jsonPrimitive?.booleanOrNull == true)
+            }
+        }.getOrElse { PathResult.Error("Render backend unreachable.", isOffline = true) }
+    }
+
+    suspend fun login(username: String, password: String, deviceId: String = "android"): RemoteAuthResponse =
+        withContext(Dispatchers.IO) {
+            val mobilePayload = buildJsonObject {
+                put("username", username.trim())
+                put("password", password)
+                put("deviceId", deviceId)
+                put("platform", "android")
+            }.toString()
+            val primary = postAuth("$baseUrl/api/auth/mobile/login", mobilePayload)
+            if (primary is RemoteAuthResponse.Rejected && primary.message.contains("Cannot POST", ignoreCase = true)) {
+                val webPayload = buildJsonObject {
+                    put("username", username.trim())
+                    put("password", password)
+                }.toString()
+                return@withContext postAuth("$baseUrl/api/auth/login", webPayload)
+            }
+            primary
+        }
+
+    suspend fun signup(
+        username: String,
+        email: String?,
+        fullName: String,
+        password: String,
+        deviceId: String = "android",
+    ): RemoteAuthResponse = withContext(Dispatchers.IO) {
+        val mobilePayload = buildSignupPayload(
+            username = username,
+            recoveryEmail = email,
+            fullName = fullName,
+            password = password,
+            deviceId = deviceId,
+            includeDeviceFields = true,
+        )
+        val primary = postAuth("$baseUrl/api/auth/mobile/register", mobilePayload)
+        if (primary is RemoteAuthResponse.Rejected && primary.message.contains("Cannot POST", ignoreCase = true)) {
+            val webPayload = buildSignupPayload(
+                username = username,
+                recoveryEmail = email,
+                fullName = fullName,
+                password = password,
+                deviceId = deviceId,
+                includeDeviceFields = false,
+            )
+            return@withContext postAuth("$baseUrl/api/auth/register", webPayload)
+        }
+        primary
+    }
+
+    internal fun buildSignupPayload(
+        username: String,
+        recoveryEmail: String?,
+        fullName: String,
+        password: String,
+        deviceId: String = "android",
+        includeDeviceFields: Boolean = true,
+    ): String = buildJsonObject {
+        val cleanUser = username.trim()
+        val cleanEmail = recoveryEmail?.trim().orEmpty()
+        val cleanName = fullName.trim()
+        put("username", cleanUser)
+        // Single-field native registration: mirror password into confirmPassword so
+        // server/mobileAuth.ts and server.ts do not reject with "Passwords do not match."
+        put("password", password)
+        put("confirmPassword", password)
+        if (cleanName.isNotEmpty()) {
+            put("fullName", cleanName)
+            put("displayName", cleanName)
+        }
+        // recoveryEmail is strictly optional — only transmit when non-blank
+        if (cleanEmail.isNotEmpty()) {
+            put("recoveryEmail", cleanEmail)
+        }
+        if (includeDeviceFields) {
+            put("deviceId", deviceId)
+            put("deviceLabel", "Android (PATH)")
+            put("platform", "android")
+        }
+    }.toString()
+
+    suspend fun refreshMobileSession(
+        refreshToken: String,
+        deviceLabel: String = "Android (PATH)",
+    ): MobileRefreshResponse = withContext(Dispatchers.IO) {
+        if (refreshToken.isBlank()) {
+            return@withContext MobileRefreshResponse.Revoked("Your session has expired. Please sign in again.")
+        }
+        runCatching {
+            val payload = buildJsonObject {
+                put("refreshToken", refreshToken)
+                put("deviceLabel", deviceLabel)
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/api/auth/mobile/refresh")
+                .post(payload.toRequestBody(mediaJson))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                when {
+                    resp.isSuccessful -> {
+                        val obj = json.parseToJsonElement(body).jsonObject
+                        val userObj = obj["user"]?.jsonObject
+                            ?: return@use MobileRefreshResponse.Revoked("Invalid session refresh response.")
+                        val bundle = parseTokenBundle(obj)
+                            ?: return@use MobileRefreshResponse.Revoked("Session refresh returned incomplete credentials.")
+                        MobileRefreshResponse.Refreshed(parsePublicUser(userObj), bundle)
+                    }
+                    resp.code == 401 || resp.code == 403 -> {
+                        MobileRefreshResponse.Revoked(
+                            sanitizeAuthMessage(extractError(body, "Your session has expired. Please sign in again."), refreshToken)
+                        )
+                    }
+                    else -> {
+                        MobileRefreshResponse.Unreachable("Session refresh temporarily unavailable (HTTP ${resp.code}).")
+                    }
+                }
+            }
+        }.getOrElse {
+            MobileRefreshResponse.Unreachable("Unable to reach server to refresh session.")
+        }
+    }
+
+    suspend fun logout(sessionToken: String?, refreshToken: String? = null) = withContext(Dispatchers.IO) {
+        if (sessionToken.isNullOrBlank() && refreshToken.isNullOrBlank()) return@withContext
+        runCatching {
+            val payload = buildJsonObject {
+                if (!refreshToken.isNullOrBlank()) {
+                    put("refreshToken", refreshToken)
+                }
+            }.toString()
+            val builder = Request.Builder()
+                .url("$baseUrl/api/auth/mobile/logout")
+                .post(payload.toRequestBody(mediaJson))
+            if (!sessionToken.isNullOrBlank()) {
+                builder.header("Authorization", "Bearer $sessionToken")
+            }
+            client.newCall(builder.build()).execute().close()
+        }
+    }
+
+    suspend fun fetchCurrentUser(sessionToken: String): RemoteAuthResponse = withContext(Dispatchers.IO) {
+        if (sessionToken.isBlank()) return@withContext RemoteAuthResponse.Rejected("Missing session token.", statusCode = 401)
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/auth/me")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@use RemoteAuthResponse.Rejected(
+                        message = sanitizeAuthMessage(extractError(body, "Session expired or invalid."), sessionToken),
+                        statusCode = resp.code,
+                    )
+                }
+                val obj = json.parseToJsonElement(body).jsonObject
+                val userEl = obj["user"]
+                val userObj = userEl?.takeUnless { it is JsonNull }?.jsonObject
+                    ?: return@use RemoteAuthResponse.Rejected("No authenticated user returned.", statusCode = resp.code)
+                RemoteAuthResponse.Authenticated(parsePublicUser(userObj), sessionToken)
+            }
+        }.getOrElse {
+            RemoteAuthResponse.Unreachable("Render backend unreachable.")
+        }
+    }
+
+    suspend fun updateOnboardingLanguage(sessionToken: String, language: AppLanguage): RemoteAuthResponse =
+        patchAccount(
+            path = "/api/account/personalization/language",
+            sessionToken = sessionToken,
+            payload = buildJsonObject { put("language", language.name.lowercase()) }.toString(),
+        )
+
+    suspend fun updateUserRole(sessionToken: String, role: UserRole): RemoteAuthResponse =
+        patchAccount(
+            path = "/api/account/user-type",
+            sessionToken = sessionToken,
+            payload = buildJsonObject { put("userType", role.name.lowercase()) }.toString(),
+        )
+
+    suspend fun updateGoals(sessionToken: String, goals: List<String>): RemoteAuthResponse {
+        val validGoals = goals.map { it.trim() }.filter { it in VALID_GOAL_IDS }.distinct()
+        if (validGoals.isEmpty()) {
+            return RemoteAuthResponse.Rejected("Please select at least one valid goal.")
+        }
+        return patchAccount(
+            path = "/api/account/personalization/goals",
+            sessionToken = sessionToken,
+            payload = buildJsonObject {
+                putJsonArray("goals") { validGoals.forEach { add(it) } }
+            }.toString(),
+        )
+    }
+
+    suspend fun updateDiscoverySource(sessionToken: String, source: String): RemoteAuthResponse =
+        patchAccount(
+            path = "/api/account/personalization/discovery-source",
+            sessionToken = sessionToken,
+            payload = buildJsonObject {
+                put("discoverySource", toServerDiscoverySource(source))
+            }.toString(),
+        )
+
+    suspend fun updateScreenTimeEstimate(sessionToken: String, guessMinutes: Int): RemoteAuthResponse =
+        patchAccount(
+            path = "/api/account/personalization/estimate",
+            sessionToken = sessionToken,
+            payload = buildJsonObject {
+                put("estimatedScreenTimeMinutes", normalizeScreenTimeEstimate(guessMinutes))
+            }.toString(),
+        )
+
+    suspend fun updateScreenTimeResult(
+        sessionToken: String,
+        permissionStatus: String?,
+        actualMinutes: Int?,
+        period: String?,
+        complete: Boolean,
+    ): RemoteAuthResponse {
+        val normalizedStatus = normalizePermissionStatus(permissionStatus, actualMinutes)
+        return patchAccount(
+            path = "/api/account/personalization/screen-time",
+            sessionToken = sessionToken,
+            payload = buildJsonObject {
+                put("permissionStatus", normalizedStatus)
+                put("complete", complete)
+                if (normalizedStatus == "granted" && actualMinutes != null) {
+                    put("actualScreenTimeMinutes", actualMinutes.coerceIn(0, 1440))
+                    put("period", period?.trim().takeUnless { it.isNullOrEmpty() }?.take(64) ?: "Previous 7 days")
+                }
+            }.toString(),
+        )
+    }
+
+    suspend fun requestPasswordReset(emailOrUsername: String): PathResult<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                put("identifier", emailOrUsername.trim())
+                put("email", emailOrUsername.trim())
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/api/auth/forgot-password")
+                .post(payload.toRequestBody(mediaJson))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    PathResult.Success("Password reset request sent to the Render backend.")
+                } else {
+                    val err = extractError(resp.body?.string().orEmpty(), "Could not start password reset.")
+                    PathResult.Error(err)
+                }
+            }
+        }.getOrElse {
+            PathResult.Error("Render backend unreachable. Connect to the internet to send a password reset email.", isOffline = true)
+        }
+    }
+
+    override suspend fun pushMutation(receipt: OfflineSyncReceipt, sessionToken: String?): PathResult<String> =
+        withContext(Dispatchers.IO) {
+            if (sessionToken.isNullOrBlank()) {
+                return@withContext PathResult.Error("Sign in online to synchronize pending changes.", isOffline = true)
+            }
+            if (!healthCheck()) {
+                return@withContext PathResult.Error("Render backend unreachable.", isOffline = true)
+            }
+            PathResult.Success("Backend reachable for ${receipt.entityType}:${receipt.action}")
+        }
+
+    override suspend fun pullSnapshotHint(sessionToken: String?): PathResult<Int> = withContext(Dispatchers.IO) {
+        if (sessionToken.isNullOrBlank()) return@withContext PathResult.Error("Not signed in online.", isOffline = true)
+        runCatching {
+            val req = Request.Builder()
+                .url("$baseUrl/api/notifications/unread-count")
+                .header("Authorization", "Bearer $sessionToken")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use PathResult.Error("Session expired or unauthorized.")
+                val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                val count = obj["unreadCount"]?.jsonPrimitive?.intOrNull ?: obj["count"]?.jsonPrimitive?.intOrNull ?: 0
+                PathResult.Success(count)
+            }
+        }.getOrElse { PathResult.Error("Render backend unreachable.", isOffline = true) }
+    }
+
+    override suspend fun generateReply(request: VoltAiRequest, sessionToken: String?): AiOutcome<VoltAiReply> =
+        withContext(Dispatchers.IO) {
+            if (sessionToken.isNullOrBlank()) {
+                return@withContext AiOutcome.Unavailable(
+                    "Sign in online (Render backend) or enable Firebase AI Logic (Spark) for live VOLT AI replies."
+                )
+            }
+            val start = System.currentTimeMillis()
+            runCatching {
+                val payload = buildJsonObject {
+                    put("message", request.userMessage)
+                    put("language", request.language.name.lowercase())
+                    request.attachment?.let { att ->
+                        put("attachmentName", att.fileName)
+                        put("attachmentText", request.attachmentText.orEmpty().take(PathConstants.MAX_EXTRACTED_TEXT_CHARS))
+                    }
+                }.toString()
+                val req = Request.Builder()
+                    .url("$baseUrl/api/volt/chat")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .post(payload.toRequestBody(mediaJson))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val err = extractError(body, "VOLT backend returned HTTP ${resp.code}.")
+                        return@use if (resp.code == 503 || resp.code == 502) {
+                            AiOutcome.Unavailable(err)
+                        } else {
+                            AiOutcome.Error(err)
+                        }
+                    }
+                    val obj = json.parseToJsonElement(body).jsonObject
+                    val replyText = obj["reply"]?.jsonPrimitive?.contentOrNull
+                        ?: obj["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                        ?: obj["content"]?.jsonPrimitive?.contentOrNull
+                        ?: return@use AiOutcome.Error("Empty reply from VOLT backend.")
+                    val pendingObj = obj["pendingAction"]?.jsonObject
+                    val pending = pendingObj?.let { p ->
+                        VoltPendingAction(
+                            id = p["id"]?.jsonPrimitive?.contentOrNull ?: "vact_srv",
+                            actionType = p["actionType"]?.jsonPrimitive?.contentOrNull ?: "create_task",
+                            summary = p["summary"]?.jsonPrimitive?.contentOrNull ?: "Apply suggested change",
+                            paramsJson = p["paramsJson"]?.jsonPrimitive?.contentOrNull ?: "{}",
+                        )
+                    }
+                    AiOutcome.Success(
+                        data = VoltAiReply(
+                            text = replyText,
+                            mood = if (pending != null) VoltMood.EXCITED else VoltMood.RESPONDING,
+                            pendingAction = pending,
+                            latencyMs = System.currentTimeMillis() - start,
+                        ),
+                        modelId = obj["model"]?.jsonPrimitive?.contentOrNull ?: request.preferredModelId,
+                        provider = "render",
+                    )
+                }
+            }.getOrElse { ex ->
+                AiOutcome.Unavailable("Render backend unreachable (${ex.message ?: "timeout"}). Live AI requires Render or Firebase Spark.")
+            }
+        }
+
+    override suspend fun evaluateSubmission(
+        request: SmartMarkAiRequest,
+        sessionToken: String?,
+    ): AiOutcome<SmartMarkAiDraft> = withContext(Dispatchers.IO) {
+        if (sessionToken.isNullOrBlank()) {
+            return@withContext AiOutcome.Unavailable(
+                "Sign in online to run SmartMark AI grading on Render, or accept Firebase Spark for Firebase AI Logic."
+            )
+        }
+        val start = System.currentTimeMillis()
+        runCatching {
+            val payload = buildJsonObject {
+                put("studentId", request.submission.studentId)
+                put("submissionId", request.submission.id)
+                put("extractedText", request.extractedSubmissionText.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS))
+                put("language", request.language.name.lowercase())
+            }.toString()
+            val req = Request.Builder()
+                .url("$baseUrl/api/smartmark/assignments/${request.assignment.id}/submit")
+                .header("Authorization", "Bearer $sessionToken")
+                .post(payload.toRequestBody(mediaJson))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val err = extractError(body, "SmartMark backend returned HTTP ${resp.code}.")
+                    return@use if (resp.code == 503 || resp.code == 502) AiOutcome.Unavailable(err) else AiOutcome.Error(err)
+                }
+                val obj = json.parseToJsonElement(body).jsonObject
+                val resultsArr = obj["questionResults"]?.jsonArray ?: JsonArray(emptyList())
+                val qResults = resultsArr.mapNotNull { el ->
+                    val q = el.jsonObject
+                    SmartMarkQuestionResult(
+                        questionId = q["questionId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null,
+                        studentAnswer = q["studentAnswer"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        aiSuggestedMarks = q["aiSuggestedMarks"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                        finalMarks = q["finalMarks"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                        maxMarks = q["maxMarks"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                        feedback = q["feedback"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    )
+                }
+                val total = obj["aiTotalMarks"]?.jsonPrimitive?.doubleOrNull ?: qResults.sumOf { it.aiSuggestedMarks }
+                AiOutcome.Success(
+                    data = SmartMarkAiDraft(
+                        questionResults = qResults,
+                        totalSuggestedMarks = total,
+                        teacherSummaryNote = obj["teacherNote"]?.jsonPrimitive?.contentOrNull ?: "AI draft ready for teacher review.",
+                        latencyMs = System.currentTimeMillis() - start,
+                    ),
+                    modelId = obj["model"]?.jsonPrimitive?.contentOrNull ?: request.preferredModelId,
+                    provider = "render",
+                )
+            }
+        }.getOrElse { ex ->
+            AiOutcome.Unavailable("SmartMark AI backend unreachable (${ex.message ?: "timeout"}). No fake grade was generated.")
+        }
+    }
+
+    suspend fun fetchWeeklyParentReport(sessionToken: String?): PathResult<ParentWeeklyReportRecord> =
+        withContext(Dispatchers.IO) {
+            if (sessionToken.isNullOrBlank()) return@withContext PathResult.Error("Offline — showing local weekly report.", isOffline = true)
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl/api/parent/reports/weekly")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use PathResult.Error("Weekly report endpoint returned HTTP ${resp.code}.")
+                    val obj = json.parseToJsonElement(resp.body?.string().orEmpty()).jsonObject
+                    val report = ParentWeeklyReportRecord(
+                        id = obj["id"]?.jsonPrimitive?.contentOrNull ?: "pwr_remote",
+                        studentId = obj["studentId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        weekStartDate = obj["weekStartDate"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        weekEndDate = obj["weekEndDate"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        totalFocusMinutes = obj["totalFocusMinutes"]?.jsonPrimitive?.intOrNull ?: 0,
+                        requiredCompletionPercent = obj["requiredCompletionPercent"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                        averageMarkPercent = obj["averageMarkPercent"]?.jsonPrimitive?.doubleOrNull ?: 0.0,
+                        lowMarkCount = obj["lowMarkCount"]?.jsonPrimitive?.intOrNull ?: 0,
+                        summaryText = obj["summaryText"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                    )
+                    PathResult.Success(report)
+                }
+            }.getOrElse { PathResult.Error("Render backend unreachable.", isOffline = true) }
+        }
+
+    fun smartMarkFileUrl(fileId: String): String = "$baseUrl/api/smartmark/files/$fileId/download"
+
+    private fun postAuth(url: String, payload: String): RemoteAuthResponse = runCatching {
+        val req = Request.Builder()
+            .url(url)
+            .post(payload.toRequestBody(mediaJson))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            if (resp.isSuccessful) {
+                val obj = json.parseToJsonElement(body).jsonObject
+                val userObj = obj["user"]?.jsonObject ?: return@use RemoteAuthResponse.Rejected("Invalid server response.", statusCode = resp.code)
+                val bundle = parseTokenBundle(obj)
+                RemoteAuthResponse.Authenticated(
+                    user = parsePublicUser(userObj),
+                    token = bundle?.accessToken,
+                    refreshToken = bundle?.refreshToken,
+                    tokenBundle = bundle,
+                )
+            } else {
+                val err = extractError(body, "Invalid username or password.")
+                RemoteAuthResponse.Rejected(err, statusCode = resp.code)
+            }
+        }
+    }.getOrElse {
+        RemoteAuthResponse.Unreachable("Render backend unreachable.")
+    }
+
+    internal fun parseTokenBundle(obj: JsonObject): MobileTokenBundle? {
+        val accessToken = obj["accessToken"]?.jsonPrimitive?.contentOrNull
+            ?: obj["token"]?.jsonPrimitive?.contentOrNull
+            ?: return null
+        if (accessToken.isBlank()) return null
+        return MobileTokenBundle(
+            tokenType = obj["tokenType"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Bearer",
+            accessToken = accessToken,
+            accessExpiresAt = obj["accessExpiresAt"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            refreshToken = obj["refreshToken"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            refreshExpiresAt = obj["refreshExpiresAt"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            familyExpiresAt = obj["familyExpiresAt"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    private fun sanitizeAuthMessage(message: String, secret: String?): String =
+        if (!secret.isNullOrBlank() && message.contains(secret)) {
+            message.replace(secret, "[redacted]")
+        } else {
+            message
+        }
+
+    private fun extractError(body: String, fallback: String): String = runCatching {
+        val obj = json.parseToJsonElement(body).jsonObject
+        obj["error"]?.jsonPrimitive?.contentOrNull ?: obj["message"]?.jsonPrimitive?.contentOrNull ?: fallback
+    }.getOrDefault(fallback)
+
+    private suspend fun patchAccount(path: String, sessionToken: String, payload: String): RemoteAuthResponse =
+        withContext(Dispatchers.IO) {
+            if (sessionToken.isBlank()) return@withContext RemoteAuthResponse.Rejected("Missing session token.", statusCode = 401)
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl$path")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .patch(payload.toRequestBody(mediaJson))
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        val obj = json.parseToJsonElement(body).jsonObject
+                        val userObj = obj["user"]?.jsonObject
+                            ?: return@use RemoteAuthResponse.Rejected("Invalid server response.", statusCode = resp.code)
+                        RemoteAuthResponse.Authenticated(parsePublicUser(userObj), sessionToken)
+                    } else {
+                        RemoteAuthResponse.Rejected(
+                            message = sanitizeAuthMessage(extractError(body, "Account update failed (HTTP ${resp.code})."), sessionToken),
+                            statusCode = resp.code,
+                        )
+                    }
+                }
+            }.getOrElse {
+                RemoteAuthResponse.Unreachable("Render backend unreachable.")
+            }
+        }
+
+    internal fun parsePublicUser(obj: JsonObject): UserProfile {
+        val role = when (obj["userType"]?.jsonPrimitive?.contentOrNull ?: obj["role"]?.jsonPrimitive?.contentOrNull) {
+            "teacher" -> UserRole.TEACHER
+            "parent" -> UserRole.PARENT
+            "student" -> UserRole.STUDENT
+            else -> null
+        }
+        val lang = when (obj["language"]?.jsonPrimitive?.contentOrNull) {
+            "ar" -> AppLanguage.AR
+            "fr" -> AppLanguage.FR
+            "en" -> AppLanguage.EN
+            else -> null
+        }
+        val step = obj["personalizationStep"]?.jsonPrimitive?.contentOrNull
+        val goals = obj["personalGoals"]?.jsonArray
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        val discovery = fromServerDiscoverySource(obj["discoverySource"]?.jsonPrimitive?.contentOrNull)
+        val estimate = obj["estimatedScreenTimeMinutes"]?.jsonPrimitive?.intOrNull
+        val actual = obj["actualScreenTimeMinutes"]?.jsonPrimitive?.intOrNull
+        val permStatus = obj["screenTimePermissionStatus"]?.jsonPrimitive?.contentOrNull
+        val period = obj["screenTimePeriod"]?.jsonPrimitive?.contentOrNull
+        val score = obj["score"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        val avatarUrl = obj["avatarUrl"]?.jsonPrimitive?.contentOrNull
+        val completed = when {
+            step != null -> step == "complete"
+            else -> obj["onboardingCompleted"]?.jsonPrimitive?.booleanOrNull == true
+        }
+        return UserProfile(
+            id = obj["id"]?.jsonPrimitive?.contentOrNull ?: "usr_remote",
+            username = obj["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            email = obj["recoveryEmail"]?.jsonPrimitive?.contentOrNull
+                ?: obj["email"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            fullName = obj["displayName"]?.jsonPrimitive?.contentOrNull
+                ?: obj["fullName"]?.jsonPrimitive?.contentOrNull
+                ?: obj["username"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            role = role,
+            language = lang,
+            goals = goals,
+            discoverySource = discovery,
+            screenTimeGuessMinutes = estimate,
+            actualDailyScreenMinutes = actual,
+            screenTimePermissionStatus = permStatus,
+            screenTimePeriod = period,
+            avatarDataUrl = avatarUrl,
+            personalizationStep = step,
+            onboardingCompleted = completed,
+            pathPoints = score,
+        )
+    }
+
+    companion object {
+        internal val VALID_GOAL_IDS = setOf(
+            "reduce_scrolling",
+            "study_teaching_productivity",
+            "focus_concentration",
+            "better_habits",
+            "time_management",
+            "all",
+        )
+
+        private val SERVER_DISCOVERY_SOURCE_IDS = setOf(
+            "friend_family",
+            "instagram",
+            "tiktok",
+            "youtube",
+            "facebook",
+            "search_engine",
+            "school_work",
+            "app_store",
+            "online_ad",
+            "influencer",
+            "website_article",
+            "other",
+            "skipped",
+        )
+
+        internal fun toServerDiscoverySource(raw: String): String {
+            val mapped = when (raw.trim().lowercase()) {
+                "friend" -> "friend_family"
+                "teacher_school" -> "school_work"
+                "search" -> "search_engine"
+                else -> raw.trim().lowercase()
+            }
+            return if (mapped in SERVER_DISCOVERY_SOURCE_IDS) mapped else "other"
+        }
+
+        internal fun fromServerDiscoverySource(raw: String?): String? {
+            val clean = raw?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            return when (clean) {
+                "friend_family" -> "friend"
+                "school_work" -> "teacher_school"
+                "search_engine" -> "search"
+                else -> clean
+            }
+        }
+
+        internal fun normalizeScreenTimeEstimate(raw: Int): Int =
+            ((raw.coerceIn(0, 1440) + 15) / 30) * 30
+
+        internal fun normalizePermissionStatus(raw: String?, actualMinutes: Int?): String =
+            when (raw?.trim()?.lowercase()) {
+                "granted" -> if (actualMinutes != null) "granted" else "skipped"
+                "denied" -> "denied"
+                "unavailable" -> "unavailable"
+                "skipped" -> "skipped"
+                else -> if (actualMinutes != null) "granted" else "skipped"
+            }
+    }
+}

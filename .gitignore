@@ -1,0 +1,25 @@
+
+# Environment secrets
+.env
+.env.*
+!.env.example
+
+# Local database and user data
+.data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+
+# System files
+.DS_Store
+
+# Firebase CLI debug logs
+*-debug.log
+

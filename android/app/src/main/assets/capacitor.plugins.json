@@ -1,0 +1,6 @@
+[
+	{
+		"pkg": "@capgo/capacitor-secure-storage",
+		"classpath": "app.capgo.secure_storage.SecureStoragePlugin"
+	}
+]

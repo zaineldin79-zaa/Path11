@@ -1,0 +1,2437 @@
+package com.path.app.data.repository
+
+import android.content.Context
+import com.path.app.data.firebase.FirebaseSparkSmartMarkAiEngine
+import com.path.app.data.firebase.FirebaseSparkVoltAiEngine
+import com.path.app.data.firebase.GoogleCredentialHelper
+import com.path.app.data.firebase.PathAuthBrokerClient
+import com.path.app.data.firebase.PathCloudSyncBridge
+import com.path.app.data.firebase.PathFirestoreCollabRestorer
+import com.path.app.data.firebase.PathFirestoreCollabSync
+import com.path.app.data.firebase.PathFirestoreRestorer
+import com.path.app.data.firebase.PathFirestoreSync
+import com.path.app.data.firebase.buildGoogleUserProfile
+import com.path.app.data.local.AuthTokenStore
+import com.path.app.data.local.LocalPathStore
+import com.path.app.data.local.MobileTokenBundle
+import com.path.app.data.local.PathSyncOutbox
+import com.path.app.data.remote.MobileRefreshResponse
+import com.path.app.data.remote.RemoteAuthResponse
+import com.path.app.data.remote.RenderPathGateway
+import com.path.app.domain.model.*
+import com.path.app.domain.repository.*
+import com.path.app.domain.scoring.PathScoringEngine
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.LocalDate
+import java.util.UUID
+
+/**
+ * Clean Firebase-agnostic repository combining atomic local persistence of all 66 entities
+ * with Dual Auth (Google Sign-In + Auth Broker), full Firestore Spark sync/restore, durable
+ * offline retry outbox, and live Firebase AI Logic.
+ */
+class DefaultPathRepository(
+    private val store: LocalPathStore,
+    private val remote: RenderPathGateway,
+    private val sparkVoltAi: VoltAiEngine = FirebaseSparkVoltAiEngine(),
+    private val sparkSmartMarkAi: SmartMarkAiEngine = FirebaseSparkSmartMarkAiEngine(),
+    private val tokenStore: AuthTokenStore? = null,
+    private val brokerClient: PathAuthBrokerClient = PathAuthBrokerClient(),
+    private val firestoreSync: PathFirestoreSync? = null,
+    private val collabSync: PathFirestoreCollabSync? = null,
+    private val appContext: Context? = null,
+    private val personalRestorer: PathFirestoreRestorer? = null,
+    private val collabRestorer: PathFirestoreCollabRestorer? = null,
+    private val outbox: PathSyncOutbox? = null,
+) : PathDataRepository {
+
+    private val mutex = Mutex()
+    private val refreshMutex = Mutex()
+    private val _snapshot = MutableStateFlow(
+        PathAppSnapshot(
+            achievements = PathConstants.DEFAULT_ACHIEVEMENTS,
+            pathLock = PathLockState(configs = PathConstants.defaultLockConfigs()),
+        )
+    )
+    override val snapshot: StateFlow<PathAppSnapshot> = _snapshot.asStateFlow()
+
+    private val _isOnline = MutableStateFlow(false)
+    override val isOnline: StateFlow<Boolean> = _isOnline.asStateFlow()
+
+    override val auth: AuthRepository = object : AuthRepository {
+        override suspend fun login(username: String, password: String): PathResult<UserProfile> {
+            val cleanUser = username.trim().lowercase()
+            if (cleanUser.length < 3 || password.length < 4) {
+                return PathResult.Error("Please enter a valid username and password.")
+            }
+            if (brokerClient.isConfigured) {
+                return when (val bRes = brokerClient.login(cleanUser, password)) {
+                    is PathResult.Success -> completeBrokerSignIn(bRes.value)
+                    is PathResult.Error -> {
+                        if (bRes.isOffline) {
+                            val existing = _snapshot.value.currentUser
+                            if (existing != null && existing.username.equals(cleanUser, ignoreCase = true)) {
+                                PathResult.Success(existing)
+                            } else bRes
+                        } else bRes
+                    }
+                }
+            }
+            return when (val resp = remote.login(cleanUser, password)) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val sessionRec = UserSessionRecord(
+                        id = "ses_${uid()}",
+                        userId = resp.user.id,
+                        deviceLabel = "Android (PATH)",
+                        isCurrent = true,
+                    )
+                    val mobileRec = MobileAuthSessionRecord(
+                        id = "mses_${uid()}",
+                        userId = resp.user.id,
+                        deviceId = "android",
+                        tokenFamilyId = "fam_${uid()}",
+                    )
+                    val persistedPlaintextToken = persistTokenBundle(resp)
+                    mutate {
+                        it.copy(
+                            currentUser = resp.user,
+                            sessionToken = persistedPlaintextToken,
+                            sessions = listOf(sessionRec) + it.sessions.map { s -> s.copy(isCurrent = false) },
+                            mobileAuthSessions = listOf(mobileRec) + it.mobileAuthSessions,
+                            notificationPreferences = it.notificationPreferences ?: NotificationPreferencesRecord(resp.user.id),
+                            settings = resp.user.language?.let { l -> it.settings.copy(language = l) } ?: it.settings,
+                        )
+                    }
+                    PathResult.Success(resp.user)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    // Only allow offline resume for an already-cached authenticated user on this device.
+                    val existing = _snapshot.value.currentUser
+                    if (existing != null && existing.username.equals(cleanUser, ignoreCase = true)) {
+                        PathResult.Success(existing)
+                    } else {
+                        PathResult.Error(
+                            "Could not reach https://path8.onrender.com (${resp.reason}). Check your connection and try again.",
+                            isOffline = true,
+                        )
+                    }
+                }
+            }
+        }
+
+        override suspend fun signup(
+            username: String,
+            email: String,
+            fullName: String,
+            password: String,
+        ): PathResult<UserProfile> {
+            val validated = when (val check = com.path.app.domain.auth.PathAuthValidator.validateRegistration(username, email, fullName, password)) {
+                is PathResult.Success -> check.value
+                is PathResult.Error -> return check
+            }
+
+            if (brokerClient.isConfigured) {
+                return when (val bRes = brokerClient.register(validated.username, validated.password, validated.fullName, validated.recoveryEmail)) {
+                    is PathResult.Success -> completeBrokerSignIn(bRes.value)
+                    is PathResult.Error -> bRes
+                }
+            }
+
+            return when (val resp = remote.signup(validated.username, validated.recoveryEmail, validated.fullName, validated.password)) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val profile = resp.user.copy(
+                        fullName = resp.user.fullName.takeIf { it.isNotBlank() && !it.equals(resp.user.username, true) }
+                            ?: validated.fullName,
+                        email = resp.user.email.ifBlank { validated.recoveryEmail.orEmpty() },
+                    )
+                    val persistedPlaintextToken = persistTokenBundle(resp)
+                    mutate {
+                        it.copy(
+                            currentUser = profile,
+                            sessionToken = persistedPlaintextToken,
+                            notificationPreferences = NotificationPreferencesRecord(profile.id),
+                        )
+                    }
+                    PathResult.Success(profile)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Error(
+                        "Cannot create a verified account while https://path8.onrender.com is unreachable. Please retry when online.",
+                        isOffline = true,
+                    )
+                }
+            }
+        }
+
+        override suspend fun requestPasswordReset(emailOrUsername: String): PathResult<String> {
+            if (emailOrUsername.isBlank()) return PathResult.Error("Enter your email or username.")
+            val res = if (brokerClient.isConfigured) {
+                brokerClient.requestPasswordReset(emailOrUsername)
+            } else {
+                remote.requestPasswordReset(emailOrUsername)
+            }
+            if (res is PathResult.Success) {
+                mutate { snap ->
+                    val rec = PasswordResetRecord(
+                        id = "pwr_${uid()}",
+                        userId = snap.currentUser?.id ?: "pending",
+                        emailHint = emailOrUsername.trim().take(24),
+                    )
+                    snap.copy(passwordResets = listOf(rec) + snap.passwordResets)
+                }
+            }
+            return res
+        }
+
+        override suspend fun signInWithGoogle(idToken: String): PathResult<UserProfile> {
+            val fbUser = when (val authRes = GoogleCredentialHelper.signInFirebaseWithGoogleIdToken(idToken)) {
+                is PathResult.Success -> authRes.value
+                is PathResult.Error -> return authRes
+            }
+            _isOnline.value = true
+            val cloudExisting = (firestoreSync?.fetchUserProfile(fbUser.uid) as? PathResult.Success)?.value
+            val localExisting = _snapshot.value.currentUser?.takeIf { it.id == fbUser.uid }
+            val merged = buildGoogleUserProfile(
+                firebaseUser = fbUser,
+                existing = cloudExisting ?: localExisting,
+            )
+            val providers = GoogleCredentialHelper.currentProviders()
+            syncOrEnqueue("user", merged.id, "upsert") {
+                firestoreSync?.upsertUserProfile(
+                    profile = merged,
+                    authProviders = if (providers.isNotEmpty()) providers else listOf("google.com"),
+                    hasPassword = providers.any { it == "password" },
+                    profileVisibility = _snapshot.value.profileVisibility,
+                    allowFriendRequests = _snapshot.value.allowFriendRequests,
+                ) ?: PathResult.Success(Unit)
+            }
+            mutate { snap ->
+                snap.copy(
+                    currentUser = merged,
+                    notificationPreferences = snap.notificationPreferences ?: NotificationPreferencesRecord(merged.id),
+                    settings = merged.language?.let { l -> snap.settings.copy(language = l) } ?: snap.settings,
+                )
+            }
+            flushPendingOutbox()
+            pullCloudDataIntoLocal(merged.id)
+            return PathResult.Success(merged)
+        }
+
+        override suspend fun linkGoogleAccount(idToken: String): PathResult<String> =
+            GoogleCredentialHelper.linkGoogleCredentialToCurrentUser(idToken)
+
+        override suspend fun linkUsernamePassword(
+            username: String,
+            password: String,
+            recoveryEmail: String?,
+        ): PathResult<String> {
+            val idToken = GoogleCredentialHelper.currentIdToken()
+                ?: return PathResult.Error("Sign in first before linking a password.")
+            val res = brokerClient.setPasswordForCurrentUser(idToken, username, password, recoveryEmail)
+            if (res is PathResult.Success) {
+                val cur = _snapshot.value.currentUser
+                if (cur != null) {
+                    val updated = cur.copy(username = username.trim().lowercase(), email = recoveryEmail?.trim().orEmpty().ifBlank { cur.email })
+                    mutate { it.copy(currentUser = updated) }
+                    firestoreSync?.upsertUserProfile(
+                        profile = updated,
+                        authProviders = (GoogleCredentialHelper.currentProviders() + "password").distinct(),
+                        hasPassword = true,
+                        profileVisibility = _snapshot.value.profileVisibility,
+                        allowFriendRequests = _snapshot.value.allowFriendRequests,
+                    )
+                }
+            }
+            return res
+        }
+
+        override fun currentAuthProviders(): List<String> = GoogleCredentialHelper.currentProviders()
+
+        override suspend fun logout() {
+            val bundle = tokenStore?.read()
+            val accessToken = bundle?.accessToken ?: _snapshot.value.sessionToken
+            val refreshToken = bundle?.refreshToken
+            remote.logout(accessToken, refreshToken)
+            tokenStore?.clear()
+            GoogleCredentialHelper.signOutAll(appContext)
+            mutate { snap ->
+                snap.copy(
+                    currentUser = null,
+                    sessionToken = null,
+                    sessions = snap.sessions.map { it.copy(isCurrent = false) },
+                )
+            }
+        }
+
+        override suspend fun updateOnboardingLanguage(language: AppLanguage): PathResult<UserProfile> {
+            val current = _snapshot.value.currentUser ?: return PathResult.Error("Not signed in.")
+            val token = currentAccessToken()
+            val localUpdated = current.copy(
+                language = language,
+                personalizationStep = if (current.personalizationStep == "complete") "complete" else current.role?.let { "q3" } ?: "q1",
+            )
+            mutate {
+                it.copy(
+                    currentUser = localUpdated,
+                    settings = it.settings.copy(language = language),
+                ).withSyncReceipt("user", localUpdated.id, "update_language", synced = false)
+            }
+            if (hasFirebaseSession()) {
+                syncProfileToFirestore(localUpdated)
+                return PathResult.Success(localUpdated)
+            }
+            if (token.isNullOrBlank()) return PathResult.Success(localUpdated)
+            return when (val resp = executeWithAuthRefresh { active -> remote.updateOnboardingLanguage(active, language) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val merged = mergeRemoteUser(localUpdated, resp.user)
+                    applySyncedUser(merged, setOf("update_language"))
+                    PathResult.Success(merged)
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Success(localUpdated)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+            }
+        }
+
+        override suspend fun updateUserRole(role: UserRole): PathResult<UserProfile> {
+            val current = _snapshot.value.currentUser ?: return PathResult.Error("Not signed in.")
+            val token = currentAccessToken()
+            val localUpdated = current.copy(
+                role = role,
+                personalizationStep = if (current.personalizationStep == "complete") "complete" else "q3",
+            )
+            mutate {
+                it.copy(currentUser = localUpdated)
+                    .withSyncReceipt("user", localUpdated.id, "update_role", synced = false)
+            }
+            if (hasFirebaseSession()) {
+                syncProfileToFirestore(localUpdated)
+                return PathResult.Success(localUpdated)
+            }
+            if (token.isNullOrBlank()) return PathResult.Success(localUpdated)
+            return when (val resp = executeWithAuthRefresh { active -> remote.updateUserRole(active, role) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val merged = mergeRemoteUser(localUpdated, resp.user)
+                    applySyncedUser(merged, setOf("update_role"))
+                    PathResult.Success(merged)
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Success(localUpdated)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+            }
+        }
+
+        override suspend fun updateGoals(goals: List<String>): PathResult<UserProfile> {
+            val current = _snapshot.value.currentUser ?: return PathResult.Error("Not signed in.")
+            val token = currentAccessToken()
+            val localUpdated = current.copy(goals = goals)
+            mutate {
+                it.copy(currentUser = localUpdated)
+                    .withSyncReceipt("user", localUpdated.id, "update_goals", synced = false)
+            }
+            if (hasFirebaseSession()) {
+                syncProfileToFirestore(localUpdated)
+                return PathResult.Success(localUpdated)
+            }
+            if (token.isNullOrBlank()) return PathResult.Success(localUpdated)
+            return when (val resp = executeWithAuthRefresh { active -> remote.updateGoals(active, goals) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val merged = mergeRemoteUser(localUpdated, resp.user)
+                    applySyncedUser(merged, setOf("update_goals"))
+                    PathResult.Success(merged)
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Success(localUpdated)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+            }
+        }
+
+        override suspend fun updateDiscoverySource(source: String): PathResult<UserProfile> {
+            val current = _snapshot.value.currentUser ?: return PathResult.Error("Not signed in.")
+            val token = currentAccessToken()
+            val localUpdated = current.copy(
+                discoverySource = source,
+                personalizationStep = when {
+                    current.personalizationStep == "complete" -> "complete"
+                    current.role == UserRole.STUDENT -> "q4"
+                    current.role != null -> "complete"
+                    else -> current.personalizationStep
+                },
+                onboardingCompleted = current.onboardingCompleted || (current.role != null && current.role != UserRole.STUDENT),
+            )
+            mutate {
+                it.copy(currentUser = localUpdated)
+                    .withSyncReceipt("user", localUpdated.id, "update_discovery", synced = false)
+            }
+            if (hasFirebaseSession()) {
+                syncProfileToFirestore(localUpdated)
+                return PathResult.Success(localUpdated)
+            }
+            if (token.isNullOrBlank()) return PathResult.Success(localUpdated)
+            return when (val resp = executeWithAuthRefresh { active -> remote.updateDiscoverySource(active, source) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val merged = mergeRemoteUser(localUpdated, resp.user)
+                    applySyncedUser(merged, setOf("update_discovery"))
+                    PathResult.Success(merged)
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Success(localUpdated)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+            }
+        }
+
+        override suspend fun updateScreenTimeEstimate(guessMinutes: Int, actualMinutes: Int?): PathResult<UserProfile> {
+            val current = _snapshot.value.currentUser ?: return PathResult.Error("Not signed in.")
+            val token = currentAccessToken()
+            val normalizedGuess = RenderPathGateway.normalizeScreenTimeEstimate(guessMinutes)
+            val permStatus = if (actualMinutes != null) "granted" else current.screenTimePermissionStatus
+            val period = if (actualMinutes != null) "Previous 7 days" else current.screenTimePeriod
+            val localUpdated = current.copy(
+                screenTimeGuessMinutes = normalizedGuess,
+                actualDailyScreenMinutes = actualMinutes ?: current.actualDailyScreenMinutes,
+                screenTimePermissionStatus = permStatus,
+                screenTimePeriod = period,
+                personalizationStep = if (current.personalizationStep == "complete") "complete" else "screen_time_intro",
+            )
+            mutate {
+                it.copy(currentUser = localUpdated)
+                    .withSyncReceipt("user", localUpdated.id, "update_screen_time", synced = false)
+            }
+            if (hasFirebaseSession()) {
+                syncProfileToFirestore(localUpdated)
+                return PathResult.Success(localUpdated)
+            }
+            if (token.isNullOrBlank()) return PathResult.Success(localUpdated)
+            return when (val resp = executeWithAuthRefresh { active -> remote.updateScreenTimeEstimate(active, normalizedGuess) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    var merged = mergeRemoteUser(localUpdated, resp.user)
+                    if (actualMinutes != null) {
+                        val stResp = executeWithAuthRefresh { active ->
+                            remote.updateScreenTimeResult(
+                                sessionToken = active,
+                                permissionStatus = "granted",
+                                actualMinutes = actualMinutes,
+                                period = period,
+                                complete = false,
+                            )
+                        }
+                        if (stResp is RemoteAuthResponse.Authenticated) {
+                            merged = mergeRemoteUser(merged, stResp.user)
+                        }
+                    }
+                    applySyncedUser(merged, setOf("update_screen_time"))
+                    PathResult.Success(merged)
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Success(localUpdated)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+            }
+        }
+
+        override suspend fun completeOnboarding(
+            permissionStatus: String?,
+            actualMinutes: Int?,
+            period: String?,
+        ): PathResult<UserProfile> {
+            val current = _snapshot.value.currentUser ?: return PathResult.Error("Not signed in.")
+            val token = currentAccessToken()
+            val effectiveActual = actualMinutes ?: current.actualDailyScreenMinutes
+            val effectiveStatus = RenderPathGateway.normalizePermissionStatus(
+                permissionStatus ?: current.screenTimePermissionStatus,
+                effectiveActual,
+            )
+            val effectivePeriod = if (effectiveStatus == "granted") {
+                period ?: current.screenTimePeriod ?: "Previous 7 days"
+            } else current.screenTimePeriod
+            val localUpdated = current.copy(
+                actualDailyScreenMinutes = effectiveActual,
+                screenTimePermissionStatus = effectiveStatus,
+                screenTimePeriod = effectivePeriod,
+                personalizationStep = "complete",
+                onboardingCompleted = true,
+            )
+            mutate {
+                it.copy(currentUser = localUpdated)
+                    .withSyncReceipt("user", localUpdated.id, "complete_onboarding", synced = false)
+            }
+            if (hasFirebaseSession()) {
+                syncProfileToFirestore(localUpdated)
+                return PathResult.Success(localUpdated)
+            }
+            if (token.isNullOrBlank()) return PathResult.Success(localUpdated)
+            return when (
+                val resp = executeWithAuthRefresh { active ->
+                    remote.updateScreenTimeResult(
+                        sessionToken = active,
+                        permissionStatus = effectiveStatus,
+                        actualMinutes = effectiveActual,
+                        period = effectivePeriod,
+                        complete = true,
+                    )
+                }
+            ) {
+                is RemoteAuthResponse.Authenticated -> {
+                    _isOnline.value = true
+                    val merged = mergeRemoteUser(localUpdated, resp.user)
+                    applySyncedUser(merged, setOf("complete_onboarding"))
+                    PathResult.Success(merged)
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    PathResult.Success(localUpdated)
+                }
+                is RemoteAuthResponse.Rejected -> PathResult.Error(resp.message)
+            }
+        }
+    }
+
+    override suspend fun hydrate() {
+        mutex.withLock {
+            val loaded = store.load()
+            val legacyToken = loaded.sessionToken
+            val effectiveSnapshot = if (!legacyToken.isNullOrBlank() && tokenStore != null) {
+                // Write encrypted, read back, and verify before clearing legacy plaintext token.
+                val migrated = tokenStore.migrateLegacyAccessToken(legacyToken)
+                if (migrated) {
+                    val stripped = loaded.copy(sessionToken = null)
+                    val clearedOnDisk = store.stripLegacySessionToken()
+                    if (clearedOnDisk) stripped else loaded
+                } else {
+                    // Secure migration failed: preserve legacy token and all local data. Never log out.
+                    loaded
+                }
+            } else {
+                loaded
+            }
+            val pendingFromOutbox = effectiveSnapshot.currentUser?.id?.let { outbox?.pendingCount(it) } ?: 0
+            _snapshot.value = if (pendingFromOutbox > 0) {
+                effectiveSnapshot.copy(pendingSyncCount = maxOf(effectiveSnapshot.pendingSyncCount, pendingFromOutbox))
+            } else effectiveSnapshot
+        }
+    }
+
+    override suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
+        mutate { it.copy(settings = transform(it.settings)).withSyncReceipt("user_settings", it.currentUser?.id ?: "local", "update") }
+        if (hasFirebaseSession()) {
+            val s = _snapshot.value
+            val uid = firestoreSync?.activeUid() ?: return
+            syncOrEnqueue("settings", uid, "update") {
+                firestoreSync.syncSettings(s.settings, s.profileVisibility, s.allowFriendRequests, s.weekStartsOn)
+            }
+        }
+    }
+
+    override suspend fun updateProfile(fullName: String, email: String, avatarDataUrl: String?) {
+        var updatedProfile: UserProfile? = null
+        mutate { snap ->
+            val u = snap.currentUser ?: return@mutate snap
+            val next = u.copy(
+                fullName = fullName.trim().ifBlank { u.fullName },
+                email = email.trim(),
+                avatarDataUrl = avatarDataUrl ?: u.avatarDataUrl,
+            )
+            updatedProfile = next
+            snap.copy(currentUser = next).withSyncReceipt("users", u.id, "update_profile")
+        }
+        if (hasFirebaseSession()) updatedProfile?.let { syncProfileToFirestore(it) }
+    }
+
+    override suspend fun updatePrivacy(visibility: String, allowFriendRequests: Boolean, weekStartsOn: String) {
+        mutate { snap ->
+            snap.copy(
+                profileVisibility = visibility,
+                allowFriendRequests = allowFriendRequests,
+                weekStartsOn = weekStartsOn,
+            ).withSyncReceipt("user_settings", snap.currentUser?.id ?: "local", "update_privacy")
+        }
+        if (hasFirebaseSession()) {
+            val s = _snapshot.value
+            val uid = firestoreSync?.activeUid() ?: return
+            syncOrEnqueue("settings", uid, "update_privacy") {
+                firestoreSync.syncSettings(s.settings, s.profileVisibility, s.allowFriendRequests, s.weekStartsOn)
+            }
+            s.currentUser?.let { syncProfileToFirestore(it) }
+        }
+    }
+
+    override suspend fun updateNotificationPreferences(prefs: NotificationPreferencesRecord) {
+        mutate { it.copy(notificationPreferences = prefs).withSyncReceipt("notification_preferences", prefs.userId, "update") }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("notification_preferences", prefs.userId, "update") {
+                firestoreSync?.syncNotificationPreferences(prefs) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun revokeSession(sessionId: String) {
+        mutate { snap -> snap.copy(sessions = snap.sessions.filterNot { it.id == sessionId }) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("session", sessionId, "delete") {
+                firestoreSync?.deleteOwnedListItem("sessions", sessionId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun revokeOtherSessions() {
+        val removedIds = _snapshot.value.sessions.filterNot { it.isCurrent }.map { it.id }
+        mutate { snap -> snap.copy(sessions = snap.sessions.filter { it.isCurrent }) }
+        if (hasFirebaseSession()) {
+            removedIds.forEach { id ->
+                syncOrEnqueue("session", id, "delete") {
+                    firestoreSync?.deleteOwnedListItem("sessions", id) ?: PathResult.Success(Unit)
+                }
+            }
+        }
+    }
+
+    override suspend fun deleteLocalAccountData() {
+        val oldUid = firestoreSync?.activeUid() ?: _snapshot.value.currentUser?.id
+        if (oldUid != null) outbox?.removeForOwner(oldUid)
+        tokenStore?.clear()
+        GoogleCredentialHelper.signOutAll(appContext)
+        mutate {
+            PathAppSnapshot(
+                achievements = PathConstants.DEFAULT_ACHIEVEMENTS,
+                pathLock = PathLockState(configs = PathConstants.defaultLockConfigs()),
+            )
+        }
+    }
+
+    override suspend fun upsertTask(task: PlannerTask) {
+        mutate { snap ->
+            val next = snap.tasks.filterNot { it.id == task.id } + task
+            snap.copy(tasks = next.sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" })))
+                .let(::recomputeHistoryAndAchievements)
+                .withSyncReceipt("planner_tasks", task.id, "upsert")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("task", task.id, "upsert") {
+                firestoreSync?.upsertTask(task) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun toggleTaskCompleted(taskId: String) {
+        var toggled: PlannerTask? = null
+        var newReward: PlannerFreedomRewardRecord? = null
+        mutate { snap ->
+            val next = snap.tasks.map { t ->
+                if (t.id == taskId) {
+                    val done = !t.completed
+                    t.copy(completed = done, completedAt = if (done) System.currentTimeMillis() else null).also { toggled = it }
+                } else t
+            }
+            val updated = snap.copy(tasks = next).let(::recomputeHistoryAndAchievements)
+            val today = LocalDate.now().toString()
+            val todayTasks = updated.tasks.filter { it.scheduledDate == today && it.isRequired }
+            val allDone = todayTasks.isNotEmpty() && todayTasks.all { it.completed }
+            val existingReward = updated.plannerFreedomRewards.any { it.date == today }
+            val nextRewards = if (allDone && !existingReward) {
+                val r = PlannerFreedomRewardRecord("frw_${uid()}", updated.currentUser?.id ?: "local", today).also { newReward = it }
+                listOf(r) + updated.plannerFreedomRewards
+            } else updated.plannerFreedomRewards
+            updated.copy(plannerFreedomRewards = nextRewards).withSyncReceipt("planner_tasks", taskId, "toggle")
+        }
+        if (hasFirebaseSession()) {
+            toggled?.let { t -> syncOrEnqueue("task", t.id, "upsert") { firestoreSync?.upsertTask(t) ?: PathResult.Success(Unit) } }
+            newReward?.let { r -> syncOrEnqueue("freedom_reward", r.id, "upsert") { firestoreSync?.upsertFreedomReward(r) ?: PathResult.Success(Unit) } }
+            val hist = _snapshot.value.history
+            syncOrEnqueue("history", "latest", "upsert") { firestoreSync?.syncHistory(hist) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun deleteTask(taskId: String) {
+        mutate { snap ->
+            snap.copy(tasks = snap.tasks.filterNot { it.id == taskId })
+                .let(::recomputeHistoryAndAchievements)
+                .withSyncReceipt("planner_tasks", taskId, "delete")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("task", taskId, "delete") {
+                firestoreSync?.deleteTask(taskId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun dismissPlannerSuggestion(suggestionKey: String) {
+        var created: PlannerDismissedSuggestionRecord? = null
+        mutate { snap ->
+            val rec = PlannerDismissedSuggestionRecord("pds_${uid()}", snap.currentUser?.id ?: "local", suggestionKey).also { created = it }
+            snap.copy(plannerDismissedSuggestions = listOf(rec) + snap.plannerDismissedSuggestions)
+        }
+        if (hasFirebaseSession()) created?.let { r ->
+            syncOrEnqueue("dismissed_suggestion", r.id, "upsert") {
+                firestoreSync?.upsertDismissedSuggestion(r) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun claimFreedomReward(rewardId: String) {
+        var updated: PlannerFreedomRewardRecord? = null
+        mutate { snap ->
+            snap.copy(
+                plannerFreedomRewards = snap.plannerFreedomRewards.map {
+                    if (it.id == rewardId) it.copy(claimed = true).also { r -> updated = r } else it
+                },
+            )
+        }
+        if (hasFirebaseSession()) updated?.let { r ->
+            syncOrEnqueue("freedom_reward", r.id, "upsert") {
+                firestoreSync?.upsertFreedomReward(r) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun recordFocusSession(subject: String, plannedMinutes: Int, completedMinutes: Int, completed: Boolean) {
+        val now = System.currentTimeMillis()
+        var createdSession: FocusSession? = null
+        mutate { snap ->
+            val session = FocusSession(
+                id = "foc_${uid()}",
+                userId = snap.currentUser?.id ?: "local",
+                subject = subject.ifBlank { "Focus Session" },
+                plannedMinutes = plannedMinutes,
+                completedMinutes = completedMinutes,
+                completed = completed,
+                startedAt = now - completedMinutes * 60_000L,
+                endedAt = now,
+            ).also { createdSession = it }
+            snap.copy(focusSessions = listOf(session) + snap.focusSessions)
+                .let(::recomputeHistoryAndAchievements)
+                .withSyncReceipt("study_focus_sessions", session.id, "create")
+        }
+        if (hasFirebaseSession()) createdSession?.let { s ->
+            syncOrEnqueue("focus_session", s.id, "upsert") { firestoreSync?.syncFocusSession(s) ?: PathResult.Success(Unit) }
+            val hist = _snapshot.value.history
+            syncOrEnqueue("history", "latest", "upsert") { firestoreSync?.syncHistory(hist) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun createStudyPlan(title: String, examDate: String, subjects: List<String>, dailyMinutes: Int) {
+        val today = LocalDate.now()
+        val planId = "sp_${uid()}"
+        val subjectRecords = subjects.map { name ->
+            StudyPlanSubjectRecord("sps_${uid()}", planId, name.trim())
+        }
+        val topicRecords = subjectRecords.map { sRec ->
+            StudyPlanTopicRecord("spt_${uid()}", sRec.id, planId, "Core Review & Practice")
+        }
+        val items = subjects.mapIndexed { idx, subj ->
+            StudyPlanItem(
+                id = "spi_${uid()}",
+                subject = subj,
+                topic = "Core Review & Practice",
+                scheduledDate = today.plusDays(idx.toLong()).toString(),
+                durationMinutes = dailyMinutes.coerceAtLeast(15),
+            )
+        }
+        var createdPlan: StudyPlan? = null
+        mutate { snap ->
+            val plan = StudyPlan(
+                id = planId,
+                userId = snap.currentUser?.id ?: "local",
+                title = title.trim().ifBlank { "Study Plan" },
+                examDate = examDate,
+                subjects = subjects,
+                dailyMinutes = dailyMinutes,
+                items = items,
+            ).also { createdPlan = it }
+            snap.copy(
+                studyPlans = listOf(plan) + snap.studyPlans,
+                studyPlanSubjects = subjectRecords + snap.studyPlanSubjects,
+                studyPlanTopics = topicRecords + snap.studyPlanTopics,
+            ).withSyncReceipt("study_plans", planId, "create")
+        }
+        if (hasFirebaseSession()) createdPlan?.let { p ->
+            syncOrEnqueue("study_plan", p.id, "upsert") {
+                firestoreSync?.syncStudyPlan(p, subjectRecords, topicRecords) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun toggleStudyPlanItem(planId: String, itemId: String) {
+        var updatedPlan: StudyPlan? = null
+        mutate { snap ->
+            val plans = snap.studyPlans.map { p ->
+                if (p.id != planId) p
+                else p.copy(items = p.items.map { i -> if (i.id == itemId) i.copy(completed = !i.completed) else i }).also { updatedPlan = it }
+            }
+            snap.copy(studyPlans = plans)
+        }
+        if (hasFirebaseSession()) updatedPlan?.let { p ->
+            syncOrEnqueue("study_plan", p.id, "upsert") {
+                firestoreSync?.upsertStudyPlanFull(p) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun toggleStudyPlanTopic(topicId: String) {
+        var updatedTopic: StudyPlanTopicRecord? = null
+        mutate { snap ->
+            snap.copy(
+                studyPlanTopics = snap.studyPlanTopics.map {
+                    if (it.id == topicId) it.copy(completed = !it.completed).also { t -> updatedTopic = t } else it
+                },
+            )
+        }
+        if (hasFirebaseSession()) updatedTopic?.let { t ->
+            syncOrEnqueue("study_plan_topic", t.id, "upsert") {
+                firestoreSync?.upsertStudyPlanTopic(t) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun createClassroom(name: String, subject: String, gradeLevel: String): PathResult<Classroom> {
+        val user = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (name.isBlank()) return PathResult.Error("Classroom name is required.")
+        val code = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
+        val clsId = "cls_${uid()}"
+        val cls = Classroom(
+            id = clsId,
+            name = name.trim(),
+            subject = subject.trim().ifBlank { "General" },
+            gradeLevel = gradeLevel.trim(),
+            inviteCode = code,
+            teacherId = user.id,
+            teacherName = user.fullName.ifBlank { user.username },
+            members = listOf(
+                ClassroomMember(user.id, user.username, user.fullName.ifBlank { user.username }, user.role ?: UserRole.TEACHER, user.pathPoints)
+            ),
+        )
+        val inv = ClassroomInvitationRecord("cinv_${uid()}", clsId, code, user.id)
+        mutate {
+            it.copy(
+                classrooms = listOf(cls) + it.classrooms,
+                classroomInvitations = listOf(inv) + it.classroomInvitations,
+            ).withSyncReceipt("classrooms", clsId, "create")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("classroom", clsId, "create") {
+                collabSync?.createClassroom(cls, inv) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(cls)
+    }
+
+    override suspend fun joinClassroomByCode(code: String): PathResult<Classroom> {
+        val normalized = code.trim().uppercase()
+        val user = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (hasFirebaseSession() && collabSync != null) {
+            when (val remoteJoin = collabSync.joinClassroomByCode(normalized, user)) {
+                is PathResult.Success -> {
+                    val joined = remoteJoin.value
+                    mutate { snap ->
+                        snap.copy(
+                            classrooms = (listOf(joined) + snap.classrooms.filterNot { it.id == joined.id }),
+                        ).withSyncReceipt("classroom_members", joined.id, "join", synced = true)
+                    }
+                    return PathResult.Success(joined)
+                }
+                is PathResult.Error -> if (!remoteJoin.isOffline) return remoteJoin
+            }
+        }
+        val validInvite = _snapshot.value.classroomInvitations.firstOrNull { it.code.equals(normalized, true) && !it.revoked }
+        val found = if (validInvite != null) {
+            _snapshot.value.classrooms.firstOrNull { it.id == validInvite.classroomId }
+        } else {
+            _snapshot.value.classrooms.firstOrNull { it.inviteCode.equals(normalized, true) }
+        } ?: return PathResult.Error("No classroom found with code $normalized. Sync online to fetch remote classrooms.")
+        if (found.members.size >= PathConstants.MAX_CLASSROOM_MEMBERS) {
+            return PathResult.Error("Classroom has reached the maximum of ${PathConstants.MAX_CLASSROOM_MEMBERS} members.")
+        }
+        val member = ClassroomMember(user.id, user.username, user.fullName.ifBlank { user.username }, user.role ?: UserRole.STUDENT, user.pathPoints)
+        val updated = if (found.members.any { it.userId == user.id }) found else found.copy(members = found.members + member)
+        mutate { snap ->
+            snap.copy(
+                classrooms = snap.classrooms.map { if (it.id == found.id) updated else it },
+                classroomInvitations = snap.classroomInvitations.map {
+                    if (it.id == validInvite?.id) it.copy(useCount = it.useCount + 1) else it
+                },
+            ).withSyncReceipt("classroom_members", found.id, "join")
+        }
+        return PathResult.Success(updated)
+    }
+
+    override suspend fun regenerateClassroomInvite(classroomId: String): PathResult<ClassroomInvitationRecord> {
+        val user = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        val oldCode = _snapshot.value.classrooms.firstOrNull { it.id == classroomId }?.inviteCode
+        val code = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
+        val rec = ClassroomInvitationRecord("cinv_${uid()}", classroomId, code, user.id)
+        mutate { snap ->
+            snap.copy(
+                classrooms = snap.classrooms.map { if (it.id == classroomId) it.copy(inviteCode = code) else it },
+                classroomInvitations = listOf(rec) + snap.classroomInvitations.map {
+                    if (it.classroomId == classroomId) it.copy(revoked = true) else it
+                },
+            )
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("classroom", classroomId, "invite_regen") {
+                collabSync?.regenerateClassroomInvite(classroomId, oldCode, rec) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(rec)
+    }
+
+    override suspend fun revokeClassroomInvite(invitationId: String) {
+        val targetCode = _snapshot.value.classroomInvitations.firstOrNull { it.id == invitationId }?.code
+        mutate { snap ->
+            snap.copy(classroomInvitations = snap.classroomInvitations.map { if (it.id == invitationId) it.copy(revoked = true) else it })
+        }
+        if (hasFirebaseSession() && !targetCode.isNullOrBlank()) {
+            syncOrEnqueue("classroom_invite_revoke", targetCode, "revoke") {
+                collabSync?.revokeClassroomInvite(targetCode) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun sendClassroomMessage(classroomId: String, text: String, attachmentName: String?) {
+        val clean = text.trim()
+        if (clean.isEmpty() && attachmentName == null) return
+        var createdMsg: ClassroomMessage? = null
+        mutate { snap ->
+            val u = snap.currentUser ?: return@mutate snap
+            val msg = ClassroomMessage(
+                id = "msg_${uid()}",
+                classroomId = classroomId,
+                senderId = u.id,
+                senderName = u.fullName.ifBlank { u.username },
+                senderRole = u.role ?: UserRole.STUDENT,
+                text = clean,
+                attachmentName = attachmentName,
+            ).also { createdMsg = it }
+            val att = attachmentName?.let {
+                StorageAttachmentRecord("att_${uid()}", u.id, "classroom_message", msg.id, it, "application/octet-stream", 0L)
+            }
+            snap.copy(
+                classrooms = snap.classrooms.map { if (it.id == classroomId) it.copy(messages = it.messages + msg) else it },
+                storageAttachments = if (att != null) listOf(att) + snap.storageAttachments else snap.storageAttachments,
+            ).withSyncReceipt("classroom_messages", msg.id, "create")
+        }
+        if (hasFirebaseSession()) createdMsg?.let { m ->
+            syncOrEnqueue("classroom_message", m.id, "create") { collabSync?.sendClassroomMessage(m) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun createHomework(
+        classroomId: String,
+        title: String,
+        description: String,
+        dueDate: String,
+        totalMarks: Double,
+        attachmentName: String?,
+    ) {
+        var createdHw: HomeworkItem? = null
+        mutate { snap ->
+            val u = snap.currentUser
+            val hw = HomeworkItem(
+                id = "hw_${uid()}",
+                classroomId = classroomId,
+                title = title.trim(),
+                description = description.trim(),
+                dueDate = dueDate,
+                totalMarks = totalMarks.coerceAtLeast(1.0),
+                attachmentName = attachmentName,
+            ).also { createdHw = it }
+            val att = if (attachmentName != null && u != null) {
+                StorageAttachmentRecord("att_${uid()}", u.id, "homework", hw.id, attachmentName, "application/octet-stream", 0L)
+            } else null
+            snap.copy(
+                classrooms = snap.classrooms.map { if (it.id == classroomId) it.copy(homework = listOf(hw) + it.homework) else it },
+                storageAttachments = if (att != null) listOf(att) + snap.storageAttachments else snap.storageAttachments,
+            ).withSyncReceipt("homework_assignments", hw.id, "create")
+        }
+        if (hasFirebaseSession()) createdHw?.let { hw ->
+            syncOrEnqueue("homework", hw.id, "create") { collabSync?.createHomework(hw) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun submitHomework(classroomId: String, homeworkId: String, earnedMarks: Double?, isFirstSubmission: Boolean) {
+        val beforeLedgerIds = _snapshot.value.pointLedger.mapTo(HashSet()) { it.id }
+        val beforeAuditIds = _snapshot.value.studentPointAudit.mapTo(HashSet()) { it.id }
+        val beforeAlertIds = _snapshot.value.parentLowMarkAlerts.mapTo(HashSet()) { it.id }
+        val beforeEventIds = _snapshot.value.classroomRankEvents.mapTo(HashSet()) { it.id }
+        val beforeTop3Ids = _snapshot.value.parentTopThreeAchievements.mapTo(HashSet()) { it.id }
+        mutate { snap ->
+            val u = snap.currentUser ?: return@mutate snap
+            val cls = snap.classrooms.firstOrNull { it.id == classroomId } ?: return@mutate snap
+            val hw = cls.homework.firstOrNull { it.id == homeworkId } ?: return@mutate snap
+            val updatedHw = hw.copy(mySubmitted = true, submittedCount = hw.submittedCount + 1, myMarksEarned = earnedMarks)
+            val updatedCls = cls.copy(homework = cls.homework.map { if (it.id == homeworkId) updatedHw else it })
+            var updatedSnap = snap.copy(classrooms = snap.classrooms.map { if (it.id == classroomId) updatedCls else it })
+            if (earnedMarks != null) {
+                updatedSnap = awardPointsWithAudit(
+                    snap = updatedSnap,
+                    studentId = u.id,
+                    studentName = u.fullName.ifBlank { u.username },
+                    sourceType = "homework",
+                    sourceId = hw.id,
+                    classroomId = classroomId,
+                    earnedMarks = earnedMarks,
+                    totalMarks = hw.totalMarks,
+                    title = hw.title,
+                    requestFirstBonus = isFirstSubmission,
+                )
+            }
+            recomputeHistoryAndAchievements(updatedSnap).withSyncReceipt("homework_submissions", hw.id, "submit")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("homework_submission", "$classroomId:$homeworkId", "submit") {
+                collabSync?.submitHomework(classroomId, homeworkId, earnedMarks) ?: PathResult.Success(Unit)
+            }
+            syncAwardEffects(beforeLedgerIds, beforeAuditIds, beforeAlertIds, beforeEventIds, beforeTop3Ids, classroomId)
+        }
+    }
+
+    override suspend fun createExam(classroomId: String, title: String, dueDate: String, durationMinutes: Int, questions: List<ExamQuestion>) {
+        var createdExam: ExamItem? = null
+        mutate { snap ->
+            val total = questions.sumOf { it.marks }.ifZero(100.0)
+            val exam = ExamItem(
+                id = "ex_${uid()}",
+                classroomId = classroomId,
+                title = title.trim(),
+                dueDate = dueDate,
+                durationMinutes = durationMinutes.coerceAtLeast(5),
+                totalMarks = total,
+                questions = questions,
+            ).also { createdExam = it }
+            snap.copy(classrooms = snap.classrooms.map { if (it.id == classroomId) it.copy(exams = listOf(exam) + it.exams) else it })
+                .withSyncReceipt("exams", exam.id, "create")
+        }
+        if (hasFirebaseSession()) createdExam?.let { ex ->
+            syncOrEnqueue("exam", ex.id, "create") { collabSync?.createExam(ex) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun submitExam(classroomId: String, examId: String, answers: Map<String, String>): PathResult<ExamSubmissionRecord> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        val cls = _snapshot.value.classrooms.firstOrNull { it.id == classroomId } ?: return PathResult.Error("Classroom not found.")
+        val exam = cls.exams.firstOrNull { it.id == examId } ?: return PathResult.Error("Exam not found.")
+
+        val autoMarks = exam.questions.sumOf { q ->
+            if (q.isMcq && q.correctAnswer.isNotBlank() && answers[q.id]?.trim().equals(q.correctAnswer.trim(), ignoreCase = true)) q.marks else 0.0
+        }
+        val allMcq = exam.questions.isNotEmpty() && exam.questions.all { it.isMcq }
+        val rec = ExamSubmissionRecord(
+            id = "exsub_${uid()}",
+            examId = examId,
+            classroomId = classroomId,
+            studentId = u.id,
+            studentName = u.fullName.ifBlank { u.username },
+            answers = answers,
+            marksEarned = autoMarks,
+            totalMarks = exam.totalMarks,
+            graded = allMcq,
+        )
+        val beforeLedgerIds = _snapshot.value.pointLedger.mapTo(HashSet()) { it.id }
+        val beforeAuditIds = _snapshot.value.studentPointAudit.mapTo(HashSet()) { it.id }
+        val beforeAlertIds = _snapshot.value.parentLowMarkAlerts.mapTo(HashSet()) { it.id }
+        val beforeEventIds = _snapshot.value.classroomRankEvents.mapTo(HashSet()) { it.id }
+        val beforeTop3Ids = _snapshot.value.parentTopThreeAchievements.mapTo(HashSet()) { it.id }
+        mutate { snap ->
+            val isFirst = snap.examSubmissions.none { it.examId == examId }
+            val updatedCls = cls.copy(exams = cls.exams.map { if (it.id == examId) it.copy(submitted = true, marksEarned = if (allMcq) autoMarks else null) else it })
+            var next = snap.copy(
+                classrooms = snap.classrooms.map { if (it.id == classroomId) updatedCls else it },
+                examSubmissions = listOf(rec) + snap.examSubmissions,
+            )
+            if (allMcq) {
+                next = awardPointsWithAudit(next, u.id, rec.studentName, "exam", examId, classroomId, autoMarks, exam.totalMarks, exam.title, isFirst)
+            }
+            next.withSyncReceipt("exam_submissions", rec.id, "submit")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("exam_submission", rec.id, "submit") {
+                collabSync?.submitExam(rec, cls.teacherId) ?: PathResult.Success(Unit)
+            }
+            if (allMcq) {
+                syncAwardEffects(beforeLedgerIds, beforeAuditIds, beforeAlertIds, beforeEventIds, beforeTop3Ids, classroomId)
+            }
+        }
+        return PathResult.Success(rec)
+    }
+
+    override suspend fun gradeExamSubmission(submissionId: String, manualMarks: Double): PathResult<ExamSubmissionRecord> {
+        val existing = _snapshot.value.examSubmissions.firstOrNull { it.id == submissionId } ?: return PathResult.Error("Submission not found.")
+        val clamped = manualMarks.coerceIn(0.0, existing.totalMarks)
+        val updated = existing.copy(marksEarned = clamped, graded = true)
+        val beforeLedgerIds = _snapshot.value.pointLedger.mapTo(HashSet()) { it.id }
+        val beforeAuditIds = _snapshot.value.studentPointAudit.mapTo(HashSet()) { it.id }
+        val beforeAlertIds = _snapshot.value.parentLowMarkAlerts.mapTo(HashSet()) { it.id }
+        val beforeEventIds = _snapshot.value.classroomRankEvents.mapTo(HashSet()) { it.id }
+        val beforeTop3Ids = _snapshot.value.parentTopThreeAchievements.mapTo(HashSet()) { it.id }
+        mutate { snap ->
+            var next = snap.copy(examSubmissions = snap.examSubmissions.map { if (it.id == submissionId) updated else it })
+            val isFirst = snap.firstSubmissionBonuses.none { it.sourceType == "exam" && it.sourceId == existing.examId }
+            next = awardPointsWithAudit(next, existing.studentId, existing.studentName, "exam", existing.examId, existing.classroomId, clamped, existing.totalMarks, "Exam Graded", isFirst)
+            next.withSyncReceipt("exam_submissions", submissionId, "grade")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("exam_submission_grade", submissionId, "grade") {
+                collabSync?.gradeExamSubmission(existing.classroomId, submissionId, clamped) ?: PathResult.Success(Unit)
+            }
+            syncAwardEffects(beforeLedgerIds, beforeAuditIds, beforeAlertIds, beforeEventIds, beforeTop3Ids, existing.classroomId)
+        }
+        return PathResult.Success(updated)
+    }
+
+    override suspend fun markRankEventViewed(eventId: String) {
+        val classroomId = _snapshot.value.classroomRankEvents.firstOrNull { it.id == eventId }?.classroomId
+        mutate { snap ->
+            val u = snap.currentUser ?: return@mutate snap
+            if (snap.classroomRankEventViews.any { it.eventId == eventId && it.viewerUserId == u.id }) return@mutate snap
+            snap.copy(classroomRankEventViews = snap.classroomRankEventViews + ClassroomRankEventViewRecord(eventId, u.id))
+        }
+        if (hasFirebaseSession() && !classroomId.isNullOrBlank()) {
+            syncOrEnqueue("rank_event_view", "$classroomId:$eventId", "view") {
+                collabSync?.markRankEventViewed(classroomId, eventId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun addFriend(username: String): PathResult<FriendItem> {
+        val clean = username.trim().lowercase()
+        if (clean.length < 3) return PathResult.Error("Enter a valid username.")
+        if (_snapshot.value.blockedUsers.any { it.blockedUsername.equals(clean, true) }) {
+            return PathResult.Error("Unblock @$clean before sending a friend request.")
+        }
+        val me = _snapshot.value.currentUser
+        val remoteUid = if (hasFirebaseSession() && collabSync != null) {
+            (collabSync.lookupUidByUsername(clean) as? PathResult.Success)?.value
+        } else null
+        val targetId = remoteUid ?: "fr_${uid()}"
+        val friend = FriendItem(targetId, clean, username.trim(), status = "pending")
+        mutate { it.copy(friends = listOf(friend) + it.friends.filterNot { f -> f.userId == targetId }).withSyncReceipt("friendships", friend.userId, "request") }
+        if (hasFirebaseSession()) {
+            if (remoteUid != null && me != null) {
+                syncOrEnqueue("friend_request_send", remoteUid, "create") {
+                    collabSync?.sendFriendRequest(remoteUid, me.username, clean) ?: PathResult.Success(Unit)
+                }
+            }
+            syncOrEnqueue("friend", friend.userId, "upsert") {
+                firestoreSync?.upsertFriendRecord(friend) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(friend)
+    }
+
+    override suspend fun respondFriendRequest(userId: String, accept: Boolean) {
+        mutate { snap ->
+            val next = if (accept) snap.friends.map { if (it.userId == userId) it.copy(status = "accepted") else it }
+            else snap.friends.filterNot { it.userId == userId }
+            snap.copy(friends = next).withSyncReceipt("friendships", userId, if (accept) "accept" else "reject")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("friend_request_respond", userId, if (accept) "accept" else "reject") {
+                collabSync?.respondFriendRequest(userId, accept) ?: PathResult.Success(Unit)
+            }
+            if (accept) {
+                _snapshot.value.friends.firstOrNull { it.userId == userId }?.let { f ->
+                    syncOrEnqueue("friend", userId, "upsert") { firestoreSync?.upsertFriendRecord(f) ?: PathResult.Success(Unit) }
+                }
+            } else {
+                syncOrEnqueue("friend", userId, "delete") { firestoreSync?.deleteOwnedListItem("friends", userId) ?: PathResult.Success(Unit) }
+            }
+        }
+    }
+
+    override suspend fun removeFriend(userId: String) {
+        mutate { snap -> snap.copy(friends = snap.friends.filterNot { it.userId == userId }) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("friend_request_remove", userId, "delete") {
+                collabSync?.removeFriendRequest(userId) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("friend", userId, "delete") {
+                firestoreSync?.deleteOwnedListItem("friends", userId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun blockUser(userId: String, username: String, reason: String) {
+        var created: BlockedUserRecord? = null
+        mutate { snap ->
+            val me = snap.currentUser?.id ?: "local"
+            val rec = BlockedUserRecord("blk_${uid()}", me, userId, username.trim().lowercase(), reason.trim()).also { created = it }
+            snap.copy(
+                blockedUsers = listOf(rec) + snap.blockedUsers.filterNot { it.blockedUserId == userId },
+                friends = snap.friends.filterNot { it.userId == userId },
+            )
+        }
+        if (hasFirebaseSession()) created?.let { rec ->
+            syncOrEnqueue("blocked_user", userId, "upsert") {
+                firestoreSync?.upsertBlockedUser(rec) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("friend", userId, "delete") {
+                firestoreSync?.deleteOwnedListItem("friends", userId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun unblockUser(userId: String) {
+        mutate { snap -> snap.copy(blockedUsers = snap.blockedUsers.filterNot { it.blockedUserId == userId }) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("blocked_user", userId, "delete") {
+                firestoreSync?.deleteOwnedListItem("blockedUsers", userId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun createGroup(name: String, description: String): PathResult<StudyGroup> {
+        val user = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (name.isBlank()) return PathResult.Error("Group name is required.")
+        val code = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
+        val grpId = "grp_${uid()}"
+        val group = StudyGroup(grpId, name.trim(), description.trim(), code, user.id, listOf(user.fullName.ifBlank { user.username }))
+        val inv = GroupInvitationRecord("ginv_${uid()}", grpId, code, user.id)
+        mutate {
+            it.copy(
+                groups = listOf(group) + it.groups,
+                groupInvitations = listOf(inv) + it.groupInvitations,
+            ).withSyncReceipt("groups", grpId, "create")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("group", grpId, "create") {
+                collabSync?.createGroup(group, inv) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(group)
+    }
+
+    override suspend fun joinGroupByCode(code: String): PathResult<StudyGroup> {
+        val user = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        val norm = code.trim().uppercase()
+        if (hasFirebaseSession() && collabSync != null) {
+            when (val remoteRes = collabSync.joinGroupByCode(norm, user)) {
+                is PathResult.Success -> {
+                    val joined = remoteRes.value
+                    mutate { snap ->
+                        snap.copy(groups = listOf(joined) + snap.groups.filterNot { it.id == joined.id })
+                    }
+                    return PathResult.Success(joined)
+                }
+                is PathResult.Error -> if (!remoteRes.isOffline) return remoteRes
+            }
+        }
+        val inv = _snapshot.value.groupInvitations.firstOrNull { it.code.equals(norm, true) && !it.revoked }
+        val found = (if (inv != null) _snapshot.value.groups.firstOrNull { it.id == inv.groupId } else _snapshot.value.groups.firstOrNull { it.inviteCode.equals(norm, true) })
+            ?: return PathResult.Error("Group code not found locally. Sync online to fetch remote groups.")
+        val display = user.fullName.ifBlank { user.username }
+        val updated = if (found.memberNames.contains(display)) found else found.copy(memberNames = found.memberNames + display)
+        mutate { snap -> snap.copy(groups = snap.groups.map { if (it.id == found.id) updated else it }) }
+        return PathResult.Success(updated)
+    }
+
+    override suspend fun regenerateGroupInvite(groupId: String): PathResult<GroupInvitationRecord> {
+        val user = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        val oldCode = _snapshot.value.groups.firstOrNull { it.id == groupId }?.inviteCode
+        val code = UUID.randomUUID().toString().replace("-", "").take(6).uppercase()
+        val rec = GroupInvitationRecord("ginv_${uid()}", groupId, code, user.id)
+        mutate { snap ->
+            snap.copy(
+                groups = snap.groups.map { if (it.id == groupId) it.copy(inviteCode = code) else it },
+                groupInvitations = listOf(rec) + snap.groupInvitations.map { if (it.groupId == groupId) it.copy(revoked = true) else it },
+            )
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("group", groupId, "invite_regen") {
+                collabSync?.regenerateGroupInvite(groupId, oldCode, rec) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(rec)
+    }
+
+    override suspend fun createChallenge(title: String, format: String, durationDays: Int, participantNames: List<String>): PathResult<ChallengeItem> {
+        if (!PathScoringEngine.isValidDurationPresetOrRange(durationDays)) {
+            return PathResult.Error("Duration must be between ${PathConstants.MIN_CHALLENGE_DAYS} and ${PathConstants.MAX_CHALLENGE_DAYS} days.")
+        }
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        val score = PathScoringEngine.calculateChallengeScore(_snapshot.value.history)
+        val self = ChallengeParticipant(u.id, u.fullName.ifBlank { u.username }, score.avgCompletionPercent, score.onScheduleConsistencyPercent, score.totalScore)
+        val others = participantNames.filter { it.isNotBlank() }.take(PathConstants.MAX_CHALLENGE_PARTICIPANTS - 1)
+            .mapIndexed { idx, name -> ChallengeParticipant("p_${idx}_${uid()}", name.trim()) }
+        val start = LocalDate.now()
+        val chlId = "chl_${uid()}"
+        val challenge = ChallengeItem(chlId, title.trim().ifBlank { "Focus Challenge" }, format, durationDays, start.toString(), start.plusDays(durationDays.toLong()).toString(), participants = listOf(self) + others, dailyHistory = _snapshot.value.history.take(durationDays))
+        val pChl = PlannerChallengeRecord("pchl_${uid()}", challenge.title, u.id, durationDays, start.toString(), start.plusDays(durationDays.toLong()).toString())
+        val pParts = challenge.participants.map { PlannerChallengeParticipantRecord("pcp_${uid()}", pChl.id, it.userId, it.displayName, it.avgCompletionPercent, it.onScheduleConsistencyPercent) }
+        val daily = _snapshot.value.history.take(durationDays).map { h ->
+            ChallengeDailyProgressRecord("cdp_${uid()}", chlId, u.id, h.date, h.requiredTotal, h.requiredCompleted, h.onScheduleCompleted, h.completionPercent)
+        }
+        mutate {
+            it.copy(
+                challenges = listOf(challenge) + it.challenges,
+                plannerChallenges = listOf(pChl) + it.plannerChallenges,
+                plannerChallengeParticipants = pParts + it.plannerChallengeParticipants,
+                challengeDailyProgress = daily + it.challengeDailyProgress,
+            ).withSyncReceipt("challenges", chlId, "create")
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("challenge", chlId, "create") { collabSync?.createChallenge(challenge) ?: PathResult.Success(Unit) }
+            daily.forEach { d ->
+                syncOrEnqueue("challenge_daily_progress", d.id, "upsert") {
+                    collabSync?.recordChallengeDailyProgress(d) ?: PathResult.Success(Unit)
+                }
+            }
+        }
+        return PathResult.Success(challenge)
+    }
+
+    override suspend fun createSmartMarkAssignment(assignment: SmartMarkAssignment): PathResult<SmartMarkAssignment> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (u.role != UserRole.TEACHER) return PathResult.Error("SmartMark is strictly Teacher-operated.")
+        val audit = SmartMarkAuditEntry("aud_${uid()}", assignment.id, null, u.id, u.fullName.ifBlank { u.username }, "created", note = "Created SmartMark ${assignment.type.name} assignment")
+        val stored = assignment.copy(teacherId = u.id, auditLog = listOf(audit))
+        mutate { it.copy(smartMarkAssignments = listOf(stored) + it.smartMarkAssignments).withSyncReceipt("smartmark_assignments", stored.id, "create") }
+        if (hasFirebaseSession()) {
+            val memberUids = _snapshot.value.classrooms.firstOrNull { it.id == stored.classroomId }?.members?.map { it.userId }.orEmpty()
+            syncOrEnqueue("smartmark_assignment", stored.id, "upsert") {
+                collabSync?.upsertSmartMarkAssignment(stored, memberUids) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("smartmark_audit", audit.id, "create") {
+                collabSync?.recordSmartMarkAudit(audit) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(stored)
+    }
+
+    override suspend fun saveSmartMarkMarkScheme(assignmentId: String, questions: List<SmartMarkQuestion>, summary: String): PathResult<SmartMarkAssignment> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (u.role != UserRole.TEACHER) return PathResult.Error("Only teachers can edit mark schemes.")
+        val existing = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId } ?: return PathResult.Error("Assignment not found.")
+        val total = questions.sumOf { it.maxMarks }.ifZero(existing.totalMarks)
+        val updated = existing.copy(questions = questions, markSchemeSummary = summary.trim(), totalMarks = total)
+        val audit = SmartMarkAuditEntry("aud_${uid()}", assignmentId, null, u.id, u.fullName.ifBlank { u.username }, "mark_scheme_updated", note = "Saved ${questions.size} rubric questions ($total marks)")
+        mutate { snap -> snap.copy(smartMarkAssignments = snap.smartMarkAssignments.map { if (it.id == assignmentId) updated.copy(auditLog = listOf(audit) + it.auditLog) else it }) }
+        if (hasFirebaseSession()) {
+            val memberUids = _snapshot.value.classrooms.firstOrNull { it.id == updated.classroomId }?.members?.map { it.userId }.orEmpty()
+            syncOrEnqueue("smartmark_assignment", updated.id, "upsert") {
+                collabSync?.upsertSmartMarkAssignment(updated, memberUids) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("smartmark_audit", audit.id, "create") {
+                collabSync?.recordSmartMarkAudit(audit) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(updated)
+    }
+
+    override suspend fun attachSmartMarkFile(assignmentId: String, role: String, fileName: String, mimeType: String, sizeBytes: Long, localPath: String?): PathResult<SmartMarkFileRecord> {
+        if (sizeBytes > PathConstants.SMARTMARK_MAX_FILE_BYTES) return PathResult.Error("File exceeds the 10 MB SmartMark limit.")
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        if (ext.isNotEmpty() && ext !in PathConstants.SMARTMARK_ALLOWED_EXTENSIONS) {
+            return PathResult.Error("Unsupported file type .$ext. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX.")
+        }
+        val rec = SmartMarkFileRecord("smf_${uid()}", assignmentId, role, fileName, mimeType, sizeBytes, localPath = localPath)
+        mutate { snap ->
+            snap.copy(
+                smartMarkFiles = listOf(rec) + snap.smartMarkFiles,
+                smartMarkAssignments = snap.smartMarkAssignments.map {
+                    if (it.id == assignmentId) it.copy(attachedFileNames = it.attachedFileNames + fileName) else it
+                },
+            )
+        }
+        val ownsAssignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId }?.teacherId == _snapshot.value.currentUser?.id
+        if (hasFirebaseSession() && ownsAssignment) {
+            syncOrEnqueue("smartmark_file", rec.id, "create") {
+                collabSync?.recordSmartMarkFileMetadata(rec) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(rec)
+    }
+
+    override suspend fun addSmartMarkSubmission(assignmentId: String, studentId: String, studentName: String, fileName: String?, scanPages: List<SmartMarkScanOriginalRecord>): PathResult<SmartMarkSubmission> {
+        val assignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId }
+        val total = assignment?.totalMarks ?: 100.0
+        val sub = SmartMarkSubmission("sms_${uid()}", assignmentId, studentId, studentName, fileName, totalMarks = total)
+        val stampedPages = scanPages.map { it.copy(assignmentId = assignmentId, submissionId = sub.id) }
+        mutate { snap ->
+            snap.copy(
+                smartMarkAssignments = snap.smartMarkAssignments.map { a ->
+                    if (a.id == assignmentId) a.copy(submissions = listOf(sub) + a.submissions) else a
+                },
+                smartMarkScanOriginals = stampedPages + snap.smartMarkScanOriginals,
+            )
+        }
+        if (hasFirebaseSession() && assignment != null) {
+            syncOrEnqueue("smartmark_submission", sub.id, "upsert") {
+                collabSync?.upsertSmartMarkSubmission(sub, assignment.teacherId) ?: PathResult.Success(Unit)
+            }
+            if (assignment.teacherId == _snapshot.value.currentUser?.id) {
+                stampedPages.forEach { pg ->
+                    syncOrEnqueue("smartmark_scan", pg.id, "create") {
+                        collabSync?.recordSmartMarkScanMetadata(pg) ?: PathResult.Success(Unit)
+                    }
+                }
+            }
+        }
+        return PathResult.Success(sub)
+    }
+
+    override suspend fun runSmartMarkAiGrade(assignmentId: String, submissionId: String, extractedText: String): PathResult<SmartMarkSubmission> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (u.role != UserRole.TEACHER) return PathResult.Error("Only teachers can run SmartMark AI grading.")
+        val assignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId } ?: return PathResult.Error("Assignment not found.")
+        val sub = assignment.submissions.firstOrNull { it.id == submissionId } ?: return PathResult.Error("Submission not found.")
+        val req = SmartMarkAiRequest(assignment, sub, extractedText.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS), _snapshot.value.settings.language)
+        val token = currentAccessToken()
+
+        // Try live Firebase AI Logic first when signed into Firebase; fall back to Render AI (never fake grades!)
+        val outcome = if (hasFirebaseSession()) {
+            when (val fb = sparkSmartMarkAi.evaluateSubmission(req, token)) {
+                is AiOutcome.Success -> fb
+                is AiOutcome.Error -> fb
+                is AiOutcome.Unavailable -> remote.evaluateSubmission(req, token)
+            }
+        } else {
+            when (val srv = remote.evaluateSubmission(req, token)) {
+                is AiOutcome.Success -> srv
+                is AiOutcome.Error -> srv
+                is AiOutcome.Unavailable -> sparkSmartMarkAi.evaluateSubmission(req, token)
+            }
+        }
+
+        return when (outcome) {
+            is AiOutcome.Success -> {
+                val draft = outcome.data
+                val updated = sub.copy(
+                    status = SmartMarkSubmissionStatus.AI_GRADED,
+                    aiTotalMarks = draft.totalSuggestedMarks,
+                    finalTotalMarks = draft.totalSuggestedMarks,
+                    questionResults = draft.questionResults,
+                    teacherNote = draft.teacherSummaryNote,
+                )
+                val audit = SmartMarkAuditEntry("aud_${uid()}", assignmentId, submissionId, u.id, u.fullName.ifBlank { u.username }, "ai_graded", newMarks = draft.totalSuggestedMarks, note = "Live AI draft (${outcome.provider} · ${outcome.modelId})")
+                mutate { snap ->
+                    snap.copy(
+                        smartMarkAssignments = snap.smartMarkAssignments.map { a ->
+                            if (a.id != assignmentId) a else a.copy(submissions = a.submissions.map { if (it.id == submissionId) updated else it }, auditLog = listOf(audit) + a.auditLog)
+                        },
+                        voltUsageEvents = listOf(VoltUsageEventRecord("vue_${uid()}", u.id, outcome.modelId, "smartmark", extractedText.length, draft.teacherSummaryNote.length, draft.latencyMs)) + snap.voltUsageEvents,
+                    )
+                }
+                if (hasFirebaseSession()) {
+                    syncOrEnqueue("smartmark_submission", updated.id, "upsert") {
+                        collabSync?.upsertSmartMarkSubmission(updated, assignment.teacherId) ?: PathResult.Success(Unit)
+                    }
+                    syncOrEnqueue("smartmark_audit", audit.id, "create") {
+                        collabSync?.recordSmartMarkAudit(audit) ?: PathResult.Success(Unit)
+                    }
+                }
+                PathResult.Success(updated)
+            }
+            is AiOutcome.Unavailable -> PathResult.Error(outcome.reason, isOffline = true)
+            is AiOutcome.Error -> PathResult.Error(outcome.message)
+        }
+    }
+
+    override suspend fun overrideSmartMarkScore(assignmentId: String, submissionId: String, newMarks: Double, teacherNote: String): PathResult<SmartMarkSubmission> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (u.role != UserRole.TEACHER) return PathResult.Error("Only teachers can edit SmartMark grades.")
+        val assignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId } ?: return PathResult.Error("Assignment not found.")
+        val sub = assignment.submissions.firstOrNull { it.id == submissionId } ?: return PathResult.Error("Submission not found.")
+        val clamped = newMarks.coerceIn(0.0, assignment.totalMarks)
+        val updated = sub.copy(status = SmartMarkSubmissionStatus.TEACHER_REVIEWED, finalTotalMarks = clamped, teacherNote = teacherNote.trim())
+        val audit = SmartMarkAuditEntry("aud_${uid()}", assignmentId, submissionId, u.id, u.fullName.ifBlank { u.username }, "manual_override", sub.finalTotalMarks, clamped, teacherNote.trim().ifBlank { "Manual teacher correction" })
+        mutate { snap ->
+            snap.copy(smartMarkAssignments = snap.smartMarkAssignments.map { a ->
+                if (a.id != assignmentId) a else a.copy(submissions = a.submissions.map { if (it.id == submissionId) updated else it }, auditLog = listOf(audit) + a.auditLog)
+            })
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("smartmark_submission", updated.id, "upsert") {
+                collabSync?.upsertSmartMarkSubmission(updated, assignment.teacherId) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("smartmark_audit", audit.id, "create") {
+                collabSync?.recordSmartMarkAudit(audit) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(updated)
+    }
+
+    override suspend fun releaseSmartMarkSubmission(assignmentId: String, submissionId: String): PathResult<SmartMarkSubmission> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (u.role != UserRole.TEACHER) return PathResult.Error("Only teachers can release SmartMark results.")
+        val assignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId } ?: return PathResult.Error("Assignment not found.")
+        val sub = assignment.submissions.firstOrNull { it.id == submissionId } ?: return PathResult.Error("Submission not found.")
+        val finalMarks = sub.finalTotalMarks ?: sub.aiTotalMarks ?: 0.0
+        val updated = sub.copy(status = SmartMarkSubmissionStatus.RELEASED, releasedAt = System.currentTimeMillis(), finalTotalMarks = finalMarks)
+        val audit = SmartMarkAuditEntry("aud_${uid()}", assignmentId, submissionId, u.id, u.fullName.ifBlank { u.username }, "released", newMarks = finalMarks, note = "Released to student & parent.")
+        val beforeLedgerIds = _snapshot.value.pointLedger.mapTo(HashSet()) { it.id }
+        val beforeAuditIds = _snapshot.value.studentPointAudit.mapTo(HashSet()) { it.id }
+        val beforeAlertIds = _snapshot.value.parentLowMarkAlerts.mapTo(HashSet()) { it.id }
+        val beforeEventIds = _snapshot.value.classroomRankEvents.mapTo(HashSet()) { it.id }
+        val beforeTop3Ids = _snapshot.value.parentTopThreeAchievements.mapTo(HashSet()) { it.id }
+        mutate { snap ->
+            val isFirst = snap.firstSubmissionBonuses.none { it.sourceType == "smartmark" && it.sourceId == assignmentId }
+            var next = snap.copy(
+                smartMarkAssignments = snap.smartMarkAssignments.map { a ->
+                    if (a.id != assignmentId) a else a.copy(submissions = a.submissions.map { if (it.id == submissionId) updated else it }, auditLog = listOf(audit) + a.auditLog)
+                },
+                notifications = listOf(NotificationItem("ntf_${uid()}", sub.studentId, "smartmark_release", "SmartMark Result Released", "${assignment.title}: $finalMarks / ${assignment.totalMarks}")) + snap.notifications,
+            )
+            next = awardPointsWithAudit(next, sub.studentId, sub.studentName, "smartmark", assignmentId, assignment.classroomId, finalMarks, assignment.totalMarks, "SmartMark: ${assignment.title}", isFirst)
+            next
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("smartmark_submission", updated.id, "upsert") {
+                collabSync?.upsertSmartMarkSubmission(updated, assignment.teacherId) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("smartmark_audit", audit.id, "create") {
+                collabSync?.recordSmartMarkAudit(audit) ?: PathResult.Success(Unit)
+            }
+            syncAwardEffects(beforeLedgerIds, beforeAuditIds, beforeAlertIds, beforeEventIds, beforeTop3Ids, assignment.classroomId)
+        }
+        return PathResult.Success(updated)
+    }
+
+    override suspend fun addQuestionBankEntry(entry: QuestionBankEntry) {
+        mutate { it.copy(questionBank = listOf(entry) + it.questionBank) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("question_bank", entry.id, "upsert") {
+                firestoreSync?.upsertQuestionBankEntry(entry) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun toggleRevisionRecommendation(id: String) {
+        var updated: RevisionRecommendation? = null
+        mutate { snap ->
+            snap.copy(
+                revisionRecommendations = snap.revisionRecommendations.map {
+                    if (it.id == id) it.copy(completed = !it.completed).also { r -> updated = r } else it
+                },
+            )
+        }
+        if (hasFirebaseSession()) updated?.let { r ->
+            syncOrEnqueue("revision_rec", r.id, "upsert") {
+                firestoreSync?.upsertRevisionRecommendation(r) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun createParentInvite(studentUsername: String): PathResult<ParentInvitation> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (studentUsername.isBlank()) return PathResult.Error("Enter the student's username.")
+        val invite = ParentInvitation("pinv_${uid()}", UUID.randomUUID().toString().replace("-", "").take(6).uppercase(), u.id, studentUsername.trim().lowercase(), System.currentTimeMillis() + PathConstants.PARENT_INVITE_EXPIRATION_MS, "pending")
+        val audit = ParentConnectionAuditRecord("pca_${uid()}", u.id, studentUsername.trim().lowercase(), "invited", "24h code generated")
+        mutate { it.copy(parentInvitations = listOf(invite) + it.parentInvitations, parentConnectionAudit = listOf(audit) + it.parentConnectionAudit) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("parent_invite", invite.code, "create") {
+                collabSync?.createParentInvitation(invite) ?: PathResult.Success(Unit)
+            }
+            syncOrEnqueue("parent_connection_audit", audit.id, "create") {
+                collabSync?.createParentConnectionAudit(audit, inviteCode = invite.code) ?: PathResult.Success(Unit)
+            }
+        }
+        return PathResult.Success(invite)
+    }
+
+    override suspend fun approveParentInvite(code: String): PathResult<ParentChildLink> {
+        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
+        if (hasFirebaseSession() && collabSync != null) {
+            when (val remoteRes = collabSync.approveParentInvite(code, u)) {
+                is PathResult.Success -> {
+                    val link = remoteRes.value
+                    mutate { snap -> snap.copy(parentLinks = listOf(link) + snap.parentLinks.filterNot { it.id == link.id }) }
+                    return PathResult.Success(link)
+                }
+                is PathResult.Error -> if (!remoteRes.isOffline) return remoteRes
+            }
+        }
+        val inv = _snapshot.value.parentInvitations.firstOrNull { it.code.equals(code.trim(), true) } ?: return PathResult.Error("Invite code not found.")
+        if (inv.expiresAt < System.currentTimeMillis()) return PathResult.Error("This invitation expired after 24 hours.")
+        val link = ParentChildLink("plink_${uid()}", u.id, u.fullName.ifBlank { u.username }, u.username, "active", u.pathPoints, u.streakDays, weeklyFocusMinutes = _snapshot.value.focusSessions.sumOf { it.completedMinutes })
+        val audit = ParentConnectionAuditRecord("pca_${uid()}", inv.parentId, u.id, "approved", "Student approved parent link")
+        mutate { snap ->
+            snap.copy(
+                parentLinks = listOf(link) + snap.parentLinks,
+                parentInvitations = snap.parentInvitations.map { if (it.id == inv.id) it.copy(status = "accepted") else it },
+                parentConnectionAudit = listOf(audit) + snap.parentConnectionAudit,
+            )
+        }
+        return PathResult.Success(link)
+    }
+
+    override suspend fun revokeParentLink(linkId: String) {
+        var createdAudit: ParentConnectionAuditRecord? = null
+        mutate { snap ->
+            val link = snap.parentLinks.firstOrNull { it.id == linkId } ?: return@mutate snap
+            val suffix = "_${link.studentId}"
+            val parsedParentId = if (linkId.startsWith("plink_") && linkId.endsWith(suffix)) {
+                linkId.removePrefix("plink_").removeSuffix(suffix)
+            } else {
+                snap.currentUser?.id ?: "local"
+            }
+            val audit = ParentConnectionAuditRecord("pca_${uid()}", parsedParentId, link.studentId, "revoked", "Parent access revoked").also { createdAudit = it }
+            snap.copy(parentLinks = snap.parentLinks.filterNot { it.id == linkId }, parentConnectionAudit = listOf(audit) + snap.parentConnectionAudit)
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("parent_link_revoke", linkId, "revoke") {
+                collabSync?.revokeParentLink(linkId) ?: PathResult.Success(Unit)
+            }
+            createdAudit?.let { a ->
+                syncOrEnqueue("parent_connection_audit", a.id, "create") {
+                    collabSync?.createParentConnectionAudit(a) ?: PathResult.Success(Unit)
+                }
+            }
+        }
+    }
+
+    override suspend fun acknowledgeLowMarkAlert(alertId: String) {
+        mutate { snap -> snap.copy(parentLowMarkAlerts = snap.parentLowMarkAlerts.map { if (it.id == alertId) it.copy(acknowledged = true) else it }) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("parent_alert_ack", alertId, "ack") {
+                collabSync?.acknowledgeLowMarkAlert(alertId) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun generateWeeklyParentReport(studentId: String): PathResult<ParentWeeklyReportRecord> {
+        val token = currentAccessToken()
+        val remoteRes = if (!hasFirebaseSession()) remote.fetchWeeklyParentReport(token) else PathResult.Error("Using Firestore", isOffline = true)
+        if (remoteRes is PathResult.Success) {
+            mutate { it.copy(parentWeeklyReports = listOf(remoteRes.value) + it.parentWeeklyReports) }
+            return remoteRes
+        }
+        // Honest local aggregation from on-device history & ledger (zero fabricated marks)
+        val snap = _snapshot.value
+        val today = LocalDate.now()
+        val start = today.minusDays(6).toString()
+        val weekHist = snap.history.filter { it.date >= start }
+        val avgComp = if (weekHist.isEmpty()) 0.0 else weekHist.map { it.completionPercent }.average()
+        val effectiveStudentId = studentId.ifBlank { snap.currentUser?.id.orEmpty() }
+        val ledger = snap.pointLedger.filter { it.studentId == effectiveStudentId || effectiveStudentId.isBlank() }
+        val avgMark = if (ledger.isEmpty()) 0.0 else ledger.map { if (it.totalMarks > 0) (it.marksEarned / it.totalMarks) * 100.0 else 0.0 }.average()
+        val focusMin = snap.focusSessions.sumOf { it.completedMinutes }
+        val lowCount = snap.parentLowMarkAlerts.count { !it.acknowledged }
+        val report = ParentWeeklyReportRecord(
+            id = "pwr_${uid()}",
+            studentId = effectiveStudentId,
+            weekStartDate = start,
+            weekEndDate = today.toString(),
+            totalFocusMinutes = focusMin,
+            requiredCompletionPercent = avgComp,
+            averageMarkPercent = avgMark,
+            lowMarkCount = lowCount,
+            summaryText = "Weekly summary: $focusMin focus min · ${"%.0f".format(avgComp)}% task completion · ${"%.0f".format(avgMark)}% avg mark.",
+        )
+        if (hasFirebaseSession() && brokerClient.isConfigured) {
+            val idToken = GoogleCredentialHelper.currentIdToken()
+            if (!idToken.isNullOrBlank()) {
+                when (val brokerRes = brokerClient.generateWeeklyParentReport(idToken, effectiveStudentId)) {
+                    is PathResult.Success -> {
+                        mutate { it.copy(parentWeeklyReports = listOf(brokerRes.value) + it.parentWeeklyReports.filterNot { r -> r.id == brokerRes.value.id }) }
+                        return brokerRes
+                    }
+                    is PathResult.Error -> if (!brokerRes.isOffline) return brokerRes
+                }
+            }
+        }
+        mutate { it.copy(parentWeeklyReports = listOf(report) + it.parentWeeklyReports) }
+        return PathResult.Success(report)
+    }
+
+    override suspend fun sendVoltMessage(text: String, attachment: VoltAttachmentMeta?, extractedText: String?): PathResult<VoltMessage> {
+        val clean = text.trim()
+        if (clean.isEmpty() && attachment == null) return PathResult.Error("Write a message or attach a file.")
+        val today = LocalDate.now().toString()
+        val userMsg = VoltMessage("vm_${uid()}", "user", clean.ifBlank { "Attached ${attachment?.fileName}" }, attachment = attachment)
+        val snap = _snapshot.value
+        val usedToday = if (snap.voltActionDate == today) snap.voltActionsUsedToday else 0
+        val req = VoltAiRequest(clean, snap.voltMessages, attachment, extractedText?.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS), snap.settings.language, usedToday)
+        val token = currentAccessToken()
+
+        // 1) Try live Firebase AI Logic first when signed into Firebase; otherwise try Render /api/volt/chat
+        val liveOutcome = if (hasFirebaseSession()) {
+            when (val fb = sparkVoltAi.generateReply(req, token)) {
+                is AiOutcome.Success -> fb
+                is AiOutcome.Error -> fb
+                is AiOutcome.Unavailable -> remote.generateReply(req, token)
+            }
+        } else {
+            when (val srv = remote.generateReply(req, token)) {
+                is AiOutcome.Success -> srv
+                is AiOutcome.Error -> srv
+                is AiOutcome.Unavailable -> sparkVoltAi.generateReply(req, token)
+            }
+        }
+
+        val assistantMsg = when (liveOutcome) {
+            is AiOutcome.Success -> {
+                val usage = VoltUsageEventRecord("vue_${uid()}", snap.currentUser?.id ?: "local", liveOutcome.modelId, if (attachment != null) "multimodal" else "chat", clean.length + (extractedText?.length ?: 0), liveOutcome.data.text.length, liveOutcome.data.latencyMs)
+                mutate { it.copy(voltMessages = it.voltMessages + userMsg, voltUsageEvents = listOf(usage) + it.voltUsageEvents) }
+                VoltMessage("vm_${uid()}", "assistant", liveOutcome.data.text, liveOutcome.data.mood, pendingAction = liveOutcome.data.pendingAction)
+            }
+            is AiOutcome.Error -> {
+                mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
+                if (hasFirebaseSession()) {
+                    syncOrEnqueue("volt_message", userMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(userMsg) ?: PathResult.Success(Unit) }
+                }
+                return PathResult.Error(liveOutcome.message)
+            }
+            is AiOutcome.Unavailable -> {
+                // Only local deterministic action confirmation (no fake AI Q&A pretending to be Gemini)
+                val lower = clean.lowercase()
+                val proposesTask = lower.startsWith("add task") || lower.startsWith("create task") || lower.startsWith("أضف مهمة")
+                if (proposesTask && PathScoringEngine.canUseVoltAction(usedToday)) {
+                    val taskTitle = clean.replace(Regex("(?i)(add task|create task|أضف مهمة)\\s*:?\\s*"), "").trim().ifBlank { "Focused Study Block" }
+                    val pending = VoltPendingAction("vact_${uid()}", "create_task", "Add task \"$taskTitle\" to today's planner", taskTitle)
+                    mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
+                    VoltMessage("vm_${uid()}", "assistant", "Offline command ready — confirm below to add \"$taskTitle\" (${usedToday}/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used today).", VoltMood.EXCITED, pendingAction = pending)
+                } else {
+                    mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
+                    if (hasFirebaseSession()) {
+                        syncOrEnqueue("volt_message", userMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(userMsg) ?: PathResult.Success(Unit) }
+                    }
+                    return PathResult.Error(liveOutcome.reason, isOffline = true)
+                }
+            }
+        }
+        mutate { it.copy(voltMessages = it.voltMessages + assistantMsg, voltActionDate = today, voltActionsUsedToday = usedToday) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("volt_message", userMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(userMsg) ?: PathResult.Success(Unit) }
+            syncOrEnqueue("volt_message", assistantMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(assistantMsg) ?: PathResult.Success(Unit) }
+        }
+        return PathResult.Success(assistantMsg)
+    }
+
+    override suspend fun confirmVoltPendingAction(messageId: String): PathResult<String> {
+        val today = LocalDate.now().toString()
+        val snap = _snapshot.value
+        val used = if (snap.voltActionDate == today) snap.voltActionsUsedToday else 0
+        if (!PathScoringEngine.canUseVoltAction(used)) return PathResult.Error("Daily VOLT action limit (${PathConstants.VOLT_ACTION_DAILY_LIMIT}/day) reached.")
+        val msg = snap.voltMessages.firstOrNull { it.id == messageId } ?: return PathResult.Error("Action not found.")
+        val action = msg.pendingAction ?: return PathResult.Error("No pending action.")
+        if (action.confirmed) return PathResult.Error("Action already applied.")
+        // Enforce server-side UTC daily quota via Auth Broker whenever configured & signed in.
+        var effectiveDate = today
+        var effectiveUsed = used + 1
+        if (hasFirebaseSession() && brokerClient.isConfigured) {
+            val idToken = GoogleCredentialHelper.currentIdToken()
+            if (!idToken.isNullOrBlank()) {
+                when (val qRes = brokerClient.consumeVoltAction(idToken, action.actionType)) {
+                    is PathResult.Success -> {
+                        effectiveDate = qRes.value.date.ifBlank { today }
+                        effectiveUsed = qRes.value.countUsed
+                    }
+                    is PathResult.Error -> {
+                        if (!qRes.isOffline) return PathResult.Error(qRes.message)
+                    }
+                }
+            }
+        }
+        val title = action.paramsJson.ifBlank { "Focused Study Block" }
+        val newTask = PlannerTask("tsk_${uid()}", snap.currentUser?.id ?: "local", title, scheduledDate = effectiveDate, durationMinutes = 30, isRequired = true)
+        val usageRec = VoltActionUsageRecord("vau_${uid()}", snap.currentUser?.id ?: "local", effectiveDate, action.actionType, effectiveUsed)
+        val updatedMsg = msg.copy(pendingAction = action.copy(confirmed = true), mood = VoltMood.CELEBRATING)
+        mutate { cur ->
+            cur.copy(
+                tasks = cur.tasks + newTask,
+                voltActionDate = effectiveDate,
+                voltActionsUsedToday = effectiveUsed,
+                voltActionUsage = listOf(usageRec) + cur.voltActionUsage,
+                voltMessages = cur.voltMessages.map { if (it.id == messageId) updatedMsg else it },
+            ).let(::recomputeHistoryAndAchievements)
+        }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("task", newTask.id, "upsert") { firestoreSync?.upsertTask(newTask) ?: PathResult.Success(Unit) }
+            syncOrEnqueue("volt_message", updatedMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(updatedMsg) ?: PathResult.Success(Unit) }
+        }
+        return PathResult.Success("Added \"$title\" to today's planner ($effectiveUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used).")
+    }
+
+    override suspend fun cancelVoltPendingAction(messageId: String) {
+        var updatedMsg: VoltMessage? = null
+        mutate { cur ->
+            cur.copy(
+                voltMessages = cur.voltMessages.map {
+                    if (it.id == messageId) it.copy(pendingAction = null).also { m -> updatedMsg = m } else it
+                },
+            )
+        }
+        if (hasFirebaseSession()) updatedMsg?.let { m ->
+            syncOrEnqueue("volt_message", m.id, "upsert") { firestoreSync?.syncVoltMessageFull(m) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun clearVoltHistory() {
+        val ids = _snapshot.value.voltMessages.map { it.id }
+        mutate { it.copy(voltMessages = emptyList()) }
+        if (hasFirebaseSession() && ids.isNotEmpty()) {
+            syncOrEnqueue("volt_clear", ids.joinToString(","), "delete") {
+                firestoreSync?.clearVoltMessages(ids) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun updateAppRestriction(config: AppRestrictionConfig) {
+        mutate { snap -> snap.copy(pathLock = snap.pathLock.copy(configs = snap.pathLock.configs + (config.appId to config))) }
+        if (hasFirebaseSession()) {
+            val pl = _snapshot.value.pathLock
+            syncOrEnqueue("path_lock", "prefs", "upsert") { firestoreSync?.syncPathLockPrefs(pl) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun setPathLockStatus(status: LockSessionStatus, message: String?) {
+        // Runtime blocking state stays strictly device-local per PATH LOCK design.
+        val now = System.currentTimeMillis()
+        mutate { snap ->
+            snap.copy(
+                pathLock = snap.pathLock.copy(
+                    status = status,
+                    lastActivationAt = if (status == LockSessionStatus.ACTIVE) now else snap.pathLock.lastActivationAt,
+                    lastDeactivationAt = if (status == LockSessionStatus.READY) now else snap.pathLock.lastDeactivationAt,
+                    lastActivationMessage = message,
+                )
+            )
+        }
+    }
+
+    override suspend fun updatePathLockSchedule(enabled: Boolean, start: String, end: String) {
+        mutate { snap -> snap.copy(pathLock = snap.pathLock.copy(scheduleEnabled = enabled, scheduleStart = start, scheduleEnd = end)) }
+        if (hasFirebaseSession()) {
+            val pl = _snapshot.value.pathLock
+            syncOrEnqueue("path_lock", "prefs", "upsert") { firestoreSync?.syncPathLockPrefs(pl) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun markNotificationRead(id: String) {
+        var updated: NotificationItem? = null
+        mutate { snap ->
+            snap.copy(
+                notifications = snap.notifications.map {
+                    if (it.id == id) it.copy(read = true).also { n -> updated = n } else it
+                },
+            )
+        }
+        if (hasFirebaseSession()) updated?.let { n ->
+            syncOrEnqueue("notification", n.id, "upsert") { firestoreSync?.syncNotification(n) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun markAllNotificationsRead() {
+        val ids = _snapshot.value.notifications.filterNot { it.read }.map { it.id }
+        mutate { snap -> snap.copy(notifications = snap.notifications.map { it.copy(read = true) }) }
+        if (hasFirebaseSession() && ids.isNotEmpty()) {
+            syncOrEnqueue("notification_mark_all", "all", "update") {
+                firestoreSync?.markAllNotificationsRead(ids) ?: PathResult.Success(Unit)
+            }
+        }
+    }
+
+    override suspend fun createLocalBackup(): PathResult<BackupRecord> = runCatching {
+        val record = store.createBackupFile(_snapshot.value)
+        mutate { it.copy(backups = listOf(record) + it.backups) }
+        if (hasFirebaseSession()) {
+            syncOrEnqueue("backup", record.id, "upsert") {
+                firestoreSync?.syncBackupMetadata(record) ?: PathResult.Success(Unit)
+            }
+        }
+        PathResult.Success(record)
+    }.getOrElse { PathResult.Error(it.message ?: "Backup failed.") }
+
+    override suspend fun verifyBackup(record: BackupRecord): PathResult<Boolean> = store.verifyBackupFile(record)
+
+    override suspend fun restoreBackup(record: BackupRecord): PathResult<String> {
+        val res = store.restoreBackupFile(record, _snapshot.value)
+        return when (res) {
+            is PathResult.Success -> {
+                mutex.withLock { _snapshot.value = res.value }
+                PathResult.Success("Restored backup ${record.fileName} (SHA-256 verified).")
+            }
+            is PathResult.Error -> res
+        }
+    }
+
+    override suspend fun syncWithRenderIfAvailable(): PathResult<String> {
+        if (hasFirebaseSession()) {
+            val uid = firestoreSync?.activeUid()
+            if (uid != null) {
+                val report = flushPendingOutbox()
+                pullCloudDataIntoLocal(uid)
+                _isOnline.value = report == null || report.retried == 0
+                val msg = when {
+                    report != null && report.remaining > 0 ->
+                        "Synced with Firestore (${report.remaining} offline item(s) waiting to retry)."
+                    report != null && report.succeeded > 0 ->
+                        "Synced with Firestore (${report.succeeded} queued item(s) uploaded)."
+                    else -> "Synced with Firebase Firestore (Spark)."
+                }
+                return PathResult.Success(msg)
+            }
+        }
+        val ok = remote.healthCheck()
+        _isOnline.value = ok
+        if (!ok) {
+            return PathResult.Error("Render backend unreachable — changes safely queued locally.", isOffline = true)
+        }
+
+        val snap = _snapshot.value
+        val localUser = snap.currentUser
+        val token = currentAccessToken()
+        if (localUser == null || token.isNullOrBlank()) {
+            return PathResult.Success("Connected to https://path8.onrender.com")
+        }
+
+        return when (val meResp = executeWithAuthRefresh { active -> remote.fetchCurrentUser(active) }) {
+            is RemoteAuthResponse.Unreachable -> {
+                _isOnline.value = false
+                PathResult.Error("Render backend unreachable — changes safely queued locally.", isOffline = true)
+            }
+            is RemoteAuthResponse.Rejected -> PathResult.Error(meResp.message)
+            is RemoteAuthResponse.Authenticated -> {
+                val serverUser = meResp.user
+                if (serverUser.id != localUser.id) {
+                    return PathResult.Error("Session user mismatch — skipped profile sync to protect account data.")
+                }
+                reconcileOnboardingWithServer(localUser, serverUser)
+            }
+        }
+    }
+
+    /**
+     * Safe one-time migration & offline retry for onboarding data.
+     * - Only sends fields that are missing/empty on the server AND reliably populated locally.
+     * - Never overwrites valid server data with empty defaults.
+     * - Marks only genuinely synced onboarding receipts as synced (never on bare /api/health).
+     */
+    private suspend fun reconcileOnboardingWithServer(
+        localUser: UserProfile,
+        initialServerUser: UserProfile,
+    ): PathResult<String> {
+        var latestServer = initialServerUser
+        val syncedActions = mutableSetOf<String>()
+
+        // Server already complete: adopt authoritative server state and clear obsolete onboarding receipts.
+        if (initialServerUser.personalizationStep == "complete" || initialServerUser.onboardingCompleted) {
+            val merged = mergeRemoteUser(localUser, initialServerUser)
+            val allOnboardingActions = setOf(
+                "update_language",
+                "update_role",
+                "update_goals",
+                "update_discovery",
+                "update_screen_time",
+                "complete_onboarding",
+            )
+            applySyncedUser(merged, allOnboardingActions)
+            return PathResult.Success("Account profile synced with https://path8.onrender.com")
+        }
+
+        // 1. Language
+        if (latestServer.language == null && localUser.language != null) {
+            when (val r = executeWithAuthRefresh { active -> remote.updateOnboardingLanguage(active, localUser.language) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    latestServer = r.user
+                    syncedActions += "update_language"
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return PathResult.Error("Sync paused — connection lost.", isOffline = true)
+                }
+                is RemoteAuthResponse.Rejected -> Unit
+            }
+        } else if (latestServer.language != null) {
+            syncedActions += "update_language"
+        }
+
+        // 2. Role (never change after complete)
+        if (latestServer.role == null && localUser.role != null && latestServer.personalizationStep != "complete") {
+            when (val r = executeWithAuthRefresh { active -> remote.updateUserRole(active, localUser.role) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    latestServer = r.user
+                    syncedActions += "update_role"
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return PathResult.Error("Sync paused — connection lost.", isOffline = true)
+                }
+                is RemoteAuthResponse.Rejected -> Unit
+            }
+        } else if (latestServer.role != null) {
+            syncedActions += "update_role"
+        }
+
+        // 3. Goals
+        if (latestServer.goals.isEmpty() && localUser.goals.isNotEmpty()) {
+            when (val r = executeWithAuthRefresh { active -> remote.updateGoals(active, localUser.goals) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    latestServer = r.user
+                    syncedActions += "update_goals"
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return PathResult.Error("Sync paused — connection lost.", isOffline = true)
+                }
+                is RemoteAuthResponse.Rejected -> Unit
+            }
+        } else if (latestServer.goals.isNotEmpty()) {
+            syncedActions += "update_goals"
+        }
+
+        // 4. Discovery source
+        if (latestServer.discoverySource.isNullOrBlank() && !localUser.discoverySource.isNullOrBlank()) {
+            when (val r = executeWithAuthRefresh { active -> remote.updateDiscoverySource(active, localUser.discoverySource) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    latestServer = r.user
+                    syncedActions += "update_discovery"
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return PathResult.Error("Sync paused — connection lost.", isOffline = true)
+                }
+                is RemoteAuthResponse.Rejected -> Unit
+            }
+        } else if (!latestServer.discoverySource.isNullOrBlank()) {
+            syncedActions += "update_discovery"
+        }
+
+        // 5. Screen-time estimate
+        if (latestServer.screenTimeGuessMinutes == null && localUser.screenTimeGuessMinutes != null) {
+            when (val r = executeWithAuthRefresh { active -> remote.updateScreenTimeEstimate(active, localUser.screenTimeGuessMinutes) }) {
+                is RemoteAuthResponse.Authenticated -> {
+                    latestServer = r.user
+                    syncedActions += "update_screen_time"
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return PathResult.Error("Sync paused — connection lost.", isOffline = true)
+                }
+                is RemoteAuthResponse.Rejected -> Unit
+            }
+        } else if (latestServer.screenTimeGuessMinutes != null) {
+            syncedActions += "update_screen_time"
+        }
+
+        // 6. Complete onboarding only if locally completed and server is still incomplete
+        if (localUser.onboardingCompleted && latestServer.personalizationStep != "complete") {
+            val effectiveActual = localUser.actualDailyScreenMinutes ?: latestServer.actualDailyScreenMinutes
+            when (
+                val r = executeWithAuthRefresh { active ->
+                    remote.updateScreenTimeResult(
+                        sessionToken = active,
+                        permissionStatus = localUser.screenTimePermissionStatus ?: latestServer.screenTimePermissionStatus,
+                        actualMinutes = effectiveActual,
+                        period = localUser.screenTimePeriod ?: latestServer.screenTimePeriod,
+                        complete = true,
+                    )
+                }
+            ) {
+                is RemoteAuthResponse.Authenticated -> {
+                    latestServer = r.user
+                    syncedActions += "complete_onboarding"
+                }
+                is RemoteAuthResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return PathResult.Error("Sync paused — connection lost.", isOffline = true)
+                }
+                is RemoteAuthResponse.Rejected -> Unit
+            }
+        } else if (latestServer.personalizationStep == "complete") {
+            syncedActions += "complete_onboarding"
+        }
+
+        val merged = mergeRemoteUser(localUser, latestServer)
+        applySyncedUser(merged, syncedActions)
+        val remaining = _snapshot.value.pendingSyncCount
+        return if (remaining == 0) {
+            PathResult.Success("Connected and synced with https://path8.onrender.com")
+        } else {
+            PathResult.Success("Profile synced ($remaining offline item(s) still queued).")
+        }
+    }
+
+    private fun mergeRemoteUser(local: UserProfile, remoteUser: UserProfile): UserProfile = remoteUser.copy(
+        fullName = remoteUser.fullName.takeIf { it.isNotBlank() && !it.equals(remoteUser.username, true) }
+            ?: local.fullName.ifBlank { remoteUser.fullName },
+        email = remoteUser.email.ifBlank { local.email },
+        avatarDataUrl = remoteUser.avatarDataUrl ?: local.avatarDataUrl,
+        role = remoteUser.role ?: local.role,
+        language = remoteUser.language ?: local.language,
+        goals = remoteUser.goals.ifEmpty { local.goals },
+        discoverySource = remoteUser.discoverySource ?: local.discoverySource,
+        screenTimeGuessMinutes = remoteUser.screenTimeGuessMinutes ?: local.screenTimeGuessMinutes,
+        actualDailyScreenMinutes = remoteUser.actualDailyScreenMinutes ?: local.actualDailyScreenMinutes,
+        screenTimePermissionStatus = remoteUser.screenTimePermissionStatus ?: local.screenTimePermissionStatus,
+        screenTimePeriod = remoteUser.screenTimePeriod ?: local.screenTimePeriod,
+        personalizationStep = remoteUser.personalizationStep ?: local.personalizationStep,
+        onboardingCompleted = remoteUser.onboardingCompleted || local.onboardingCompleted,
+        streakDays = maxOf(remoteUser.streakDays, local.streakDays),
+    )
+
+    private suspend fun applySyncedUser(user: UserProfile, syncedActions: Set<String>) {
+        mutate { snap ->
+            val now = System.currentTimeMillis()
+            val updatedReceipts = snap.offlineSyncReceipts.map { rec ->
+                if (!rec.synced && rec.entityType == "user" && rec.entityId == user.id && rec.action in syncedActions) {
+                    rec.copy(synced = true, syncedAt = now)
+                } else rec
+            }
+            snap.copy(
+                currentUser = user,
+                settings = user.language?.let { snap.settings.copy(language = it) } ?: snap.settings,
+                offlineSyncReceipts = updatedReceipts,
+                pendingSyncCount = updatedReceipts.count { !it.synced },
+            )
+        }
+    }
+
+    private suspend fun mutate(transform: (PathAppSnapshot) -> PathAppSnapshot) {
+        mutex.withLock {
+            val updated = transform(_snapshot.value)
+            _snapshot.value = updated
+            store.save(updated)
+        }
+    }
+
+    private fun awardPointsWithAudit(
+        snap: PathAppSnapshot,
+        studentId: String,
+        studentName: String,
+        sourceType: String,
+        sourceId: String,
+        classroomId: String,
+        earnedMarks: Double,
+        totalMarks: Double,
+        title: String,
+        requestFirstBonus: Boolean,
+    ): PathAppSnapshot {
+        val alreadyAwarded = snap.firstSubmissionBonuses.any { it.sourceType == sourceType && it.sourceId == sourceId }
+        val awardBonus = requestFirstBonus && !alreadyAwarded
+        val calc = PathScoringEngine.calculateAutoPoints(earnedMarks, totalMarks, awardBonus)
+        val entry = PointLedgerEntry("pts_${uid()}", studentId, sourceType, sourceId, classroomId, earnedMarks, totalMarks, calc.basePoints, calc.bonusPoints, calc.finalPoints, title)
+        val prevTotal = snap.currentUser?.takeIf { it.id == studentId }?.pathPoints ?: snap.pointLedger.filter { it.studentId == studentId }.sumOf { it.finalPoints }
+        val newTotal = ((prevTotal + calc.finalPoints) * 100.0).toInt() / 100.0
+        val audit = StudentPointAuditRecord("spa_${uid()}", studentId, entry.id, prevTotal, calc.finalPoints, newTotal, title)
+        val bonuses = if (awardBonus) listOf(FirstSubmissionBonusRecord("fsb_${uid()}", sourceType, sourceId, classroomId, studentId)) + snap.firstSubmissionBonuses else snap.firstSubmissionBonuses
+        val alerts = if (PathScoringEngine.evaluateLowMarkAlert(earnedMarks, totalMarks)) {
+            listOf(ParentLowMarkAlert("lmt_${uid()}", studentId, studentName, title, (earnedMarks / totalMarks) * 100.0)) + snap.parentLowMarkAlerts
+        } else snap.parentLowMarkAlerts
+
+        // Rank snapshot & overtake event detection inside classroom
+        val cls = snap.classrooms.firstOrNull { it.id == classroomId }
+        val prevSnap = snap.classroomRankSnapshots.firstOrNull { it.classroomId == classroomId && it.studentId == studentId }
+        val updatedMembers = cls?.members?.map { if (it.userId == studentId) it.copy(points = newTotal) else it }?.sortedByDescending { it.points }
+            ?.mapIndexed { idx, m -> m.copy(rank = idx + 1) }
+        val newRank = updatedMembers?.firstOrNull { it.userId == studentId }?.rank ?: 1
+        val newRankSnap = ClassroomRankSnapshotRecord("crs_${uid()}", classroomId, studentId, studentName, newRank, newTotal)
+        val rankEvents = if (prevSnap != null && newRank < prevSnap.rank) {
+            listOf(ClassroomRankEventRecord("cre_${uid()}", classroomId, studentId, studentName, prevSnap.rank, newRank, newTotal)) + snap.classroomRankEvents
+        } else snap.classroomRankEvents
+        val topThree = if (newRank in 1..3 && cls != null) {
+            listOf(ParentTopThreeAchievementRecord("pt3_${uid()}", studentId, studentName, classroomId, cls.name, newRank, newTotal)) + snap.parentTopThreeAchievements
+        } else snap.parentTopThreeAchievements
+
+        return snap.copy(
+            currentUser = snap.currentUser?.let { if (it.id == studentId) it.copy(pathPoints = newTotal) else it },
+            classrooms = if (cls != null && updatedMembers != null) snap.classrooms.map { if (it.id == classroomId) it.copy(members = updatedMembers) else it } else snap.classrooms,
+            pointLedger = listOf(entry) + snap.pointLedger,
+            studentPointAudit = listOf(audit) + snap.studentPointAudit,
+            firstSubmissionBonuses = bonuses,
+            parentLowMarkAlerts = alerts,
+            classroomRankSnapshots = listOf(newRankSnap) + snap.classroomRankSnapshots,
+            classroomRankEvents = rankEvents,
+            parentTopThreeAchievements = topThree,
+        )
+    }
+
+    private fun PathAppSnapshot.withSyncReceipt(
+        entityType: String,
+        entityId: String,
+        action: String,
+        synced: Boolean = false,
+    ): PathAppSnapshot {
+        val rec = OfflineSyncReceipt("osr_${uid()}", "mut_${uid()}", entityType, entityId, action, synced = synced)
+        val updated = (listOf(rec) + offlineSyncReceipts).take(200)
+        return copy(offlineSyncReceipts = updated, pendingSyncCount = updated.count { !it.synced })
+    }
+
+    private fun recomputeHistoryAndAchievements(snap: PathAppSnapshot): PathAppSnapshot {
+        val grouped = snap.tasks.groupBy { it.scheduledDate }
+        val focusByDay = snap.focusSessions.sumOf { it.completedMinutes }
+        val history = grouped.map { (date, tasks) ->
+            val req = tasks.filter { it.isRequired }
+            val done = req.count { it.completed }
+            val onSched = req.count { it.completed && it.onSchedule }
+            val pct = if (req.isEmpty()) 0.0 else (done.toDouble() / req.size) * 100.0
+            PlannerDailyHistory(date, req.size, done, onSched, pct, focusByDay)
+        }.sortedByDescending { it.date }
+        val anyDone = snap.tasks.any { it.completed }
+        val streak = history.takeWhile { it.requiredTotal > 0 && it.requiredCompleted == it.requiredTotal }.size
+        val points = snap.currentUser?.pathPoints ?: 0.0
+        val hasFirstBonus = snap.pointLedger.any { it.bonusPoints > 0 }
+        val achs = snap.achievements.map { a ->
+            when (a.key) {
+                "first_task" -> a.copy(unlocked = anyDone, progress = if (anyDone) 1.0 else 0.0)
+                "streak_7" -> a.copy(unlocked = streak >= 7, progress = streak.toDouble())
+                "focus_60" -> a.copy(unlocked = focusByDay >= 60, progress = focusByDay.toDouble())
+                "points_100" -> a.copy(unlocked = points >= 100.0, progress = points)
+                "first_sub" -> a.copy(unlocked = hasFirstBonus, progress = if (hasFirstBonus) 1.0 else 0.0)
+                else -> a
+            }
+        }
+        return snap.copy(history = history, achievements = achs, currentUser = snap.currentUser?.copy(streakDays = streak))
+    }
+
+    /**
+     * Resolves the active access token from Keystore-backed storage, falling back to any
+     * unmigrated legacy plaintext token only if secure migration has not yet succeeded.
+     */
+    internal fun currentAccessToken(): String? =
+        tokenStore?.read()?.accessToken?.takeIf { it.isNotBlank() }
+            ?: _snapshot.value.sessionToken?.takeIf { it.isNotBlank() }
+
+    /**
+     * Persists the full token bundle into secure storage (write + read-back verification).
+     * Returns null for `PathAppSnapshot.sessionToken` when securely persisted; falls back to
+     * retaining the access token in the snapshot ONLY if secure storage is unavailable/fails
+     * so the user is never silently logged out.
+     */
+    private fun persistTokenBundle(resp: RemoteAuthResponse.Authenticated): String? {
+        val bundle = resp.tokenBundle ?: resp.token?.takeIf { it.isNotBlank() }?.let {
+            MobileTokenBundle(accessToken = it, refreshToken = resp.refreshToken)
+        } ?: return null
+        val storeRef = tokenStore ?: return bundle.accessToken
+        return if (storeRef.save(bundle)) null else bundle.accessToken
+    }
+
+    /**
+     * Executes an authenticated gateway request with single-flight refresh-token rotation.
+     * - Concurrent 401s serialize on [refreshMutex]; only one `/api/auth/mobile/refresh` call runs.
+     * - Rotated tokens are persisted atomically before releasing the lock.
+     * - On refresh 401/403 (revoked/expired family), tokens are cleared while `currentUser`
+     *   and all local user data are preserved intact.
+     * - On network error/unreachable during refresh, existing tokens remain untouched.
+     */
+    internal suspend fun executeWithAuthRefresh(
+        block: suspend (accessToken: String) -> RemoteAuthResponse,
+    ): RemoteAuthResponse {
+        val initialToken = currentAccessToken()
+            ?: return RemoteAuthResponse.Rejected("Your session has expired. Please sign in again.", statusCode = 401)
+
+        val first = block(initialToken)
+        if (first !is RemoteAuthResponse.Rejected || first.statusCode != 401) {
+            return first
+        }
+
+        val tokenToRetry: String = refreshMutex.withLock {
+            val latest = tokenStore?.read()
+            if (latest != null && latest.accessToken.isNotBlank() && latest.accessToken != initialToken) {
+                // Another concurrent request already rotated the token bundle.
+                return@withLock latest.accessToken
+            }
+
+            val refreshToken = latest?.refreshToken?.takeIf { it.isNotBlank() }
+                ?: return@executeWithAuthRefresh first
+
+            when (val refreshed = remote.refreshMobileSession(refreshToken)) {
+                is MobileRefreshResponse.Refreshed -> {
+                    val saved = tokenStore?.save(refreshed.tokens) == true
+                    if (!saved) {
+                        // Persist access token in snapshot fallback rather than dropping rotated auth.
+                        mutate { it.copy(sessionToken = refreshed.tokens.accessToken) }
+                    } else {
+                        mutate { it.copy(sessionToken = null) }
+                    }
+                    refreshed.tokens.accessToken
+                }
+                is MobileRefreshResponse.Revoked -> {
+                    tokenStore?.clear()
+                    mutate { it.copy(sessionToken = null) }
+                    return@executeWithAuthRefresh RemoteAuthResponse.Rejected(
+                        message = refreshed.message,
+                        statusCode = 401,
+                    )
+                }
+                is MobileRefreshResponse.Unreachable -> {
+                    _isOnline.value = false
+                    return@executeWithAuthRefresh RemoteAuthResponse.Unreachable(refreshed.reason)
+                }
+            }
+        }
+
+        return block(tokenToRetry)
+    }
+
+    private fun hasFirebaseSession(): Boolean = firestoreSync?.activeUid() != null
+
+    private suspend fun syncProfileToFirestore(profile: UserProfile) {
+        val providers = GoogleCredentialHelper.currentProviders()
+        syncOrEnqueue("user", profile.id, "upsert") {
+            firestoreSync?.upsertUserProfile(
+                profile = profile,
+                authProviders = providers.ifEmpty { listOf("password") },
+                hasPassword = providers.any { it == "password" },
+                profileVisibility = _snapshot.value.profileVisibility,
+                allowFriendRequests = _snapshot.value.allowFriendRequests,
+            ) ?: PathResult.Success(Unit)
+        }
+    }
+
+    private suspend fun syncOrEnqueue(
+        entityType: String,
+        entityId: String,
+        action: String,
+        block: suspend () -> PathResult<*>,
+    ) {
+        val uid = firestoreSync?.activeUid() ?: return
+        val res = block()
+        if (res is PathResult.Error) {
+            outbox?.enqueue(uid, entityType, entityId, action, lastError = res.message)
+            val count = outbox?.pendingCount(uid) ?: _snapshot.value.pendingSyncCount
+            mutate { it.copy(pendingSyncCount = count) }
+        }
+    }
+
+    private suspend fun flushPendingOutbox(force: Boolean = false): com.path.app.data.local.OutboxFlushReport? {
+        val uid = firestoreSync?.activeUid() ?: return null
+        val personal = firestoreSync
+        val collab = collabSync ?: return null
+        val queue = outbox ?: return null
+        val report = queue.flush(uid, force = force) { mutation ->
+            PathCloudSyncBridge.replayMutation(mutation, _snapshot.value, personal, collab)
+        }
+        mutate { it.copy(pendingSyncCount = report.remaining) }
+        return report
+    }
+
+    private suspend fun syncAwardEffects(
+        beforeLedgerIds: Set<String>,
+        beforeAuditIds: Set<String>,
+        beforeAlertIds: Set<String>,
+        beforeEventIds: Set<String>,
+        beforeTop3Ids: Set<String>,
+        classroomId: String,
+    ) {
+        val uid = firestoreSync?.activeUid() ?: return
+        val snap = _snapshot.value
+        val newLedger = snap.pointLedger.filter { it.id !in beforeLedgerIds }
+        // Points ledger, point audits, rank snapshots/events, low-mark alerts, and top-3
+        // achievements are strictly server-controlled via Auth Broker (no direct client writes).
+        if (brokerClient.isConfigured && newLedger.isNotEmpty()) {
+            val idToken = GoogleCredentialHelper.currentIdToken()
+            if (!idToken.isNullOrBlank()) {
+                newLedger.forEach { entry ->
+                    runCatching {
+                        brokerClient.awardVerifiedPoints(
+                            firebaseIdToken = idToken,
+                            sourceType = entry.sourceType,
+                            sourceId = entry.sourceId,
+                            classroomId = entry.classroomId ?: classroomId,
+                            studentId = entry.studentId,
+                            title = entry.reason,
+                        )
+                    }
+                }
+            }
+        }
+        snap.currentUser?.takeIf { it.id == uid }?.let { syncProfileToFirestore(it) }
+    }
+
+    private suspend fun completeBrokerSignIn(payload: com.path.app.data.firebase.BrokerAuthPayload): PathResult<UserProfile> {
+        val fbUser = when (val res = GoogleCredentialHelper.signInFirebaseWithCustomToken(payload.customToken)) {
+            is PathResult.Success -> res.value
+            is PathResult.Error -> return res
+        }
+        _isOnline.value = true
+        val cloudExisting = (firestoreSync?.fetchUserProfile(fbUser.uid) as? PathResult.Success)?.value
+        val profile = (cloudExisting ?: UserProfile(
+            id = fbUser.uid,
+            username = payload.username,
+            email = payload.recoveryEmail,
+            fullName = payload.fullName,
+        )).copy(
+            id = fbUser.uid,
+            username = cloudExisting?.username?.takeIf { it.isNotBlank() } ?: payload.username,
+            email = cloudExisting?.email?.takeIf { it.isNotBlank() } ?: payload.recoveryEmail,
+            fullName = cloudExisting?.fullName?.takeIf { it.isNotBlank() } ?: payload.fullName,
+        )
+        syncOrEnqueue("user", profile.id, "upsert") {
+            firestoreSync?.upsertUserProfile(
+                profile = profile,
+                authProviders = payload.authProviders.ifEmpty { listOf("password") },
+                hasPassword = true,
+                profileVisibility = _snapshot.value.profileVisibility,
+                allowFriendRequests = _snapshot.value.allowFriendRequests,
+            ) ?: PathResult.Success(Unit)
+        }
+        mutate { snap ->
+            snap.copy(
+                currentUser = profile,
+                notificationPreferences = snap.notificationPreferences ?: NotificationPreferencesRecord(profile.id),
+                settings = profile.language?.let { l -> snap.settings.copy(language = l) } ?: snap.settings,
+            )
+        }
+        flushPendingOutbox()
+        pullCloudDataIntoLocal(profile.id)
+        return PathResult.Success(profile)
+    }
+
+    private suspend fun pullCloudDataIntoLocal(uid: String) {
+        val fullPersonal = (personalRestorer?.restorePersonalState(uid) as? PathResult.Success)?.value
+        val effectiveRole = fullPersonal?.profile?.role ?: _snapshot.value.currentUser?.role
+        val fullCollab = (collabRestorer?.restoreCollaborativeState(uid, effectiveRole) as? PathResult.Success)?.value
+        val pending = outbox?.listPending(uid).orEmpty()
+
+        if (fullPersonal != null || fullCollab != null) {
+            mutate { snap ->
+                PathCloudSyncBridge.mergeFullRestore(snap, fullPersonal, fullCollab, pending)
+                    .copy(pendingSyncCount = pending.count { !it.permanentFailure })
+            }
+            return
+        }
+
+        // Fallback to minimal delta pull when restorers are not injected (e.g., JVM unit tests).
+        val delta = (firestoreSync?.pullPersonalSnapshot(uid) as? PathResult.Success)?.value ?: return
+        val remoteClasses = (collabSync?.fetchUserClassrooms(uid) as? PathResult.Success)?.value.orEmpty()
+        mutate { snap ->
+            val mergedTasks = (delta.tasks + snap.tasks.filter { l -> delta.tasks.none { it.id == l.id } })
+                .sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" }))
+            val mergedFocus = (delta.focusSessions + snap.focusSessions.filter { l -> delta.focusSessions.none { it.id == l.id } })
+            val mergedNotifs = (delta.notifications + snap.notifications.filter { l -> delta.notifications.none { it.id == l.id } })
+            val mergedHistory = (delta.history + snap.history.filter { l -> delta.history.none { it.date == l.date } })
+                .sortedByDescending { it.date }
+            val mergedClasses = if (remoteClasses.isNotEmpty()) {
+                remoteClasses + snap.classrooms.filter { l -> remoteClasses.none { it.id == l.id } }
+            } else snap.classrooms
+            snap.copy(
+                settings = delta.settings ?: snap.settings,
+                profileVisibility = delta.profileVisibility ?: snap.profileVisibility,
+                allowFriendRequests = delta.allowFriendRequests ?: snap.allowFriendRequests,
+                weekStartsOn = delta.weekStartsOn ?: snap.weekStartsOn,
+                tasks = mergedTasks,
+                focusSessions = mergedFocus,
+                notifications = mergedNotifs,
+                history = mergedHistory,
+                classrooms = mergedClasses,
+            )
+        }
+    }
+
+    private fun uid(): String = UUID.randomUUID().toString().take(8)
+    private fun Double.ifZero(fallback: Double): Double = if (this <= 0.0) fallback else this
+}

@@ -1,0 +1,435 @@
+package com.path.app.ui.state
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.path.app.data.android.PathLockMonitor
+import com.path.app.data.android.PathSoundEngine
+import com.path.app.domain.model.*
+import com.path.app.domain.repository.LockScreenTimeGateway
+import com.path.app.domain.repository.PathDataRepository
+import com.path.app.domain.repository.PathResult
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+enum class AppScreen {
+    WELCOME,
+    LOGIN,
+    SIGNUP,
+    FORGOT_PASSWORD,
+    ONBOARDING_LANGUAGE,
+    ONBOARDING_ROLE,
+    ONBOARDING_GOALS,
+    ONBOARDING_DISCOVERY,
+    ONBOARDING_SCREEN_TIME_INTRO,
+    ONBOARDING_SCREEN_TIME_GUESS,
+    ONBOARDING_SCREEN_TIME_REVEAL,
+    MAIN_SHELL,
+}
+
+enum class SubOverlay {
+    NONE,
+    PLANNER,
+    FOCUS_TIMER,
+    STUDY_PLAN,
+    CLASSROOMS,
+    CLASSROOM_DETAIL,
+    CHALLENGES,
+    SMARTMARK,
+    QUESTION_BANK,
+    ACHIEVEMENTS,
+    NOTIFICATIONS,
+    SEARCH,
+    SCANNER,
+    VOLT,
+    LOCK_DEACTIVATE,
+    RESTRICTION_EDITOR,
+}
+
+data class PathUiState(
+    val hydrated: Boolean = false,
+    val screen: AppScreen = AppScreen.WELCOME,
+    val studentTab: StudentNavTab = StudentNavTab.HOME,
+    val teacherTab: TeacherNavTab = TeacherNavTab.HOME,
+    val parentTab: ParentNavTab = ParentNavTab.HOME,
+    val overlay: SubOverlay = SubOverlay.NONE,
+    val activeClassroomId: String? = null,
+    val activeSmartMarkId: String? = null,
+    val activeManagedAppId: String? = null,
+    val activeGroupId: String? = null,
+    val isBusy: Boolean = false,
+    val feedbackError: String? = null,
+    val feedbackInfo: String? = null,
+    val screenTimeMeasurement: ScreenTimeMeasurement = ScreenTimeMeasurement("not_checked"),
+    val showFullChargeCelebration: Boolean = false,
+    val voltMood: VoltMood = VoltMood.IDLE,
+    val lastDetectedRestrictedApp: String? = null,
+)
+
+class PathViewModel(
+    val repository: PathDataRepository,
+    val screenTimeGateway: LockScreenTimeGateway,
+    val soundEngine: PathSoundEngine? = null,
+    val lockMonitor: PathLockMonitor? = null,
+) : ViewModel() {
+
+    val snapshot: StateFlow<PathAppSnapshot> = repository.snapshot
+    val isOnline: StateFlow<Boolean> = repository.isOnline
+    private val _ui = MutableStateFlow(PathUiState())
+    val ui: StateFlow<PathUiState> = _ui.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            repository.hydrate()
+            val user = repository.snapshot.value.currentUser
+            val initialScreen = resolvePostAuthScreen(user)
+            _ui.value = _ui.value.copy(
+                hydrated = true,
+                screen = initialScreen,
+                screenTimeMeasurement = if (screenTimeGateway.hasUsageAccess()) {
+                    screenTimeGateway.getSevenDayAverage()
+                } else {
+                    ScreenTimeMeasurement(status = "denied")
+                },
+            )
+            // Soft background check against Render health endpoint (never blocks UI startup)
+            launch { repository.syncWithRenderIfAvailable() }
+            // Lightweight foreground monitoring loop while PATH LOCK is active and Usage Access is granted
+            launch {
+                while (true) {
+                    delay(12_000L)
+                    val lock = repository.snapshot.value.pathLock
+                    if (lock.status == LockSessionStatus.ACTIVE && screenTimeGateway.hasUsageAccess()) {
+                        val hit = lockMonitor?.detectCurrentForegroundRestrictedApp(lock.configs)
+                        if (hit != null && hit != _ui.value.lastDetectedRestrictedApp) {
+                            _ui.value = _ui.value.copy(lastDetectedRestrictedApp = hit)
+                            lockMonitor?.postFocusReminder(hit)
+                        }
+                    } else if (_ui.value.lastDetectedRestrictedApp != null) {
+                        _ui.value = _ui.value.copy(lastDetectedRestrictedApp = null)
+                    }
+                }
+            }
+        }
+    }
+
+    fun navigate(screen: AppScreen) {
+        _ui.value = _ui.value.copy(screen = screen, feedbackError = null, feedbackInfo = null)
+    }
+
+    fun openOverlay(
+        overlay: SubOverlay,
+        classroomId: String? = null,
+        smartMarkId: String? = null,
+        appId: String? = null,
+        groupId: String? = null,
+    ) {
+        _ui.value = _ui.value.copy(
+            overlay = overlay,
+            activeClassroomId = classroomId ?: _ui.value.activeClassroomId,
+            activeSmartMarkId = smartMarkId ?: _ui.value.activeSmartMarkId,
+            activeManagedAppId = appId ?: _ui.value.activeManagedAppId,
+            activeGroupId = groupId ?: _ui.value.activeGroupId,
+            feedbackError = null,
+        )
+    }
+
+    fun closeOverlay() {
+        _ui.value = _ui.value.copy(overlay = SubOverlay.NONE, feedbackError = null)
+    }
+
+    fun selectStudentTab(tab: StudentNavTab) {
+        _ui.value = _ui.value.copy(studentTab = tab, overlay = SubOverlay.NONE)
+    }
+
+    fun selectTeacherTab(tab: TeacherNavTab) {
+        _ui.value = _ui.value.copy(teacherTab = tab, overlay = SubOverlay.NONE)
+    }
+
+    fun selectParentTab(tab: ParentNavTab) {
+        _ui.value = _ui.value.copy(parentTab = tab, overlay = SubOverlay.NONE)
+    }
+
+    fun clearFeedback() {
+        _ui.value = _ui.value.copy(feedbackError = null, feedbackInfo = null)
+    }
+
+    fun dismissFullCharge() {
+        _ui.value = _ui.value.copy(showFullChargeCelebration = false)
+    }
+
+    fun refreshScreenTime() {
+        val m = if (screenTimeGateway.hasUsageAccess()) {
+            screenTimeGateway.getSevenDayAverage()
+        } else {
+            ScreenTimeMeasurement(status = "denied")
+        }
+        _ui.value = _ui.value.copy(screenTimeMeasurement = m)
+    }
+
+    fun login(username: String, password: String) = launchBusy {
+        when (val r = repository.auth.login(username, password)) {
+            is PathResult.Success -> {
+                _ui.value = _ui.value.copy(
+                    screen = resolvePostAuthScreen(r.value),
+                    feedbackError = null,
+                )
+            }
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun signup(username: String, email: String, fullName: String, password: String) = launchBusy {
+        when (val r = repository.auth.signup(username, email, fullName, password)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(screen = AppScreen.ONBOARDING_LANGUAGE, feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun requestReset(emailOrUsername: String) = launchBusy {
+        when (val r = repository.auth.requestPasswordReset(emailOrUsername)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = r.value, feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun signInWithGoogle(context: android.content.Context) = launchBusy {
+        when (val tokenRes = com.path.app.data.firebase.GoogleCredentialHelper.requestInteractiveGoogleIdToken(context)) {
+            is com.path.app.data.firebase.GoogleTokenResult.Cancelled -> {
+                _ui.value = _ui.value.copy(isBusy = false)
+            }
+            is com.path.app.data.firebase.GoogleTokenResult.Error -> {
+                _ui.value = _ui.value.copy(feedbackError = tokenRes.message)
+            }
+            is com.path.app.data.firebase.GoogleTokenResult.Success -> {
+                when (val r = repository.auth.signInWithGoogle(tokenRes.idToken)) {
+                    is PathResult.Success -> _ui.value = _ui.value.copy(
+                        screen = resolvePostAuthScreen(r.value),
+                        feedbackError = null,
+                    )
+                    is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+                }
+            }
+        }
+    }
+
+    fun linkGoogleAccount(context: android.content.Context) = launchBusy {
+        when (val tokenRes = com.path.app.data.firebase.GoogleCredentialHelper.requestInteractiveGoogleIdToken(context)) {
+            is com.path.app.data.firebase.GoogleTokenResult.Cancelled -> {
+                _ui.value = _ui.value.copy(isBusy = false)
+            }
+            is com.path.app.data.firebase.GoogleTokenResult.Error -> {
+                _ui.value = _ui.value.copy(feedbackError = tokenRes.message)
+            }
+            is com.path.app.data.firebase.GoogleTokenResult.Success -> {
+                when (val r = repository.auth.linkGoogleAccount(tokenRes.idToken)) {
+                    is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = r.value, feedbackError = null)
+                    is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+                }
+            }
+        }
+    }
+
+    fun linkUsernamePassword(username: String, password: String, recoveryEmail: String?) = launchBusy {
+        when (val r = repository.auth.linkUsernamePassword(username, password, recoveryEmail)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = r.value, feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun currentAuthProviders(): List<String> = repository.auth.currentAuthProviders()
+
+    fun previewLanguage(language: AppLanguage) {
+        viewModelScope.launch { repository.updateSettings { it.copy(language = language) } }
+    }
+
+    fun saveLanguage(language: AppLanguage) = launchBusy {
+        when (val r = repository.auth.updateOnboardingLanguage(language)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(screen = AppScreen.ONBOARDING_ROLE)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun saveRole(role: UserRole) = launchBusy {
+        when (val r = repository.auth.updateUserRole(role)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(screen = AppScreen.ONBOARDING_GOALS)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun saveGoals(goals: List<String>) = launchBusy {
+        when (val r = repository.auth.updateGoals(goals)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(screen = AppScreen.ONBOARDING_DISCOVERY)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun saveDiscovery(source: String) = launchBusy {
+        when (val r = repository.auth.updateDiscoverySource(source)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(screen = AppScreen.ONBOARDING_SCREEN_TIME_INTRO)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun saveScreenTimeGuess(minutes: Int) = launchBusy {
+        refreshScreenTime()
+        val m = _ui.value.screenTimeMeasurement
+        val actual = m.takeIf { it.status == "granted" }?.dailyAverageMinutes
+        when (val r = repository.auth.updateScreenTimeEstimate(minutes, actual)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(screen = AppScreen.ONBOARDING_SCREEN_TIME_REVEAL, feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun finishOnboarding() = launchBusy {
+        val m = _ui.value.screenTimeMeasurement
+        val actual = m.takeIf { it.status == "granted" }?.dailyAverageMinutes
+        val period = m.takeIf { it.status == "granted" }?.periodLabel
+        val status = when (m.status) {
+            "granted" -> "granted"
+            "denied" -> "denied"
+            else -> "skipped"
+        }
+        when (val r = repository.auth.completeOnboarding(status, actual, period)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(
+                screen = AppScreen.MAIN_SHELL,
+                studentTab = StudentNavTab.HOME,
+                teacherTab = TeacherNavTab.HOME,
+                parentTab = ParentNavTab.HOME,
+                feedbackError = null,
+            )
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    companion object {
+        internal fun resolvePostAuthScreen(user: UserProfile?): AppScreen = when {
+            user == null -> AppScreen.WELCOME
+            user.onboardingCompleted && user.role != null -> AppScreen.MAIN_SHELL
+            user.personalizationStep == "complete" -> if (user.role != null) AppScreen.MAIN_SHELL else AppScreen.ONBOARDING_ROLE
+            user.personalizationStep == "language" -> AppScreen.ONBOARDING_LANGUAGE
+            user.personalizationStep == "q1" -> AppScreen.ONBOARDING_ROLE
+            user.personalizationStep == "q2" -> AppScreen.ONBOARDING_GOALS
+            user.personalizationStep == "q3" -> AppScreen.ONBOARDING_DISCOVERY
+            user.personalizationStep == "q4" -> AppScreen.ONBOARDING_SCREEN_TIME_INTRO
+            user.personalizationStep == "screen_time_intro" -> AppScreen.ONBOARDING_SCREEN_TIME_REVEAL
+            user.language == null -> AppScreen.ONBOARDING_LANGUAGE
+            user.role == null -> AppScreen.ONBOARDING_ROLE
+            user.discoverySource.isNullOrBlank() -> AppScreen.ONBOARDING_DISCOVERY
+            user.role == UserRole.STUDENT && user.screenTimeGuessMinutes == null -> AppScreen.ONBOARDING_SCREEN_TIME_INTRO
+            else -> AppScreen.ONBOARDING_SCREEN_TIME_REVEAL
+        }
+    }
+
+    fun logout() = launchBusy {
+        repository.auth.logout()
+        _ui.value = PathUiState(hydrated = true, screen = AppScreen.WELCOME)
+    }
+
+    fun deleteAccount() = launchBusy {
+        repository.deleteLocalAccountData()
+        _ui.value = PathUiState(hydrated = true, screen = AppScreen.WELCOME, feedbackInfo = "Local account data cleared.")
+    }
+
+    fun toggleTask(taskId: String) {
+        viewModelScope.launch {
+            val today = java.time.LocalDate.now().toString()
+            val beforeReq = repository.snapshot.value.tasks.filter { it.scheduledDate == today && it.isRequired }
+            val wasAllDone = beforeReq.isNotEmpty() && beforeReq.all { it.completed }
+            val prevUnlocked = repository.snapshot.value.achievements.count { it.unlocked }
+            repository.toggleTaskCompleted(taskId)
+            val snap = repository.snapshot.value
+            val afterReq = snap.tasks.filter { it.scheduledDate == today && it.isRequired }
+            val nowAllDone = afterReq.isNotEmpty() && afterReq.all { it.completed }
+            val newUnlocked = snap.achievements.count { it.unlocked }
+            when {
+                !wasAllDone && nowAllDone -> {
+                    _ui.value = _ui.value.copy(showFullChargeCelebration = true)
+                    soundEngine?.playFullChargeSurge(snap.settings)
+                }
+                newUnlocked > prevUnlocked -> soundEngine?.playAchievementChime(snap.settings)
+                else -> soundEngine?.playTaskSpark(snap.settings)
+            }
+        }
+    }
+
+    fun sendVolt(text: String, attachment: VoltAttachmentMeta? = null, extractedText: String? = null) {
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(voltMood = VoltMood.THINKING)
+            val result = repository.sendVoltMessage(text, attachment, extractedText)
+            _ui.value = when (result) {
+                is PathResult.Success -> _ui.value.copy(voltMood = result.value.mood, feedbackError = null)
+                is PathResult.Error -> _ui.value.copy(voltMood = VoltMood.IDLE, feedbackError = result.message)
+            }
+        }
+    }
+
+    fun confirmVoltAction(messageId: String) {
+        viewModelScope.launch {
+            when (val r = repository.confirmVoltPendingAction(messageId)) {
+                is PathResult.Success -> {
+                    _ui.value = _ui.value.copy(voltMood = VoltMood.CELEBRATING, feedbackInfo = r.value)
+                    soundEngine?.playTaskSpark(repository.snapshot.value.settings)
+                }
+                is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+            }
+        }
+    }
+
+    fun cancelVoltAction(messageId: String) {
+        viewModelScope.launch { repository.cancelVoltPendingAction(messageId) }
+    }
+
+    fun createBackup() = launchBusy {
+        when (val r = repository.createLocalBackup()) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = "Backup saved: ${r.value.fileName} (SHA-256 ${r.value.sha256.take(10)}…)")
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun verifyBackup(record: BackupRecord) = launchBusy {
+        when (val r = repository.verifyBackup(record)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = "SHA-256 verified OK for ${record.fileName}.", feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun restoreBackup(record: BackupRecord) = launchBusy {
+        when (val r = repository.restoreBackup(record)) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = r.value, feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    fun syncRender() = launchBusy {
+        when (val r = repository.syncWithRenderIfAvailable()) {
+            is PathResult.Success -> _ui.value = _ui.value.copy(feedbackInfo = r.value, feedbackError = null)
+            is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+        }
+    }
+
+    private fun launchBusy(block: suspend () -> Unit) {
+        viewModelScope.launch {
+            _ui.value = _ui.value.copy(isBusy = true, feedbackError = null)
+            try {
+                block()
+            } finally {
+                _ui.value = _ui.value.copy(isBusy = false)
+            }
+        }
+    }
+
+    class Factory(
+        private val repository: PathDataRepository,
+        private val screenTimeGateway: LockScreenTimeGateway,
+        private val soundEngine: PathSoundEngine? = null,
+        private val lockMonitor: PathLockMonitor? = null,
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T =
+            PathViewModel(repository, screenTimeGateway, soundEngine, lockMonitor) as T
+    }
+}

@@ -1,0 +1,281 @@
+{
+  "entities": {
+    "UsernameReservation": {
+      "title": "UsernameReservation",
+      "description": "Maps lowercase username (3-24 alnum) atomically to a single Firebase Auth uid with zero PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Owning Firebase Auth UID." },
+        "username": { "type": "string", "description": "Original-case username (3-24 alnum)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Must be FieldValue.serverTimestamp()." }
+      },
+      "required": ["uid", "username", "createdAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private authenticated user profile stored at /users/{userId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "fullName": { "type": "string" },
+        "recoveryEmail": { "type": "string" },
+        "role": { "type": "string", "enum": ["STUDENT", "TEACHER", "PARENT"] },
+        "language": { "type": "string", "enum": ["EN", "AR", "FR"] },
+        "goals": { "type": "array" },
+        "discoverySource": { "type": "string" },
+        "screenTimeGuessMinutes": { "type": "integer" },
+        "actualDailyScreenMinutes": { "type": "integer" },
+        "screenTimePermissionStatus": { "type": "string" },
+        "screenTimePeriod": { "type": "string" },
+        "avatarDataUrl": { "type": "string" },
+        "personalizationStep": { "type": "string" },
+        "onboardingCompleted": { "type": "boolean" },
+        "pathPoints": { "type": "number" },
+        "streakDays": { "type": "integer" },
+        "authProviders": { "type": "array" },
+        "hasPassword": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "createdAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Non-PII directory profile for friends, classrooms, and leaderboards.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "username": { "type": "string" },
+        "fullName": { "type": "string" },
+        "role": { "type": "string", "enum": ["STUDENT", "TEACHER", "PARENT"] },
+        "avatarDataUrl": { "type": "string" },
+        "pathPoints": { "type": "number" },
+        "streakDays": { "type": "integer" },
+        "profileVisibility": { "type": "string", "enum": ["public", "friends", "private"] },
+        "allowFriendRequests": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "username", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Owner-only preferences, notification preferences, privacy, and PATH LOCK config.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "updatedAt"]
+    },
+    "PlannerTask": {
+      "title": "PlannerTask",
+      "description": "Student daily planner task.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "subject": { "type": "string" },
+        "scheduledDate": { "type": "string" },
+        "startTime": { "type": "string" },
+        "durationMinutes": { "type": "integer" },
+        "isRequired": { "type": "boolean" },
+        "completed": { "type": "boolean" },
+        "onSchedule": { "type": "boolean" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "scheduledDate", "durationMinutes", "completed", "createdAt"]
+    },
+    "Classroom": {
+      "title": "Classroom",
+      "description": "Shared classroom owned by a teacher with denormalized memberUids.",
+      "type": "object",
+      "properties": {
+        "teacherId": { "type": "string" },
+        "teacherName": { "type": "string" },
+        "name": { "type": "string" },
+        "subject": { "type": "string" },
+        "gradeLevel": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherId", "name", "subject", "inviteCode", "memberUids", "createdAt"]
+    },
+    "InviteCode": {
+      "title": "InviteCode",
+      "description": "Exact-code lookup record (no collection listing) for classrooms or groups.",
+      "type": "object",
+      "properties": {
+        "targetId": { "type": "string" },
+        "code": { "type": "string" },
+        "createdByUserId": { "type": "string" },
+        "revoked": { "type": "boolean" },
+        "useCount": { "type": "integer" },
+        "maxUses": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["targetId", "code", "createdByUserId", "revoked", "createdAt"]
+    },
+    "StudyGroup": {
+      "title": "StudyGroup",
+      "description": "Collaborative study group with bounded memberUids.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "inviteCode": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "memberNames": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "inviteCode", "memberUids", "createdAt"]
+    },
+    "Challenge": {
+      "title": "Challenge",
+      "description": "Multi-student accountability challenge (1v1 to 1v1v1v1).",
+      "type": "object",
+      "properties": {
+        "creatorId": { "type": "string" },
+        "title": { "type": "string" },
+        "format": { "type": "string", "enum": ["1v1", "1v1v1", "1v1v1v1"] },
+        "durationDays": { "type": "integer" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["creatorId", "title", "format", "durationDays", "startDate", "endDate", "memberUids", "createdAt"]
+    },
+    "FriendRequest": {
+      "title": "FriendRequest",
+      "description": "Directional friendship / request record visible only to sender and recipient.",
+      "type": "object",
+      "properties": {
+        "fromUid": { "type": "string" },
+        "toUid": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "fromUsername": { "type": "string" },
+        "toUsername": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fromUid", "toUid", "participantUids", "status", "createdAt"]
+    },
+    "SmartMarkAssignment": {
+      "title": "SmartMarkAssignment",
+      "description": "Teacher-operated SmartMark assignment; rubrics and unreleased submissions are strictly protected.",
+      "type": "object",
+      "properties": {
+        "teacherId": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "title": { "type": "string" },
+        "subject": { "type": "string" },
+        "type": { "type": "string", "enum": ["MCQ", "THEORETICAL", "FILE_ASSIGNMENT"] },
+        "totalMarks": { "type": "number" },
+        "dueDate": { "type": "string" },
+        "memberUids": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["teacherId", "classroomId", "title", "subject", "type", "totalMarks", "dueDate", "createdAt"]
+    },
+    "ParentLink": {
+      "title": "ParentLink",
+      "description": "Student-approved link granting a parent read-only monitoring access.",
+      "type": "object",
+      "properties": {
+        "parentId": { "type": "string" },
+        "studentId": { "type": "string" },
+        "participantUids": { "type": "array" },
+        "studentName": { "type": "string" },
+        "studentUsername": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "active", "revoked"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["parentId", "studentId", "participantUids", "status", "createdAt"]
+    },
+    "UserScopedRecord": {
+      "title": "UserScopedRecord",
+      "description": "Generic owner-scoped record stored under /users/{userId}/<subcollection>/{docId}.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId"]
+    }
+  },
+  "firestore": {
+    "/usernames/{usernameLower}": { "schema": { "$ref": "UsernameReservation" }, "description": "Atomic unique username registry (no PII)." },
+    "/users/{userId}": { "schema": { "$ref": "UserProfile" }, "description": "Owner-only user profile and onboarding state." },
+    "/users/{userId}/publicProfile/{docId}": { "schema": { "$ref": "PublicProfile" }, "description": "Non-PII directory info." },
+    "/users/{userId}/settings/{docId}": { "schema": { "$ref": "UserSettings" }, "description": "Preferences, privacy, notifications, PATH LOCK." },
+    "/users/{userId}/tasks/{taskId}": { "schema": { "$ref": "PlannerTask" }, "description": "Daily planner tasks." },
+    "/users/{userId}/history/{dateId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Daily planner history." },
+    "/users/{userId}/focusSessions/{sessionId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Focus timer sessions." },
+    "/users/{userId}/studyPlans/{planId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Study plans." },
+    "/users/{userId}/studyPlanSubjects/{subjectId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Study plan subjects." },
+    "/users/{userId}/studyPlanTopics/{topicId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Study plan topics." },
+    "/users/{userId}/dismissedSuggestions/{suggestionId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Dismissed planner suggestions." },
+    "/users/{userId}/freedomRewards/{rewardId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Earned freedom rewards." },
+    "/users/{userId}/achievements/{achievementId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "User achievement states." },
+    "/users/{userId}/notifications/{notificationId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "In-app notifications." },
+    "/users/{userId}/voltMessages/{messageId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "AI VOLT conversation history." },
+    "/users/{userId}/voltActionUsage/{usageId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Daily VOLT action usage counter (max 10/day)." },
+    "/users/{userId}/voltUsageEvents/{eventId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "AI VOLT usage telemetry." },
+    "/users/{userId}/questionBank/{entryId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Question bank items." },
+    "/users/{userId}/revisionRecommendations/{recId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Revision recommendations." },
+    "/users/{userId}/backups/{backupId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Token-free backup metadata." },
+    "/users/{userId}/blockedUsers/{blockedId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Blocked user list." },
+    "/users/{userId}/friends/{friendId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Accepted friends cache." },
+    "/users/{userId}/sessions/{sessionId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Device session labels." },
+    "/users/{userId}/pushDeviceTokens/{tokenId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Device push token metadata." },
+    "/users/{userId}/syncReceipts/{receiptId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Offline sync idempotency receipts." },
+    "/classrooms/{classroomId}": { "schema": { "$ref": "Classroom" }, "description": "Shared classroom." },
+    "/classrooms/{classroomId}/members/{memberUid}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Classroom membership." },
+    "/classrooms/{classroomId}/messages/{messageId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Classroom chat." },
+    "/classrooms/{classroomId}/homework/{homeworkId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Homework items." },
+    "/classrooms/{classroomId}/homework/{homeworkId}/submissions/{studentUid}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Homework submissions." },
+    "/classrooms/{classroomId}/exams/{examId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Exam definitions (no answer keys)." },
+    "/classrooms/{classroomId}/exams/{examId}/answerKey/{docId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Teacher-only exam answer keys." },
+    "/classrooms/{classroomId}/examSubmissions/{submissionId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Student exam submissions." },
+    "/classrooms/{classroomId}/rankSnapshots/{snapshotId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Classroom leaderboard snapshots." },
+    "/classrooms/{classroomId}/rankEvents/{eventId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Rank overtake events." },
+    "/classrooms/{classroomId}/rankEvents/{eventId}/views/{viewerUid}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Viewed state for rank events." },
+    "/classrooms/{classroomId}/firstSubmissionBonuses/{bonusId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "First submission bonuses." },
+    "/classroomInvites/{code}": { "schema": { "$ref": "InviteCode" }, "description": "Exact classroom invite lookup." },
+    "/groups/{groupId}": { "schema": { "$ref": "StudyGroup" }, "description": "Study groups." },
+    "/groups/{groupId}/members/{memberUid}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Group membership." },
+    "/groups/{groupId}/messages/{messageId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Group chat messages." },
+    "/groupInvites/{code}": { "schema": { "$ref": "InviteCode" }, "description": "Exact group invite lookup." },
+    "/challenges/{challengeId}": { "schema": { "$ref": "Challenge" }, "description": "Accountability challenges." },
+    "/challenges/{challengeId}/dailyProgress/{progressId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Challenge daily progress." },
+    "/challengeTemplates/{templateId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Read-only challenge templates." },
+    "/friendRequests/{requestId}": { "schema": { "$ref": "FriendRequest" }, "description": "Friend requests." },
+    "/smartMarkAssignments/{assignmentId}": { "schema": { "$ref": "SmartMarkAssignment" }, "description": "SmartMark assignments." },
+    "/smartMarkAssignments/{assignmentId}/rubrics/{docId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Teacher-only mark schemes." },
+    "/smartMarkAssignments/{assignmentId}/submissions/{submissionId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "SmartMark submissions (student reads only when RELEASED)." },
+    "/smartMarkAssignments/{assignmentId}/files/{fileId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Teacher-only SmartMark file metadata." },
+    "/smartMarkAssignments/{assignmentId}/scanOriginals/{scanId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Teacher-only scan metadata." },
+    "/smartMarkAssignments/{assignmentId}/auditLog/{auditId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Teacher-only SmartMark audit trail." },
+    "/parentInvitations/{code}": { "schema": { "$ref": "InviteCode" }, "description": "Exact parent invite lookup." },
+    "/parentLinks/{linkId}": { "schema": { "$ref": "ParentLink" }, "description": "Student-approved parent links." },
+    "/parentLowMarkAlerts/{alertId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Low mark alerts (<60%)." },
+    "/parentWeeklyReports/{reportId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Weekly parent reports." },
+    "/parentTopThreeAchievements/{achievementId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Top-3 classroom achievements." },
+    "/parentConnectionAudit/{auditId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Immutable parent link audit log." },
+    "/pointLedger/{entryId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "PATH points ledger." },
+    "/studentPointAudit/{auditId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Point calculation audit trail." },
+    "/storageAttachments/{attachmentId}": { "schema": { "$ref": "UserScopedRecord" }, "description": "Attachment metadata (binaries require Storage/Blaze)." }
+  }
+}

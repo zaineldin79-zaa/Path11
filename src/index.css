@@ -1,0 +1,1226 @@
+@import "tailwindcss";
+
+@theme {
+  --color-path-bg: #080808;
+  --color-path-black: #000000;
+  --color-path-yellow: #FFD600;
+  --color-path-yellow-pressed: #E6C000;
+  --color-path-white: #FFFFFF;
+  --color-path-grey: #A3A3A3;
+
+  --font-display: "Archivo", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "Manrope", ui-sans-serif, system-ui, sans-serif;
+}
+
+:root {
+  --path-student-nav-h: 68px;
+  --path-teacher-nav-h: 66px;
+  --path-parent-nav-h: 64px;
+  --path-volt-nav-gap: 12px;
+  --path-student-nav-total: calc(var(--path-student-nav-h) + 1px + max(0.5rem, env(safe-area-inset-bottom)));
+  --path-teacher-nav-total: calc(var(--path-teacher-nav-h) + 1px + max(0.5rem, env(safe-area-inset-bottom)));
+  --path-parent-nav-total: calc(var(--path-parent-nav-h) + 1px + env(safe-area-inset-bottom));
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    background-color: #080808;
+    color: #FFFFFF;
+    font-family: var(--font-sans);
+    min-height: 100%;
+    margin: 0;
+  }
+
+  body {
+    overflow-x: hidden;
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-brand-latin {
+  font-family: "Archivo", ui-sans-serif, system-ui, sans-serif;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.path-ltr {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.path-bidi {
+  unicode-bidi: isolate;
+}
+
+/* Arabic typography & RTL rendering clarity (preserves connected letter shaping) */
+html[lang="ar"] {
+  --font-display: "Cairo", "IBM Plex Sans Arabic", "Archivo", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans Arabic", "Cairo", "Manrope", ui-sans-serif, system-ui, sans-serif;
+}
+
+html[lang="ar"] body {
+  font-family: var(--font-sans);
+  letter-spacing: 0;
+}
+
+html[lang="ar"] .font-display {
+  font-family: var(--font-display);
+  letter-spacing: 0;
+}
+
+/* Ensure formulas, usernames, and emails render cleanly in RTL */
+html[dir="rtl"] code,
+html[dir="rtl"] pre,
+html[dir="rtl"] input[type="email"],
+html[dir="rtl"] input[type="url"],
+html[dir="rtl"] input[type="number"],
+html[dir="rtl"] input[type="time"],
+html[dir="rtl"] input[type="date"] {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+html[dir="rtl"] .tracking-\[0\.16em\],
+html[dir="rtl"] .tracking-\[0\.18em\] {
+  letter-spacing: 0.16em;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+/* Initial welcome entrance animations */
+@keyframes pathLogoEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes pathFadeUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-path-logo {
+  animation: pathLogoEnter 680ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.animate-path-title {
+  animation: pathFadeUp 580ms cubic-bezier(0.16, 1, 0.3, 1) 110ms both;
+}
+
+.animate-path-slogan {
+  animation: pathFadeUp 600ms cubic-bezier(0.16, 1, 0.3, 1) 200ms both;
+}
+
+.animate-path-cta {
+  animation: pathFadeUp 580ms cubic-bezier(0.16, 1, 0.3, 1) 300ms both;
+}
+
+/* Subtle organic electric shimmer on idle welcome screen */
+@keyframes pathArcPulseA {
+  0%, 100% { opacity: 0.42; }
+  12% { opacity: 0.94; }
+  18% { opacity: 0.5; }
+  24% { opacity: 1; }
+  45% { opacity: 0.36; }
+  72% { opacity: 0.85; }
+  80% { opacity: 0.4; }
+}
+
+@keyframes pathArcPulseB {
+  0%, 100% { opacity: 0.36; }
+  28% { opacity: 0.9; }
+  34% { opacity: 0.46; }
+  40% { opacity: 0.98; }
+  62% { opacity: 0.34; }
+  86% { opacity: 0.82; }
+}
+
+@keyframes pathArcPulseC {
+  0%, 100% { opacity: 0.38; }
+  18% { opacity: 0.84; }
+  50% { opacity: 0.96; }
+  56% { opacity: 0.42; }
+  64% { opacity: 1; }
+  85% { opacity: 0.36; }
+}
+
+@keyframes pathSparksPulse {
+  0%, 100% { opacity: 0.5; }
+  35% { opacity: 1; }
+  65% { opacity: 0.58; }
+  82% { opacity: 0.95; }
+}
+
+/* Traveling white-hot shine pulses along each electrical arc */
+@keyframes pathChargeShine {
+  0% {
+    stroke-dashoffset: 100;
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: -100;
+    opacity: 0;
+  }
+}
+
+/* Twinkling 4-point specular glints on charge nodes */
+@keyframes pathGlint {
+  0%, 100% {
+    opacity: 0;
+    transform: scale(0.3);
+  }
+  38% {
+    opacity: 0.1;
+    transform: scale(0.5);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+  62% {
+    opacity: 0.12;
+    transform: scale(0.5);
+  }
+}
+
+.animate-arc-a {
+  animation: pathArcPulseA 3.4s ease-in-out infinite;
+}
+
+.animate-arc-b {
+  animation: pathArcPulseB 4.1s ease-in-out infinite 0.5s;
+}
+
+.animate-arc-c {
+  animation: pathArcPulseC 3.7s ease-in-out infinite 1.1s;
+}
+
+.animate-arc-d {
+  animation: pathArcPulseB 4.6s ease-in-out infinite 0.8s;
+}
+
+.animate-sparks {
+  animation: pathSparksPulse 2.9s ease-in-out infinite;
+}
+
+.animate-charge-shine-a {
+  stroke-dasharray: 28 72;
+  animation: pathChargeShine 2.2s linear infinite;
+}
+
+.animate-charge-shine-b {
+  stroke-dasharray: 26 74;
+  animation: pathChargeShine 2.6s linear infinite 0.7s;
+}
+
+.animate-charge-shine-c {
+  stroke-dasharray: 28 72;
+  animation: pathChargeShine 2.4s linear infinite 1.2s;
+}
+
+.animate-glint-a {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pathGlint 2.8s ease-in-out infinite;
+}
+
+.animate-glint-b {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pathGlint 3.3s ease-in-out infinite 0.9s;
+}
+
+.animate-glint-c {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pathGlint 3.1s ease-in-out infinite 1.6s;
+}
+
+.animate-glint-d {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pathGlint 3.6s ease-in-out infinite 2.2s;
+}
+
+/* Static GPU-cached blur silhouettes shaped exactly like the PATH logo */
+.path-aura-near {
+  filter: blur(8px);
+  will-change: transform, opacity;
+}
+
+.path-aura-mid {
+  filter: blur(22px);
+  will-change: transform, opacity;
+}
+
+.path-aura-far {
+  filter: blur(44px);
+  will-change: transform, opacity;
+}
+
+.path-arcs-glow {
+  filter: blur(5px);
+  will-change: transform, opacity;
+}
+
+.path-arcs-bloom {
+  filter: blur(14px);
+  will-change: transform, opacity;
+}
+
+/* Seamless full-screen warm yellow wash completing the zoom arrival */
+.path-light-veil {
+  background-color: #FFD600;
+  will-change: opacity;
+}
+
+/* Soft exhale for wordmark, slogan, and button on Get Started press */
+@keyframes pathUiExit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+}
+
+.animate-portal-ui-exit {
+  animation: pathUiExit 460ms cubic-bezier(0.25, 0.1, 0.25, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pathScreenEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-screen-enter {
+  animation: pathScreenEnter 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+/* Hide scrollbar on horizontal touch ruler while keeping native momentum scrolling */
+.path-ruler-scroll {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+  -webkit-overflow-scrolling: touch;
+  mask-image: linear-gradient(to right, transparent 0%, black 14%, black 86%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to right, transparent 0%, black 14%, black 86%, transparent 100%);
+}
+
+.path-ruler-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.path-reveal-glow {
+  background: radial-gradient(
+    ellipse 62% 54% at 50% 50%,
+    rgba(255, 214, 0, 0.22) 0%,
+    rgba(255, 214, 0, 0.08) 42%,
+    rgba(255, 214, 0, 0) 74%
+  );
+}
+
+/* Soft ambient breathing glow behind the Student Home mountain peak */
+@keyframes pathMountainGlow {
+  0%, 100% {
+    opacity: 0.72;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+}
+
+.animate-mountain-glow {
+  animation: pathMountainGlow 6s ease-in-out infinite;
+  will-change: opacity, transform;
+}
+
+/* Smooth radial mask dissolving mountain illustration edges into #080808 */
+.path-mountain-mask {
+  mask-image: radial-gradient(ellipse 84% 86% at 50% 56%, black 46%, transparent 96%);
+  -webkit-mask-image: radial-gradient(ellipse 84% 86% at 50% 56%, black 46%, transparent 96%);
+}
+
+/* PATH Lightning Checklist completion surge & brief sparks */
+@keyframes pathBoltCurrent {
+  0% {
+    stroke-dashoffset: 100;
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+}
+
+@keyframes pathBoltIgnite {
+  0% {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  45% {
+    opacity: 1;
+    transform: scale(1.09);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes pathBoltSparkBurst {
+  0% {
+    opacity: 0;
+    transform: scale(0.65);
+  }
+  28% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.3);
+  }
+}
+
+@keyframes pathChargeBarShimmer {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+  }
+  100% {
+    transform: translate3d(220%, 0, 0);
+  }
+}
+
+.animate-bolt-current {
+  stroke-dasharray: 42 100;
+  animation: pathBoltCurrent 540ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-bolt-ignite {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pathBoltIgnite 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-bolt-sparks {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: pathBoltSparkBurst 580ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-charge-bar-shimmer {
+  animation: pathChargeBarShimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* Full-screen PATH 100% Daily Charge cinematic sequence (2.85s) */
+@keyframes pathFullBackdrop {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  80% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes pathFullBoltRise {
+  0% {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+  16% {
+    opacity: 1;
+    transform: scale(0.98);
+  }
+  66% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+  80% {
+    opacity: 1;
+    transform: scale(1.07);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.12);
+  }
+}
+
+@keyframes pathFullFillSweep {
+  0% {
+    transform: translateY(100%);
+  }
+  20% {
+    transform: translateY(100%);
+  }
+  64% {
+    transform: translateY(0%);
+  }
+  100% {
+    transform: translateY(0%);
+  }
+}
+
+@keyframes pathFullArcSurge {
+  0%, 18% {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  30% {
+    opacity: 0.55;
+  }
+  42% {
+    opacity: 0.92;
+  }
+  52% {
+    opacity: 0.45;
+  }
+  66% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+  78% {
+    opacity: 0.96;
+    transform: scale(1.09);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes pathFullAuraExpand {
+  0%, 54% {
+    opacity: 0;
+    transform: scale(0.45);
+  }
+  72% {
+    opacity: 0.92;
+    transform: scale(1.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.6);
+  }
+}
+
+@keyframes pathFullFlashRing {
+  0%, 58% {
+    opacity: 0;
+    transform: scale(0.35);
+  }
+  70% {
+    opacity: 0.55;
+    transform: scale(1.2);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(2.2);
+  }
+}
+
+.animate-full-backdrop {
+  animation: pathFullBackdrop 2850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-full-bolt-rise {
+  animation: pathFullBoltRise 2850ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.animate-full-fill-sweep {
+  animation: pathFullFillSweep 2850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform;
+}
+
+.animate-full-arc-surge {
+  animation: pathFullArcSurge 2850ms ease-in-out forwards;
+  will-change: transform, opacity;
+}
+
+.animate-full-aura-expand {
+  animation: pathFullAuraExpand 2850ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+.animate-full-flash-ring {
+  animation: pathFullFlashRing 2850ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* VOLT 2D Assistant Mascot lightweight animations */
+@keyframes voltIdleFloat {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -2.5px, 0);
+  }
+}
+
+@keyframes voltBlink {
+  0%, 44%, 48%, 92%, 96%, 100% {
+    transform: scaleY(1);
+  }
+  46%, 94% {
+    transform: scaleY(0.14);
+  }
+}
+
+@keyframes voltGreetBounce {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  30% {
+    transform: translate3d(0, -4px, 0) rotate(-3deg);
+  }
+  60% {
+    transform: translate3d(0, -1px, 0) rotate(3deg);
+  }
+}
+
+@keyframes voltArmWave {
+  0%, 100% {
+    transform: rotate(0deg);
+  }
+  50% {
+    transform: rotate(-16deg);
+  }
+}
+
+@keyframes voltThinkTilt {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(-2deg);
+  }
+  50% {
+    transform: translate3d(0, -2px, 0) rotate(2deg);
+  }
+}
+
+@keyframes voltBoltPulse {
+  0%, 100% {
+    opacity: 0.78;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+
+@keyframes voltRespondBob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -2px, 0) scale(1.02);
+  }
+}
+
+@keyframes voltMouthTalk {
+  0%, 100% {
+    transform: scaleY(0.55);
+  }
+  50% {
+    transform: scaleY(1.15);
+  }
+}
+
+@keyframes voltExcitedBounce {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  40% {
+    transform: translate3d(0, -4.5px, 0) scale(1.04);
+  }
+  70% {
+    transform: translate3d(0, -1px, 0) scale(0.99);
+  }
+}
+
+@keyframes voltCelebrateHop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0) rotate(0deg);
+  }
+  20% {
+    transform: translate3d(0, -6px, 0) rotate(-5deg) scale(1.06);
+  }
+  45% {
+    transform: translate3d(0, -1px, 0) rotate(5deg) scale(1.02);
+  }
+  70% {
+    transform: translate3d(0, -5px, 0) rotate(-2deg) scale(1.05);
+  }
+}
+
+@keyframes voltSparksBurst {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.08);
+  }
+}
+
+@keyframes voltPanelEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 12px, 0) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.volt-anim-idle {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltIdleFloat 3.2s ease-in-out infinite;
+}
+
+.volt-eyes-blink {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltBlink 4.6s ease-in-out infinite;
+}
+
+.volt-anim-greet {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: voltGreetBounce 1.1s ease-in-out infinite;
+}
+
+.volt-arm-wave {
+  transform-box: fill-box;
+  transform-origin: 65% 85%;
+  animation: voltArmWave 0.65s ease-in-out infinite;
+}
+
+.volt-anim-think {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltThinkTilt 1.5s ease-in-out infinite;
+}
+
+.volt-bolt-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltBoltPulse 0.85s ease-in-out infinite;
+}
+
+.volt-bolt-soft {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltBoltPulse 3.6s ease-in-out infinite;
+}
+
+.volt-anim-respond {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltRespondBob 0.75s ease-in-out infinite;
+}
+
+.volt-mouth-talk {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltMouthTalk 0.42s ease-in-out infinite;
+}
+
+.volt-anim-excited {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: voltExcitedBounce 0.9s ease-in-out infinite;
+}
+
+.volt-anim-celebrate {
+  transform-box: fill-box;
+  transform-origin: center bottom;
+  animation: voltCelebrateHop 1.05s ease-in-out infinite;
+}
+
+.volt-sparks-burst {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: voltSparksBurst 0.9s ease-in-out infinite;
+}
+
+.animate-volt-panel {
+  animation: voltPanelEnter 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-path-logo,
+  .animate-path-title,
+  .animate-path-slogan,
+  .animate-path-cta,
+  .animate-screen-enter,
+  .animate-mountain-glow,
+  .animate-arc-a,
+  .animate-arc-b,
+  .animate-arc-c,
+  .animate-arc-d,
+  .animate-sparks,
+  .animate-charge-shine-a,
+  .animate-charge-shine-b,
+  .animate-charge-shine-c,
+  .animate-glint-a,
+  .animate-glint-b,
+  .animate-glint-c,
+  .animate-glint-d,
+  .animate-bolt-current,
+  .animate-bolt-ignite,
+  .animate-bolt-sparks,
+  .animate-charge-bar-shimmer,
+  .volt-anim-idle,
+  .volt-eyes-blink,
+  .volt-anim-greet,
+  .volt-arm-wave,
+  .volt-anim-think,
+  .volt-bolt-pulse,
+  .volt-bolt-soft,
+  .volt-anim-respond,
+  .volt-mouth-talk,
+  .volt-anim-excited,
+  .volt-anim-celebrate,
+  .volt-sparks-burst,
+  .animate-volt-panel {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+
+  .animate-bolt-sparks,
+  .animate-bolt-current,
+  .animate-charge-bar-shimmer {
+    opacity: 0;
+  }
+
+  .animate-charge-shine-a,
+  .animate-charge-shine-b,
+  .animate-charge-shine-c {
+    stroke-dasharray: none;
+    opacity: 0.7;
+  }
+
+  .animate-glint-a,
+  .animate-glint-b,
+  .animate-glint-c,
+  .animate-glint-d {
+    opacity: 0.65;
+  }
+}
+
+/* User-selected Appearance Settings (Dark Mode remains default PATH identity) */
+html[data-path-contrast="high_contrast"]:not([data-path-theme="light"]),
+html[data-path-contrast="high_contrast"]:not([data-path-theme="light"]) body,
+html[data-path-contrast="high_contrast"]:not([data-path-theme="light"]) #root {
+  background-color: #000000;
+}
+
+html[data-path-density="compact"] {
+  font-size: 15px;
+}
+
+html[data-path-motion="reduce"] *,
+html[data-path-motion="reduce"] *::before,
+html[data-path-motion="reduce"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* =====================================================================
+   PATH LIGHT MODE (soft grey background, white cards, dark text, yellow)
+   Scoped strictly to html[data-path-theme="light"] so Dark Mode stays exact.
+   ===================================================================== */
+html[data-path-theme="light"],
+html[data-path-theme="light"] body,
+html[data-path-theme="light"] #root {
+  background-color: #F3F4F6 !important;
+  color: #111111 !important;
+}
+
+/* Main viewport / app background surfaces -> soft grey */
+html[data-path-theme="light"] :is(
+  .bg-\[\#080808\],
+  .bg-\[\#050505\],
+  .bg-\[\#060606\],
+  .bg-\[\#070707\],
+  .bg-\[\#090909\],
+  .bg-\[\#0A0A0A\],
+  .bg-\[\#000000\]
+) {
+  background-color: #F3F4F6 !important;
+}
+
+/* Frosted bars / bottom navs */
+html[data-path-theme="light"] :is(
+  .bg-\[\#080808\]\/95,
+  .bg-\[\#080808\]\/90,
+  .bg-\[\#080808\]\/85,
+  .bg-\[\#0A0A0A\]\/95,
+  .bg-\[\#0B0B0B\]\/95,
+  .bg-\[\#0E0E0E\]\/95,
+  .bg-\[\#101010\]\/95,
+  .bg-\[\#111111\]\/95,
+  .bg-\[\#121212\]\/95,
+  .bg-black\/95
+) {
+  background-color: rgba(255, 255, 255, 0.94) !important;
+}
+
+/* Primary cards, modals, dialogs, and VOLT panel -> crisp white */
+html[data-path-theme="light"] :is(
+  .bg-\[\#0B0B0B\],
+  .bg-\[\#0C0C0C\],
+  .bg-\[\#0D0D0D\],
+  .bg-\[\#0E0E0E\],
+  .bg-\[\#0F0F0F\],
+  .bg-\[\#101010\],
+  .bg-\[\#111111\],
+  .bg-\[\#121212\],
+  .bg-\[\#131313\],
+  .bg-\[\#141414\],
+  .bg-\[\#151515\]
+) {
+  background-color: #FFFFFF !important;
+}
+
+/* Elevated rows, inputs, chips & secondary buttons -> soft light grey */
+html[data-path-theme="light"] :is(
+  .bg-\[\#161616\],
+  .bg-\[\#171717\],
+  .bg-\[\#181818\],
+  .bg-\[\#191919\],
+  .bg-\[\#1A1A1A\],
+  .bg-\[\#1B1B1B\],
+  .bg-\[\#1C1C1C\],
+  .bg-\[\#1D1D1D\],
+  .bg-\[\#1E1E1E\],
+  .bg-\[\#1F1F1F\],
+  .bg-\[\#202020\],
+  .bg-\[\#222222\],
+  .bg-\[\#232323\],
+  .bg-\[\#242424\],
+  .bg-\[\#262626\],
+  .bg-white\/\[0\.04\],
+  .bg-white\/\[0\.05\],
+  .bg-white\/\[0\.06\],
+  .bg-white\/\[0\.07\],
+  .bg-white\/\[0\.08\],
+  .bg-white\/\[0\.10\],
+  .bg-white\/\[0\.12\]
+) {
+  background-color: #ECEEF1 !important;
+}
+
+/* Hover states on light surfaces */
+html[data-path-theme="light"] :is(
+  .hover\:bg-\[\#161616\]:hover,
+  .hover\:bg-\[\#1A1A1A\]:hover,
+  .hover\:bg-\[\#1C1C1C\]:hover,
+  .hover\:bg-\[\#232323\]:hover,
+  .hover\:bg-\[\#242424\]:hover,
+  .hover\:bg-\[\#262626\]:hover,
+  .hover\:bg-white\/\[0\.12\]:hover,
+  .hover\:bg-white\/\[0\.14\]:hover
+) {
+  background-color: #E2E5EA !important;
+}
+
+/* Warm yellow accent notice panels in Light Mode */
+html[data-path-theme="light"] :is(
+  .bg-\[\#14130C\],
+  .bg-\[\#14130C\]\/60,
+  .bg-\[\#17160C\],
+  .bg-\[\#18160B\],
+  .bg-\[\#1A1604\],
+  .bg-\[\#FFD600\]\/10
+) {
+  background-color: #FFFBEB !important;
+}
+
+/* Subtle rose error surfaces in Light Mode */
+html[data-path-theme="light"] :is(
+  .bg-\[\#221212\],
+  .bg-\[\#241313\],
+  .bg-\[\#1D1111\],
+  .bg-\[\#1D1212\],
+  .bg-red-500\/10
+) {
+  background-color: #FEF2F2 !important;
+}
+
+/* Modal backdrops stay subtly darkened for focus */
+html[data-path-theme="light"] :is(.bg-black\/75, .bg-black\/80, .bg-black\/70) {
+  background-color: rgba(17, 17, 17, 0.42) !important;
+}
+
+/* Primary text -> dark ink (preserve white text inside red danger buttons) */
+html[data-path-theme="light"] :is(
+  .text-white,
+  .text-white\/90,
+  .text-\[\#F2F2F2\],
+  .text-\[\#EAEAEA\],
+  .text-\[\#E5E5E5\],
+  .text-\[\#EFEFEF\],
+  .text-\[\#FAFAFA\]
+):not(.bg-\[\#C62828\]):not(.bg-\[\#B71C1C\]):not(.bg-red-600):not(.bg-black) {
+  color: #111111 !important;
+}
+
+html[data-path-theme="light"] :is(.bg-\[\#C62828\], .bg-\[\#B71C1C\], .bg-red-600) {
+  color: #FFFFFF !important;
+}
+
+/* Secondary / muted text -> crisp slate grey */
+html[data-path-theme="light"] :is(
+  .text-\[\#D4D4D4\],
+  .text-\[\#CFCFCF\],
+  .text-\[\#C4C4C4\],
+  .text-\[\#BDBDBD\],
+  .text-\[\#B8B8B8\],
+  .text-\[\#B3B3B3\]
+) {
+  color: #374151 !important;
+}
+
+html[data-path-theme="light"] :is(
+  .text-\[\#A3A3A3\],
+  .text-\[\#9A9A9A\],
+  .text-\[\#8F8F8F\],
+  .text-\[\#8E8E8E\],
+  .text-\[\#8A8A8A\],
+  .text-\[\#808080\],
+  .text-\[\#7A7A7A\],
+  .text-\[\#737373\],
+  .text-\[\#666666\]
+) {
+  color: #52525B !important;
+}
+
+/* High-contrast yellow accent text on light backgrounds */
+html[data-path-theme="light"] :is(.text-\[\#FFD600\], .text-\[\#FFE26A\], .text-\[\#FFE875\]) {
+  color: #9A7400 !important;
+}
+
+/* Preserve readable dark ink inside solid yellow buttons & bubbles */
+html[data-path-theme="light"] .bg-\[\#FFD600\] {
+  background-color: #FFD600 !important;
+  color: #080808 !important;
+}
+html[data-path-theme="light"] .bg-\[\#FFD600\] * {
+  color: #080808;
+}
+
+/* Error text readability on soft rose backgrounds */
+html[data-path-theme="light"] :is(
+  .text-\[\#FF9A9A\],
+  .text-\[\#FF8C8C\],
+  .text-\[\#FF7A7A\],
+  .text-\[\#FFAAAA\],
+  .text-red-200
+) {
+  color: #B91C1C !important;
+}
+
+/* Borders & dividers -> subtle light grey */
+html[data-path-theme="light"] :is(
+  .border-\[\#1A1A1A\],
+  .border-\[\#1C1C1C\],
+  .border-\[\#1D1D1D\],
+  .border-\[\#232323\],
+  .border-\[\#242424\],
+  .border-\[\#262626\],
+  .border-\[\#282828\],
+  .border-\[\#292929\],
+  .border-\[\#2A2A2A\],
+  .border-\[\#2C2C2C\],
+  .border-\[\#2D2D2D\],
+  .border-\[\#2F2F2F\],
+  .border-\[\#303030\],
+  .border-\[\#3D3D3D\],
+  .border-\[\#424242\],
+  .border-\[\#454545\],
+  .border-white\/\[0\.06\],
+  .border-white\/\[0\.07\],
+  .border-white\/\[0\.08\],
+  .border-white\/\[0\.1\],
+  .border-white\/\[0\.12\],
+  .border-white\/\[0\.14\],
+  .border-white\/\[0\.16\]
+) {
+  border-color: #E4E4E7 !important;
+}
+
+html[data-path-theme="light"] :is(
+  .border-\[\#4A4114\],
+  .border-\[\#FFD600\]\/30,
+  .border-\[\#FFD600\]\/45
+) {
+  border-color: #EAB308 !important;
+}
+
+html[data-path-theme="light"] :is(
+  .border-\[\#3E2020\],
+  .border-\[\#4A2323\],
+  .border-\[\#4D2424\],
+  .border-red-400\/25,
+  .border-red-400\/35
+) {
+  border-color: #FECACA !important;
+}
+
+html[data-path-theme="light"] :is(
+  .divide-\[\#1C1C1C\] > :not(:first-child),
+  .divide-\[\#1D1D1D\] > :not(:first-child),
+  .divide-white\/\[0\.06\] > :not(:first-child),
+  .divide-white\/\[0\.07\] > :not(:first-child),
+  .divide-white\/\[0\.08\] > :not(:first-child)
+) {
+  border-color: #E4E4E7 !important;
+}
+
+/* Inputs & placeholders in Light Mode */
+html[data-path-theme="light"] input::placeholder,
+html[data-path-theme="light"] textarea::placeholder {
+  color: #71717A !important;
+}
+
+/* Switch track & thumb polish in Light Mode */
+html[data-path-theme="light"] [role="switch"][aria-checked="false"] {
+  background-color: #D4D4D8 !important;
+  border-color: #C4C4CC !important;
+}
+html[data-path-theme="light"] [role="switch"][aria-checked="false"] > span {
+  background-color: #FFFFFF !important;
+}
+
+/* VOLT mascot antenna stays crisp on white cards in Light Mode */
+html[data-path-theme="light"] .volt-antenna-stem {
+  stroke: #18181B !important;
+}
+
+/* Student mountain illustration blends gracefully into Light Mode */
+html[data-path-theme="light"] .path-mountain-mask {
+  border-radius: 1.5rem;
+}
+
+/* Subtle crisp shadows on rounded cards in Light Mode */
+html[data-path-theme="light"] section.rounded-2xl {
+  box-shadow: 0 1px 3px rgba(17, 24, 39, 0.04);
+}
+
+/* Classroom Summit audio-synchronized achievement glow & electric overtake effects */
+@keyframes summitGoldenGlow {
+  0% {
+    opacity: 0.14;
+    transform: scale(0.86);
+  }
+  35% {
+    opacity: 0.56;
+    transform: scale(1.14);
+  }
+  100% {
+    opacity: 0.18;
+    transform: scale(1);
+  }
+}
+
+@keyframes summitElectricRing {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.92);
+  }
+  55% {
+    opacity: 0.6;
+    transform: scale(1.55);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.85);
+  }
+}
+
+@keyframes summitElectricOvertake {
+  0% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(255, 214, 0, 0.72), 0 0 22px rgba(255, 214, 0, 0.68);
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.85;
+    box-shadow: 0 0 0 9px rgba(255, 214, 0, 0.12), 0 0 32px rgba(255, 232, 117, 0.82);
+    transform: scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    box-shadow: 0 0 0 16px rgba(255, 214, 0, 0), 0 0 8px rgba(255, 214, 0, 0);
+    transform: scale(1.16);
+  }
+}
+
+.summit-golden-glow {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: summitGoldenGlow 1400ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.summit-electric-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: summitElectricRing 1300ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.summit-electric-overtake {
+  animation: summitElectricOvertake 920ms cubic-bezier(0.22, 1, 0.36, 1) 2;
+}

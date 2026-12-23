@@ -1,0 +1,22 @@
+{
+  "name": "path-auth-broker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Free external Node.js/TypeScript HTTPS Auth Broker for PATH dual authentication (username+password + Firebase Custom Tokens on Spark plan).",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/server.js",
+    "test": "node --experimental-strip-types --test test/broker.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

@@ -1,0 +1,154 @@
+import crypto from "node:crypto";
+
+export interface CredentialRecord {
+  uid: string;
+  username: string;
+  usernameLower: string;
+  passwordHash: string;
+  passwordSalt: string;
+  recoveryEmail: string | null;
+  recoveryEmailHash: string | null;
+  providers: string[];
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export interface ResetTokenRecord {
+  tokenHash: string;
+  uid: string;
+  expiresAtMs: number;
+  used: boolean;
+}
+
+export interface RegisterInput {
+  uid: string;
+  username: string;
+  usernameLower: string;
+  fullName: string;
+  passwordHash: string;
+  passwordSalt: string;
+  recoveryEmail: string | null;
+  recoveryEmailHash: string | null;
+}
+
+export interface SetPasswordInput {
+  uid: string;
+  username: string;
+  usernameLower: string;
+  passwordHash: string;
+  passwordSalt: string;
+  recoveryEmail: string | null;
+  recoveryEmailHash: string | null;
+  providers: string[];
+}
+
+export type RegisterOutcome =
+  | { ok: true; record: CredentialRecord }
+  | { ok: false; code: "USERNAME_TAKEN" | "EMAIL_TAKEN" };
+
+export interface VoltActionConsumeResult {
+  allowed: boolean;
+  date: string;
+  countUsed: number;
+  limit: number;
+  eventId?: string;
+}
+
+export type ScoringSourceType = "homework" | "exam" | "smartmark";
+
+export interface AwardPointsRequest {
+  callerUid: string;
+  sourceType: ScoringSourceType;
+  sourceId: string;
+  classroomId: string;
+  studentId?: string;
+  title?: string;
+}
+
+export type AwardPointsOutcome =
+  | {
+      ok: true;
+      alreadyAwarded: boolean;
+      studentId: string;
+      basePoints: number;
+      bonusPoints: number;
+      finalPoints: number;
+      newTotal: number;
+      rank: number;
+      lowMarkAlertCreated: boolean;
+      topThreeCreated: boolean;
+      ledgerId: string;
+    }
+  | {
+      ok: false;
+      status: 400 | 403 | 404 | 409;
+      error: string;
+    };
+
+export interface ParentWeeklyReportOutcome {
+  ok: true;
+  report: {
+    id: string;
+    studentId: string;
+    parentUids: string[];
+    weekStartDate: string;
+    weekEndDate: string;
+    totalFocusMinutes: number;
+    requiredCompletionPercent: number;
+    averageMarkPercent: number;
+    lowMarkCount: number;
+    summaryText: string;
+  };
+}
+
+export type WeeklyReportResult =
+  | ParentWeeklyReportOutcome
+  | { ok: false; status: 400 | 403 | 404; error: string };
+
+export interface AuthBrokerStore {
+  isUsernameAvailable(usernameLower: string): Promise<boolean>;
+  getCredentialByUid(uid: string): Promise<CredentialRecord | null>;
+  getCredentialByUsername(usernameLower: string): Promise<CredentialRecord | null>;
+  getCredentialByRecoveryEmailHash(emailHash: string): Promise<CredentialRecord | null>;
+  registerAtomic(input: RegisterInput): Promise<RegisterOutcome>;
+  setPasswordAtomic(input: SetPasswordInput): Promise<RegisterOutcome>;
+  createResetToken(record: ResetTokenRecord): Promise<void>;
+  consumeResetTokenAndUpdatePassword(
+    tokenHash: string,
+    passwordHash: string,
+    passwordSalt: string,
+    nowMs: number,
+  ): Promise<{ ok: true; uid: string } | { ok: false; error: string }>;
+  consumeVoltAction(uid: string, actionType: string, now?: Date): Promise<VoltActionConsumeResult>;
+  awardVerifiedPoints(input: AwardPointsRequest): Promise<AwardPointsOutcome>;
+  generateWeeklyParentReport(callerUid: string, targetStudentId: string, now?: Date): Promise<WeeklyReportResult>;
+}
+
+export function generateUid(): string {
+  return `usr_${crypto.randomBytes(12).toString("hex")}`;
+}
+
+export const VOLT_DAILY_ACTION_LIMIT = 10;
+export const FIRST_SUBMISSION_BONUS_POINTS = 10.0;
+export const LOW_MARK_THRESHOLD_PERCENT = 50.0;
+
+export function utcDateString(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+export function calculateAutoPoints(
+  marksEarned: number,
+  totalMarks: number,
+  isFirstSubmission: boolean,
+): { basePoints: number; bonusPoints: number; finalPoints: number } {
+  if (totalMarks <= 0) {
+    const bonus = isFirstSubmission ? FIRST_SUBMISSION_BONUS_POINTS : 0;
+    return { basePoints: 0, bonusPoints: bonus, finalPoints: bonus };
+  }
+  const raw = (marksEarned / totalMarks) * 100.0;
+  const clamped = Math.max(0, Math.min(100, raw));
+  const basePoints = Math.round(clamped * 100) / 100;
+  const bonusPoints = isFirstSubmission ? FIRST_SUBMISSION_BONUS_POINTS : 0;
+  const finalPoints = Math.round((basePoints + bonusPoints) * 100) / 100;
+  return { basePoints, bonusPoints, finalPoints };
+}
