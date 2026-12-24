@@ -133,6 +133,7 @@ data class PlannerTask(
     val completedAt: Long? = null,
     val onSchedule: Boolean = true,
     val notes: String = "",
+    val focusedSeconds: Int = 0,
     val createdAt: Long = System.currentTimeMillis(),
 )
 
@@ -541,6 +542,7 @@ data class PathAppSnapshot(
     val currentUser: UserProfile? = null,
     val settings: UserSettings = UserSettings(),
     val tasks: List<PlannerTask> = emptyList(),
+    val dailyPlannerTimer: DailyPlannerTimerState = DailyPlannerTimerState(),
     val history: List<PlannerDailyHistory> = emptyList(),
     val focusSessions: List<FocusSession> = emptyList(),
     val studyPlans: List<StudyPlan> = emptyList(),

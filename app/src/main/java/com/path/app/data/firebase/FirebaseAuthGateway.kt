@@ -14,6 +14,8 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
+import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
@@ -25,8 +27,11 @@ import com.path.app.domain.repository.PathResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -73,6 +78,23 @@ data class VoltActionConsumePayload(
     val countUsed: Int,
     val limit: Int,
 )
+
+sealed interface FirebaseSessionState {
+    data class Authenticated(
+        val uid: String,
+        val displayName: String? = null,
+        val email: String? = null,
+        val photoUrl: String? = null,
+        val providers: List<String> = emptyList(),
+    ) : FirebaseSessionState
+
+    data object SignedOut : FirebaseSessionState
+    data object Unavailable : FirebaseSessionState
+}
+
+fun interface FirebaseSessionProvider {
+    suspend fun awaitRestoredSession(): FirebaseSessionState
+}
 
 data class VerifiedAwardPayload(
     val studentId: String,
@@ -212,6 +234,57 @@ object GoogleCredentialHelper {
     fun currentUid(): String? = runCatching {
         Firebase.auth.currentUser?.uid?.takeIf { it.isNotBlank() }
     }.getOrNull()
+
+    /**
+     * Waits for Firebase Auth to finish restoring any persisted session from on-device storage.
+     * Returns immediately when a user is already loaded in memory, attaches a one-shot
+     * AuthStateListener with a short timeout otherwise, and returns Unavailable if FirebaseApp
+     * is not initialized (e.g., pure JVM unit tests).
+     */
+    suspend fun awaitRestoredFirebaseSession(timeoutMs: Long = 2_500L): FirebaseSessionState {
+        val auth = try {
+            if (FirebaseApp.getApps(FirebaseApp.getInstance().applicationContext).isEmpty()) {
+                return FirebaseSessionState.Unavailable
+            }
+            Firebase.auth
+        } catch (_: Throwable) {
+            return FirebaseSessionState.Unavailable
+        }
+
+        auth.currentUser?.let { user ->
+            return user.toSessionState()
+        }
+
+        val resolved = withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<FirebaseSessionState> { cont ->
+                val listener = object : FirebaseAuth.AuthStateListener {
+                    override fun onAuthStateChanged(firebaseAuth: FirebaseAuth) {
+                        firebaseAuth.removeAuthStateListener(this)
+                        if (cont.isActive) {
+                            val user = firebaseAuth.currentUser
+                            cont.resume(
+                                if (user != null) user.toSessionState() else FirebaseSessionState.SignedOut
+                            )
+                        }
+                    }
+                }
+                auth.addAuthStateListener(listener)
+                cont.invokeOnCancellation {
+                    runCatching { auth.removeAuthStateListener(listener) }
+                }
+            }
+        }
+        return resolved ?: auth.currentUser?.toSessionState() ?: FirebaseSessionState.SignedOut
+    }
+
+    private fun FirebaseUser.toSessionState(): FirebaseSessionState.Authenticated =
+        FirebaseSessionState.Authenticated(
+            uid = uid,
+            displayName = displayName,
+            email = email,
+            photoUrl = photoUrl?.toString(),
+            providers = providerData.map { it.providerId },
+        )
 
     suspend fun signOutAll(context: Context?) {
         withContext(NonCancellable) {

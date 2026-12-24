@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">PATH</string>
+    <string name="path_lock_accessibility_description">PATH LOCK checks structural screen identifiers locally inside supported social media apps (Instagram, TikTok, YouTube, Facebook, and Snapchat) solely to pause short-form video feeds (Reels, Shorts, For You, Following, and Spotlight) while keeping normal feeds, ordinary videos, private messages, and uploads available. PATH does not read, store, or transmit message content or uploaded media.</string>
 </resources>

@@ -28,6 +28,7 @@ class LocalPathStore internal constructor(private val rootDir: File) {
         prettyPrint = false
     }
 
+    internal val storageRoot: File get() = rootDir
     private val stateFile: File get() = File(rootDir, "path_state_v1.json")
     private val backupDir: File get() = File(rootDir, "backups").apply { mkdirs() }
 
@@ -43,19 +44,33 @@ class LocalPathStore internal constructor(private val rootDir: File) {
             } else {
                 loaded
             }
-        }.getOrElse {
+        }.getOrElse { err ->
+            runCatching {
+                android.util.Log.w("LocalPathStore", "Failed to decode local snapshot: ${err.javaClass.simpleName}: ${err.message}")
+            }
             defaultSnapshot()
         }
     }
 
     suspend fun save(snapshot: PathAppSnapshot) = withContext(Dispatchers.IO) {
         rootDir.mkdirs()
-        val tmp = File(rootDir, "path_state_v1.json.tmp")
-        val encoded = json.encodeToString(snapshot)
-        tmp.writeText(encoded, Charsets.UTF_8)
-        if (!tmp.renameTo(stateFile)) {
-            stateFile.writeText(encoded, Charsets.UTF_8)
-            tmp.delete()
+        val encoded = json.encodeToString(snapshot).toByteArray(Charsets.UTF_8)
+        val tmp = File(rootDir, "path_state_v1.json.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
+        try {
+            java.io.FileOutputStream(tmp).use { fos ->
+                fos.write(encoded)
+                fos.flush()
+                fos.fd.sync()
+            }
+            if (!tmp.renameTo(stateFile)) {
+                java.io.FileOutputStream(stateFile).use { fos ->
+                    fos.write(encoded)
+                    fos.flush()
+                    fos.fd.sync()
+                }
+            }
+        } finally {
+            if (tmp.exists()) tmp.delete()
         }
     }
 

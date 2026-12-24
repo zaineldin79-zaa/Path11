@@ -2,6 +2,7 @@ package com.path.app.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -23,13 +24,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.path.app.domain.i18n.tx
 import com.path.app.domain.model.AppLanguage
+import com.path.app.domain.model.DailyPlannerTimerEngine
+import com.path.app.domain.model.DailyPlannerTimerState
+import com.path.app.domain.model.DailyTimerPhase
 import com.path.app.domain.model.PathAppSnapshot
 import com.path.app.domain.model.PlannerTask
 import com.path.app.ui.components.*
 import com.path.app.ui.state.PathViewModel
 import com.path.app.ui.theme.PathPalette
 import com.path.app.ui.theme.PathThemeTokens
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.util.UUID
@@ -40,10 +43,20 @@ fun DailyPlannerOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
     val lang = snapshot.settings.language
     val scope = rememberCoroutineScope()
     val today = LocalDate.now().toString()
+    val timer = snapshot.dailyPlannerTimer
+
+    val todayIncomplete = snapshot.tasks.filter { !it.completed && it.scheduledDate == today }
+    val activeTask = timer.activeTaskId
+        ?.let { id -> snapshot.tasks.firstOrNull { it.id == id && !it.completed && it.scheduledDate == today } }
+        ?: todayIncomplete.firstOrNull()
+    val upcomingTasks = snapshot.tasks.filter { !it.completed && it.id != activeTask?.id }
+    val completedTasks = snapshot.tasks.filter { it.completed }
+
     var title by remember { mutableStateOf("") }
     var subject by remember { mutableStateOf("") }
-    var duration by remember { mutableStateOf("30") }
+    var selectedHours by remember { mutableIntStateOf(1) }
     var required by remember { mutableStateOf(true) }
+    var infoHint by remember { mutableStateOf<String?>(null) }
 
     BackHandler { vm.closeOverlay() }
 
@@ -54,16 +67,85 @@ fun DailyPlannerOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // Task-driven Pomodoro & Active Task panel (exists ONLY inside Daily Planner)
+            item {
+                DailyPlannerFocusTimerCard(
+                    timer = timer,
+                    activeTask = activeTask,
+                    hasIncompleteToday = todayIncomplete.isNotEmpty(),
+                    allTodayDone = timer.dayStarted && todayIncomplete.isEmpty() && snapshot.tasks.any { it.scheduledDate == today },
+                    lang = lang,
+                    onStartDay = {
+                        vm.startPlannerDay()
+                        infoHint = null
+                    },
+                    onTogglePause = { vm.togglePlannerTimerPause() },
+                    onReset = {
+                        vm.resetPlannerTimer()
+                        infoHint = null
+                    },
+                )
+            }
+
+            // Task Creation Card with 1h..4h duration selector (1-hour increments)
             item {
                 PathCard(accentBorder = true) {
                     Text(lang.tx("Add Task for Today", "إضافة مهمة لليوم", "Ajouter une tâche"), color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Spacer(Modifier.height(10.dp))
                     PathTextField(title, { title = it }, lang.tx("Task title", "عنوان المهمة", "Titre"), placeholder = "Review Algebra chapter 4", testTag = "planner_title_input")
                     Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        PathTextField(subject, { subject = it }, lang.tx("Subject", "المادة", "Matière"), placeholder = "Math", modifier = Modifier.weight(1f))
-                        PathTextField(duration, { duration = it.filter(Char::isDigit) }, lang.tx("Mins", "دقيقة", "Min"), placeholder = "30", modifier = Modifier.width(96.dp))
+                    PathTextField(subject, { subject = it }, lang.tx("Subject", "المادة", "Matière"), placeholder = "Math")
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        lang.tx("Estimated Duration (1–4 hours)", "المدة المقدرة (1–4 ساعات)", "Durée estimée (1–4 h)"),
+                        color = colors.textSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        DailyPlannerTimerEngine.ALLOWED_TASK_HOURS.forEach { hrs ->
+                            val isSelected = selectedHours == hrs
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (isSelected) PathPalette.Yellow else colors.surfaceElevated)
+                                    .border(
+                                        width = 1.dp,
+                                        color = if (isSelected) PathPalette.Yellow else colors.border,
+                                        shape = RoundedCornerShape(14.dp),
+                                    )
+                                    .clickable { selectedHours = hrs }
+                                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "${hrs}h",
+                                    color = if (isSelected) PathPalette.Black else colors.textPrimary,
+                                    fontFamily = PathThemeTokens.displayFont,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                )
+                            }
+                        }
                     }
+                    Spacer(Modifier.height(6.dp))
+                    val reqMins = selectedHours * DailyPlannerTimerEngine.FOCUS_DURATION_MINUTES
+                    Text(
+                        lang.tx(
+                            "$selectedHours ${if (selectedHours == 1) "hour" else "hours"} = $selectedHours focus ${if (selectedHours == 1) "session" else "sessions"} (${reqMins}m focus; breaks don't count)",
+                            "$selectedHours ${if (selectedHours == 1) "ساعة" else "ساعات"} = $selectedHours جلسات تركيز ($reqMins دقيقة تركيز؛ الاستراحات لا تُحتسب)",
+                            "$selectedHours h = $selectedHours ${if (selectedHours == 1) "session" else "sessions"} (${reqMins} min focus; pauses exclues)",
+                        ),
+                        color = colors.textMuted,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
                     PathSettingSwitchRow(
                         title = lang.tx("Required task", "مهمة أساسية", "Tâche requise"),
                         subtitle = lang.tx("Counts toward Daily Charge & Challenges.", "تُحتسب ضمن الشحنة اليومية والتحديات.", "Compte pour les défis."),
@@ -82,34 +164,93 @@ fun DailyPlannerOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
                                         title = title.trim(),
                                         subject = subject.trim(),
                                         scheduledDate = today,
-                                        durationMinutes = duration.toIntOrNull()?.coerceIn(5, 480) ?: 30,
+                                        durationMinutes = selectedHours * 60,
                                         isRequired = required,
+                                        completed = false,
+                                        completedAt = null,
+                                        focusedSeconds = 0,
                                     )
                                 )
                                 title = ""
                                 subject = ""
+                                selectedHours = 1
                             }
                         },
                         testTag = "planner_add_button",
                     )
                 }
             }
-            items(snapshot.tasks, key = { it.id }) { task ->
-                PathCard(selected = task.completed, onClick = { vm.toggleTask(task.id) }) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Icon(
-                            if (task.completed) Icons.Default.Bolt else Icons.Default.RadioButtonUnchecked,
-                            contentDescription = null,
-                            tint = if (task.completed) PathPalette.Yellow else colors.textMuted,
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(task.title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold)
-                            Text("${task.scheduledDate} • ${task.durationMinutes}m${if (task.subject.isNotBlank()) " • ${task.subject}" else ""}", color = colors.textMuted, fontSize = 12.sp)
-                        }
-                        IconButton(onClick = { scope.launch { vm.repository.deleteTask(task.id) } }) {
-                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = colors.textMuted)
+
+            infoHint?.let { hint ->
+                item {
+                    PathCard(accentBorder = true) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Icon(Icons.Default.Info, contentDescription = null, tint = PathPalette.Yellow, modifier = Modifier.size(18.dp))
+                            Text(hint, color = colors.textSecondary, fontSize = 12.5.sp)
                         }
                     }
+                }
+            }
+
+            // Upcoming Tasks queue (tasks run in order — unfinished tasks are never skipped)
+            if (upcomingTasks.isNotEmpty() || (activeTask != null && !timer.dayStarted)) {
+                item {
+                    Text(
+                        lang.tx("Upcoming Tasks", "المهام القادمة", "Tâches à venir"),
+                        color = colors.textPrimary,
+                        fontFamily = PathThemeTokens.displayFont,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp),
+                    )
+                }
+            }
+
+            val queueItems = if (timer.dayStarted) upcomingTasks else snapshot.tasks.filter { !it.completed }
+            items(queueItems, key = { it.id }) { task ->
+                val isFirstPending = activeTask?.id == task.id
+                PlannerTaskRowCard(
+                    task = task,
+                    badgeText = if (isFirstPending && !timer.dayStarted) {
+                        lang.tx("NEXT", "التالية", "SUIV.")
+                    } else null,
+                    highlightBorder = isFirstPending,
+                    lang = lang,
+                    onTap = {
+                        infoHint = lang.tx(
+                            "\"${task.title}\" stays incomplete until its ${DailyPlannerTimerEngine.requiredFocusSessions(task)} focus ${if (DailyPlannerTimerEngine.requiredFocusSessions(task) == 1) "session" else "sessions"} (${DailyPlannerTimerEngine.formatMinutes(DailyPlannerTimerEngine.requiredFocusSeconds(task))}) finish.",
+                            "تبقى \"${task.title}\" غير مكتملة حتى تنهي جلسات التركيز المطلوبة.",
+                            "\"${task.title}\" reste en cours jusqu'à la fin de son temps de focus.",
+                        )
+                    },
+                    onDelete = { scope.launch { vm.repository.deleteTask(task.id) } },
+                )
+            }
+
+            // Completed Tasks section
+            if (completedTasks.isNotEmpty()) {
+                item {
+                    Text(
+                        lang.tx("Completed Tasks", "المهام المكتملة", "Tâches terminées"),
+                        color = colors.textMuted,
+                        fontFamily = PathThemeTokens.displayFont,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp),
+                    )
+                }
+                items(completedTasks, key = { it.id }) { task ->
+                    PlannerTaskRowCard(
+                        task = task,
+                        badgeText = lang.tx("DONE", "مكتملة", "FAIT"),
+                        highlightBorder = false,
+                        lang = lang,
+                        onTap = {},
+                        onDelete = { scope.launch { vm.repository.deleteTask(task.id) } },
+                    )
                 }
             }
         }
@@ -117,88 +258,363 @@ fun DailyPlannerOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
 }
 
 @Composable
-fun FocusTimerOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
+private fun PlannerTaskRowCard(
+    task: PlannerTask,
+    badgeText: String?,
+    highlightBorder: Boolean,
+    lang: AppLanguage,
+    onTap: () -> Unit,
+    onDelete: () -> Unit,
+) {
     val colors = PathThemeTokens.colors
-    val lang = snapshot.settings.language
-    val scope = rememberCoroutineScope()
-    var subject by remember { mutableStateOf("Deep Study") }
-    var minutes by remember { mutableIntStateOf(snapshot.settings.focusTimerMinutes.coerceIn(5, 90)) }
-    var secondsLeft by remember { mutableIntStateOf(minutes * 60) }
-    var running by remember { mutableStateOf(false) }
+    val hrs = DailyPlannerTimerEngine.estimatedHours(task)
+    val reqSessions = DailyPlannerTimerEngine.requiredFocusSessions(task)
+    val doneSessions = DailyPlannerTimerEngine.completedFocusSessionsFor(task)
+    val reqSec = DailyPlannerTimerEngine.requiredFocusSeconds(task)
+    val remSec = DailyPlannerTimerEngine.remainingFocusSeconds(task)
+    val progress = DailyPlannerTimerEngine.taskFocusProgress(task)
 
-    LaunchedEffect(running) {
-        while (running && secondsLeft > 0) {
-            delay(1000L)
-            secondsLeft -= 1
-            if (secondsLeft == 0) {
-                running = false
-                vm.repository.recordFocusSession(subject, minutes, minutes, completed = true)
+    PathCard(
+        selected = task.completed,
+        accentBorder = highlightBorder && !task.completed,
+        onClick = onTap,
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                if (task.completed) Icons.Default.Bolt else Icons.Default.RadioButtonUnchecked,
+                contentDescription = if (task.completed) "Completed" else "Pending focus work",
+                tint = if (task.completed || highlightBorder) PathPalette.Yellow else colors.textMuted,
+            )
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        task.title,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    if (badgeText != null) {
+                        PathBadge(
+                            text = badgeText,
+                            tone = if (task.completed) PathPalette.Yellow else PathPalette.Black,
+                            bgColor = if (task.completed) PathPalette.Yellow.copy(alpha = 0.14f) else PathPalette.Yellow,
+                        )
+                    }
+                }
+                Text(
+                    buildString {
+                        append("${hrs}h • $doneSessions/$reqSessions ${lang.tx("sessions", "جلسات", "sessions")}")
+                        append(" • ${DailyPlannerTimerEngine.formatFocusedMinutes(task.focusedSeconds)}/${DailyPlannerTimerEngine.formatMinutes(reqSec)}")
+                        if (!task.completed) {
+                            append(" (${DailyPlannerTimerEngine.formatMinutes(remSec)} ${lang.tx("left", "متبقية", "rest.")})")
+                        }
+                        if (task.subject.isNotBlank()) append(" • ${task.subject}")
+                    },
+                    color = colors.textMuted,
+                    fontSize = 12.sp,
+                )
+                if (!task.completed) {
+                    PathProgressBar(progress = progress)
+                }
+            }
+            IconButton(onClick = onDelete) {
+                Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = colors.textMuted)
             }
         }
     }
+}
 
-    BackHandler { vm.closeOverlay() }
+@Composable
+private fun DailyPlannerFocusTimerCard(
+    timer: DailyPlannerTimerState,
+    activeTask: PlannerTask?,
+    hasIncompleteToday: Boolean,
+    allTodayDone: Boolean,
+    lang: AppLanguage,
+    onStartDay: () -> Unit,
+    onTogglePause: () -> Unit,
+    onReset: () -> Unit,
+) {
+    val colors = PathThemeTokens.colors
+    val phaseLabel = DailyPlannerTimerEngine.phaseLabel(timer.phase, lang)
+    val sessionLabel = DailyPlannerTimerEngine.sessionLabel(timer, lang)
+    val countdown = DailyPlannerTimerEngine.formatCountdown(timer.remainingSeconds)
+    val phaseProgress = DailyPlannerTimerEngine.phaseProgress(timer)
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        PathTopBar(title = lang.tx("PATH Focus Timer", "مؤقت التركيز", "Minuteur Focus"), onBack = vm::closeOverlay)
-        Spacer(Modifier.height(24.dp))
-        Box(
-            modifier = Modifier
-                .size(220.dp)
-                .clip(CircleShape)
-                .background(colors.surface),
-            contentAlignment = Alignment.Center,
+    PathCard(accentBorder = timer.running || timer.dayStarted) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            val mm = secondsLeft / 60
-            val ss = secondsLeft % 60
-            Text(
-                text = "%02d:%02d".format(mm, ss),
-                color = PathPalette.Yellow,
-                fontFamily = PathThemeTokens.displayFont,
-                fontWeight = FontWeight.Black,
-                fontSize = 52.sp,
+            PathBadge(
+                text = phaseLabel.uppercase(),
+                tone = if (timer.phase == DailyTimerPhase.FOCUS || timer.phase == DailyTimerPhase.LONG_BREAK) PathPalette.Black else colors.textPrimary,
+                bgColor = if (timer.phase == DailyTimerPhase.FOCUS || timer.phase == DailyTimerPhase.LONG_BREAK) PathPalette.Yellow else colors.surfaceElevated,
+            )
+            PathBadge(
+                text = "50 / 10 / 60m",
+                tone = colors.textSecondary,
+                bgColor = colors.surfaceElevated,
             )
         }
-        Spacer(Modifier.height(24.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            listOf(15, 25, 45, 60).forEach { preset ->
-                PathBadge(
-                    text = "${preset}m",
-                    tone = if (minutes == preset) PathPalette.Black else colors.textPrimary,
-                    bgColor = if (minutes == preset) PathPalette.Yellow else colors.surfaceElevated,
-                    modifier = Modifier.clickable {
-                        running = false
-                        minutes = preset
-                        secondsLeft = preset * 60
-                    },
+
+        Spacer(Modifier.height(12.dp))
+
+        // Active Task prominent display
+        if (allTodayDone) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surfaceElevated)
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    lang.tx("All tasks completed for today!", "أنهيت جميع مهام اليوم!", "Toutes les tâches sont terminées !"),
+                    color = PathPalette.Yellow,
+                    fontFamily = PathThemeTokens.displayFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                )
+                Text(
+                    lang.tx("Add another task to continue your cycle.", "أضف مهمة أخرى لمتابعة الدورة.", "Ajoutez une tâche pour continuer."),
+                    color = colors.textMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        } else if (activeTask != null) {
+            val hrs = DailyPlannerTimerEngine.estimatedHours(activeTask)
+            val reqSessions = DailyPlannerTimerEngine.requiredFocusSessions(activeTask)
+            val doneSessions = DailyPlannerTimerEngine.completedFocusSessionsFor(activeTask)
+            val remSec = DailyPlannerTimerEngine.remainingFocusSeconds(activeTask)
+            val reqSec = DailyPlannerTimerEngine.requiredFocusSeconds(activeTask)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surfaceElevated)
+                    .border(1.dp, PathPalette.Yellow.copy(alpha = if (timer.running) 0.65f else 0.25f), RoundedCornerShape(14.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        when {
+                            !timer.dayStarted -> lang.tx("FIRST TASK READY", "المهمة الأولى جاهزة", "PREMIÈRE TÂCHE")
+                            timer.phase != DailyTimerPhase.FOCUS -> lang.tx("RESUMES AFTER BREAK", "تُستأنف بعد الاستراحة", "REPREND APRÈS PAUSE")
+                            else -> lang.tx("ACTIVE TASK", "المهمة النشطة", "TÂCHE ACTIVE")
+                        },
+                        color = PathPalette.Yellow,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    PathBadge(
+                        text = "${hrs}h • $doneSessions/$reqSessions",
+                        tone = PathPalette.Yellow,
+                    )
+                }
+                Text(
+                    activeTask.title,
+                    color = colors.textPrimary,
+                    fontFamily = PathThemeTokens.displayFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 16.sp,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        lang.tx(
+                            "Focused: ${DailyPlannerTimerEngine.formatFocusedMinutes(activeTask.focusedSeconds)} / ${DailyPlannerTimerEngine.formatMinutes(reqSec)}",
+                            "التركيز: ${DailyPlannerTimerEngine.formatFocusedMinutes(activeTask.focusedSeconds)} / ${DailyPlannerTimerEngine.formatMinutes(reqSec)}",
+                            "Focus : ${DailyPlannerTimerEngine.formatFocusedMinutes(activeTask.focusedSeconds)} / ${DailyPlannerTimerEngine.formatMinutes(reqSec)}",
+                        ),
+                        color = colors.textSecondary,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        lang.tx(
+                            "${DailyPlannerTimerEngine.formatMinutes(remSec)} left",
+                            "متبقية: ${DailyPlannerTimerEngine.formatMinutes(remSec)}",
+                            "${DailyPlannerTimerEngine.formatMinutes(remSec)} rest.",
+                        ),
+                        color = PathPalette.Yellow,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                PathProgressBar(progress = DailyPlannerTimerEngine.taskFocusProgress(activeTask))
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surfaceElevated)
+                    .padding(12.dp),
+            ) {
+                Text(
+                    lang.tx(
+                        "Add your tasks for today first to start your day.",
+                        "أضف مهامك لليوم أولاً لتبدأ يومك.",
+                        "Ajoutez vos tâches du jour pour commencer.",
+                    ),
+                    color = colors.textSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                 )
             }
         }
-        Spacer(Modifier.height(20.dp))
-        PathTextField(subject, { subject = it }, lang.tx("Focus Subject", "المادة", "Sujet"), placeholder = "Physics Chapter 3")
-        Spacer(Modifier.height(20.dp))
-        PathPrimaryButton(
-            text = if (running) lang.tx("Pause", "إيقاف مؤقت", "Pause") else lang.tx("Start Focus", "ابدأ التركيز", "Démarrer"),
-            onClick = { running = !running },
-            testTag = "focus_toggle_button",
-        )
-        Spacer(Modifier.height(10.dp))
-        PathSecondaryButton(
-            text = lang.tx("Complete & Save Session", "إنهاء وحفظ الجلسة", "Enregistrer"),
-            onClick = {
-                val elapsed = ((minutes * 60 - secondsLeft) / 60).coerceAtLeast(1)
-                running = false
-                scope.launch {
-                    vm.repository.recordFocusSession(subject, minutes, elapsed, completed = true)
-                    secondsLeft = minutes * 60
+
+        Spacer(Modifier.height(14.dp))
+
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = countdown,
+                color = PathPalette.Yellow,
+                fontFamily = PathThemeTokens.displayFont,
+                fontWeight = FontWeight.Black,
+                fontSize = 48.sp,
+            )
+            Text(
+                text = sessionLabel,
+                color = colors.textPrimary,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 13.5.sp,
+            )
+            if (timer.phase != DailyTimerPhase.FOCUS) {
+                Text(
+                    lang.tx(
+                        "Break time does not count toward task focus workload.",
+                        "وقت الاستراحة لا يُحتسب ضمن وقت تركيز المهمة.",
+                        "La pause ne compte pas dans le temps de focus.",
+                    ),
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                )
+            }
+            if (timer.completedCycles > 0) {
+                Text(
+                    lang.tx(
+                        "Completed cycles: ${timer.completedCycles}",
+                        "الدورات المكتملة: ${timer.completedCycles}",
+                        "Cycles terminés : ${timer.completedCycles}",
+                    ),
+                    color = colors.textMuted,
+                    fontSize = 11.5.sp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // 4-session Pomodoro cycle indicator + 60m long break marker
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (s in 1..DailyPlannerTimerEngine.SESSIONS_BEFORE_LONG_BREAK) {
+                val isCompleted = when (timer.phase) {
+                    DailyTimerPhase.LONG_BREAK -> true
+                    DailyTimerPhase.SHORT_BREAK -> s <= timer.sessionNumber
+                    DailyTimerPhase.FOCUS -> s < timer.sessionNumber
                 }
-            },
-        )
+                val isCurrent = timer.phase == DailyTimerPhase.FOCUS && s == timer.sessionNumber
+                Box(
+                    modifier = Modifier
+                        .size(14.dp)
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                isCompleted -> PathPalette.Yellow
+                                isCurrent -> PathPalette.Yellow.copy(alpha = 0.25f)
+                                else -> colors.surfaceElevated
+                            }
+                        )
+                        .border(
+                            width = if (isCurrent) 2.dp else 1.dp,
+                            color = if (isCompleted || isCurrent) PathPalette.Yellow else colors.border,
+                            shape = CircleShape,
+                        ),
+                )
+                if (s < DailyPlannerTimerEngine.SESSIONS_BEFORE_LONG_BREAK) {
+                    Spacer(Modifier.width(8.dp))
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            PathBadge(
+                text = lang.tx("Long Break 60m", "استراحة 60 د", "Pause 60m"),
+                tone = if (timer.phase == DailyTimerPhase.LONG_BREAK) PathPalette.Black else colors.textMuted,
+                bgColor = if (timer.phase == DailyTimerPhase.LONG_BREAK) PathPalette.Yellow else colors.surfaceElevated,
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+        PathProgressBar(progress = phaseProgress)
+        Spacer(Modifier.height(12.dp))
+
+        if (!timer.dayStarted) {
+            PathPrimaryButton(
+                text = lang.tx("Start My Day", "ابدأ يومي", "Démarrer ma journée"),
+                enabled = hasIncompleteToday,
+                onClick = onStartDay,
+                icon = Icons.Default.PlayArrow,
+                testTag = "planner_start_day_button",
+            )
+        } else if (allTodayDone && !timer.running) {
+            PathSecondaryButton(
+                text = lang.tx("Reset Day Cycle", "إعادة دورة اليوم", "Réinitialiser"),
+                onClick = onReset,
+                icon = Icons.Default.Refresh,
+                testTag = "planner_timer_reset_button",
+            )
+        } else {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                PathPrimaryButton(
+                    text = if (timer.running) {
+                        lang.tx("Pause", "إيقاف مؤقت", "Pause")
+                    } else {
+                        lang.tx("Resume", "استئناف", "Reprendre")
+                    },
+                    onClick = onTogglePause,
+                    icon = if (timer.running) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    modifier = Modifier.weight(1f),
+                    testTag = "planner_timer_toggle_button",
+                )
+                PathSecondaryButton(
+                    text = lang.tx("Reset", "إعادة", "Réinit."),
+                    onClick = onReset,
+                    icon = Icons.Default.Refresh,
+                    modifier = Modifier.width(120.dp),
+                    testTag = "planner_timer_reset_button",
+                )
+            }
+        }
     }
 }
+
 
 @Composable
 fun StudyPlanOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {

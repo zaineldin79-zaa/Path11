@@ -11,12 +11,16 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.path.app.data.firebase.configureAppCheck
@@ -43,6 +47,7 @@ class MainActivity : ComponentActivity() {
                     app.screenTimeGateway,
                     app.soundEngine,
                     app.lockMonitor,
+                    app.permissionHelper,
                 )
             )
             PathRootApp(vm)
@@ -57,6 +62,24 @@ private fun PathRootApp(vm: PathViewModel) {
     val isOnline by vm.isOnline.collectAsStateWithLifecycle()
     val s = snapshot.settings
     val systemDark = isSystemInDarkTheme()
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner, vm) {
+        val observer = LifecycleEventObserver { _, event ->
+            val shouldFlush = event == Lifecycle.Event.ON_PAUSE ||
+                event == Lifecycle.Event.ON_STOP ||
+                event == Lifecycle.Event.ON_RESUME
+            if (shouldFlush && vm.ui.value.hydrated) {
+                vm.flushPlannerTimer()
+            }
+            if (event == Lifecycle.Event.ON_RESUME && vm.ui.value.hydrated) {
+                vm.refreshPathLockPermissions()
+                vm.refreshScreenTime()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     PathTheme(
         themeMode = s.themeMode,
@@ -170,7 +193,6 @@ private fun PathRootApp(vm: PathViewModel) {
             // Full-screen feature overlays
             when (ui.overlay) {
                 SubOverlay.PLANNER -> DailyPlannerOverlay(snapshot, vm)
-                SubOverlay.FOCUS_TIMER -> FocusTimerOverlay(snapshot, vm)
                 SubOverlay.STUDY_PLAN -> StudyPlanOverlay(snapshot, vm)
                 SubOverlay.CLASSROOMS -> ClassroomsOverlay(snapshot, vm)
                 SubOverlay.CLASSROOM_DETAIL -> ClassroomDetailOverlay(snapshot, ui.activeClassroomId, vm)
@@ -183,6 +205,7 @@ private fun PathRootApp(vm: PathViewModel) {
                 SubOverlay.SCANNER -> ScannerOverlay(vm)
                 SubOverlay.VOLT -> VoltAssistantOverlay(snapshot, ui, vm)
                 SubOverlay.LOCK_DEACTIVATE -> PathLockDeactivationOverlay(snapshot, vm)
+                SubOverlay.LOCK_TUTORIAL -> PathLockSetupTutorialOverlay(snapshot, ui, vm)
                 SubOverlay.RESTRICTION_EDITOR -> RestrictionEditorOverlay(snapshot, ui.activeManagedAppId, vm)
                 SubOverlay.NONE -> Unit
             }

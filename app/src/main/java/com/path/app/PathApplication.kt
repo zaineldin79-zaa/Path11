@@ -4,7 +4,10 @@ import android.app.Application
 import com.path.app.data.android.AndroidScreenTimeGateway
 import com.path.app.data.android.NetworkConnectivityMonitor
 import com.path.app.data.android.PathLockMonitor
+import com.path.app.data.android.PathLockPermissionHelper
 import com.path.app.data.android.PathSoundEngine
+import com.path.app.data.firebase.FirebaseSessionProvider
+import com.path.app.data.firebase.GoogleCredentialHelper
 import com.path.app.data.firebase.PathAuthBrokerClient
 import com.path.app.data.firebase.PathFirestoreCollabRestorer
 import com.path.app.data.firebase.PathFirestoreCollabSync
@@ -31,6 +34,8 @@ class PathApplication : Application() {
     lateinit var soundEngine: PathSoundEngine
         private set
     lateinit var lockMonitor: PathLockMonitor
+        private set
+    lateinit var permissionHelper: PathLockPermissionHelper
         private set
     lateinit var tokenStore: SecureTokenStore
         private set
@@ -59,10 +64,12 @@ class PathApplication : Application() {
             personalRestorer = personalRestorer,
             collabRestorer = collabRestorer,
             outbox = outbox,
+            sessionProvider = FirebaseSessionProvider { GoogleCredentialHelper.awaitRestoredFirebaseSession() },
         )
         screenTimeGateway = AndroidScreenTimeGateway(this)
         soundEngine = PathSoundEngine(this)
         lockMonitor = PathLockMonitor(this)
+        permissionHelper = PathLockPermissionHelper(this, screenTimeGateway)
         connectivityMonitor = NetworkConnectivityMonitor(applicationContext) {
             if (syncInFlight.compareAndSet(false, true)) {
                 syncScope.launch {

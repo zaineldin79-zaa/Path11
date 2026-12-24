@@ -1,8 +1,11 @@
 package com.path.app.data.repository
 
 import android.content.Context
+import com.path.app.data.android.PathLockRuntimeStore
 import com.path.app.data.firebase.FirebaseSparkSmartMarkAiEngine
 import com.path.app.data.firebase.FirebaseSparkVoltAiEngine
+import com.path.app.data.firebase.FirebaseSessionProvider
+import com.path.app.data.firebase.FirebaseSessionState
 import com.path.app.data.firebase.GoogleCredentialHelper
 import com.path.app.data.firebase.PathAuthBrokerClient
 import com.path.app.data.firebase.PathCloudSyncBridge
@@ -12,6 +15,7 @@ import com.path.app.data.firebase.PathFirestoreRestorer
 import com.path.app.data.firebase.PathFirestoreSync
 import com.path.app.data.firebase.buildGoogleUserProfile
 import com.path.app.data.local.AuthTokenStore
+import com.path.app.data.local.DailyPlannerTimerCheckpointStore
 import com.path.app.data.local.LocalPathStore
 import com.path.app.data.local.MobileTokenBundle
 import com.path.app.data.local.PathSyncOutbox
@@ -47,6 +51,9 @@ class DefaultPathRepository(
     private val personalRestorer: PathFirestoreRestorer? = null,
     private val collabRestorer: PathFirestoreCollabRestorer? = null,
     private val outbox: PathSyncOutbox? = null,
+    private val sessionProvider: FirebaseSessionProvider? = null,
+    private val sessionProfileFetcher: (suspend (String) -> PathResult<UserProfile?>)? = null,
+    private val timerCheckpoint: DailyPlannerTimerCheckpointStore = DailyPlannerTimerCheckpointStore(store.storageRoot, appContext),
 ) : PathDataRepository {
 
     private val mutex = Mutex()
@@ -512,7 +519,7 @@ class DefaultPathRepository(
         mutex.withLock {
             val loaded = store.load()
             val legacyToken = loaded.sessionToken
-            val effectiveSnapshot = if (!legacyToken.isNullOrBlank() && tokenStore != null) {
+            val migratedSnapshot = if (!legacyToken.isNullOrBlank() && tokenStore != null) {
                 // Write encrypted, read back, and verify before clearing legacy plaintext token.
                 val migrated = tokenStore.migrateLegacyAccessToken(legacyToken)
                 if (migrated) {
@@ -526,11 +533,115 @@ class DefaultPathRepository(
             } else {
                 loaded
             }
-            val pendingFromOutbox = effectiveSnapshot.currentUser?.id?.let { outbox?.pendingCount(it) } ?: 0
+
+            val checkpoint = timerCheckpoint.load()
+            val checkpointApplied = timerCheckpoint.applyToSnapshot(
+                snapshot = migratedSnapshot,
+                checkpoint = checkpoint,
+                preserveTimerState = false,
+            )
+            val restoredSnapshot = restoreFirebaseSessionIfNeeded(checkpointApplied)
+            val pendingFromOutbox = restoredSnapshot.currentUser?.id?.let { outbox?.pendingCount(it) } ?: 0
             _snapshot.value = if (pendingFromOutbox > 0) {
-                effectiveSnapshot.copy(pendingSyncCount = maxOf(effectiveSnapshot.pendingSyncCount, pendingFromOutbox))
-            } else effectiveSnapshot
+                restoredSnapshot.copy(pendingSyncCount = maxOf(restoredSnapshot.pendingSyncCount, pendingFromOutbox))
+            } else restoredSnapshot
+            appContext?.let { ctx ->
+                PathLockRuntimeStore.saveStatus(ctx, _snapshot.value.pathLock.status)
+            }
+            isHydrated = true
         }
+    }
+
+    private suspend fun restoreFirebaseSessionIfNeeded(base: PathAppSnapshot): PathAppSnapshot {
+        val provider = sessionProvider ?: if (firestoreSync != null) {
+            FirebaseSessionProvider { GoogleCredentialHelper.awaitRestoredFirebaseSession() }
+        } else {
+            return base
+        }
+
+        return when (val fbSession = provider.awaitRestoredSession()) {
+            is FirebaseSessionState.Unavailable -> base
+            is FirebaseSessionState.SignedOut -> {
+                val hasLegacySession = !tokenStore?.read()?.accessToken.isNullOrBlank() ||
+                    !base.sessionToken.isNullOrBlank()
+                if (!hasLegacySession && base.currentUser != null) {
+                    base.copy(currentUser = null)
+                } else {
+                    base
+                }
+            }
+            is FirebaseSessionState.Authenticated -> {
+                val matchingLocal = base.currentUser?.takeIf { it.id == fbSession.uid }
+                val needsCloudFetch = matchingLocal == null ||
+                    !matchingLocal.onboardingCompleted ||
+                    matchingLocal.role == null
+
+                val fetcher = sessionProfileFetcher
+                    ?: firestoreSync?.let { sync -> { uid: String -> sync.fetchUserProfile(uid) } }
+                val cloudProfile = if (needsCloudFetch && fetcher != null) {
+                    kotlinx.coroutines.withTimeoutOrNull(4_000L) {
+                        (fetcher(fbSession.uid) as? PathResult.Success)?.value
+                    }
+                } else null
+
+                val restoredUser = when {
+                    cloudProfile != null && matchingLocal != null -> mergeRestoredProfile(matchingLocal, cloudProfile)
+                    cloudProfile != null -> cloudProfile
+                    matchingLocal != null -> matchingLocal
+                    else -> buildFallbackSessionProfile(fbSession)
+                }
+
+                val updated = base.copy(
+                    currentUser = restoredUser,
+                    notificationPreferences = base.notificationPreferences
+                        ?: NotificationPreferencesRecord(restoredUser.id),
+                    settings = restoredUser.language?.let { l -> base.settings.copy(language = l) }
+                        ?: base.settings,
+                )
+                if (updated.currentUser != base.currentUser) {
+                    runCatching { store.save(updated) }
+                }
+                if (cloudProfile != null) {
+                    _isOnline.value = true
+                }
+                updated
+            }
+        }
+    }
+
+    private fun mergeRestoredProfile(local: UserProfile, cloud: UserProfile): UserProfile {
+        val onboardingDone = cloud.onboardingCompleted || local.onboardingCompleted
+        return cloud.copy(
+            id = local.id,
+            username = cloud.username.ifBlank { local.username },
+            email = cloud.email.ifBlank { local.email },
+            fullName = cloud.fullName.ifBlank { local.fullName },
+            role = cloud.role ?: local.role,
+            language = cloud.language ?: local.language,
+            goals = cloud.goals.ifEmpty { local.goals },
+            discoverySource = cloud.discoverySource ?: local.discoverySource,
+            screenTimeGuessMinutes = cloud.screenTimeGuessMinutes ?: local.screenTimeGuessMinutes,
+            actualDailyScreenMinutes = cloud.actualDailyScreenMinutes ?: local.actualDailyScreenMinutes,
+            screenTimePermissionStatus = cloud.screenTimePermissionStatus ?: local.screenTimePermissionStatus,
+            screenTimePeriod = cloud.screenTimePeriod ?: local.screenTimePeriod,
+            avatarDataUrl = cloud.avatarDataUrl ?: local.avatarDataUrl,
+            personalizationStep = if (onboardingDone) "complete" else cloud.personalizationStep ?: local.personalizationStep,
+            onboardingCompleted = onboardingDone,
+            pathPoints = maxOf(cloud.pathPoints, local.pathPoints),
+            streakDays = maxOf(cloud.streakDays, local.streakDays),
+        )
+    }
+
+    private fun buildFallbackSessionProfile(session: FirebaseSessionState.Authenticated): UserProfile {
+        val rawBase = session.displayName ?: session.email?.substringBefore('@') ?: "student"
+        val safeUsername = PathFirestoreSync.sanitizeUsername(rawBase, session.uid)
+        return UserProfile(
+            id = session.uid,
+            username = safeUsername,
+            email = session.email.orEmpty(),
+            fullName = session.displayName.orEmpty().ifBlank { safeUsername },
+            avatarDataUrl = session.photoUrl,
+        )
     }
 
     override suspend fun updateSettings(transform: (UserSettings) -> UserSettings) {
@@ -611,6 +722,7 @@ class DefaultPathRepository(
         val oldUid = firestoreSync?.activeUid() ?: _snapshot.value.currentUser?.id
         if (oldUid != null) outbox?.removeForOwner(oldUid)
         tokenStore?.clear()
+        timerCheckpoint.clear()
         GoogleCredentialHelper.signOutAll(appContext)
         mutate {
             PathAppSnapshot(
@@ -620,16 +732,61 @@ class DefaultPathRepository(
         }
     }
 
+    @Volatile
+    private var isHydrated: Boolean = false
+    private var lastTimerDiskPersistMs: Long = 0L
+
     override suspend fun upsertTask(task: PlannerTask) {
+        var savedTask: PlannerTask? = null
         mutate { snap ->
-            val next = snap.tasks.filterNot { it.id == task.id } + task
-            snap.copy(tasks = next.sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" })))
+            val existing = snap.tasks.firstOrNull { it.id == task.id }
+            val normalizedDuration = DailyPlannerTimerEngine.normalizeDurationMinutes(task.durationMinutes)
+            val normalized = if (existing == null) {
+                // Creating a task must never mark it completed. Duration is 1h..4h in 1-hour increments.
+                task.copy(
+                    durationMinutes = normalizedDuration,
+                    focusedSeconds = 0,
+                    completed = false,
+                    completedAt = null,
+                )
+            } else {
+                val safeFocused = existing.focusedSeconds.coerceAtLeast(0)
+                val draft = task.copy(
+                    durationMinutes = normalizedDuration,
+                    focusedSeconds = safeFocused,
+                )
+                val isDone = DailyPlannerTimerEngine.hasCompletedRequiredFocus(draft)
+                draft.copy(
+                    completed = isDone,
+                    completedAt = if (isDone) (existing.completedAt ?: System.currentTimeMillis()) else null,
+                )
+            }.also { savedTask = it }
+            val next = (snap.tasks.filterNot { it.id == normalized.id } + normalized)
+                .sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" }, { it.createdAt }, { it.id }))
+            val today = LocalDate.now().toString()
+            val nextTimer = if (
+                snap.dailyPlannerTimer.dayStarted &&
+                snap.dailyPlannerTimer.activeTaskId == null &&
+                !normalized.completed &&
+                normalized.scheduledDate == today
+            ) {
+                snap.dailyPlannerTimer.copy(activeTaskId = DailyPlannerTimerEngine.nextIncompleteTaskForDay(next, today)?.id)
+            } else {
+                snap.dailyPlannerTimer
+            }
+            val updated = snap.copy(
+                tasks = next,
+                dailyPlannerTimer = nextTimer,
+            )
                 .let(::recomputeHistoryAndAchievements)
-                .withSyncReceipt("planner_tasks", task.id, "upsert")
+                .withSyncReceipt("planner_tasks", normalized.id, "upsert")
+            timerCheckpoint.saveFromSnapshot(updated, savedAtMs = updated.dailyPlannerTimer.lastUpdatedAtMs)
+            updated
         }
+        val persisted = savedTask ?: task
         if (hasFirebaseSession()) {
-            syncOrEnqueue("task", task.id, "upsert") {
-                firestoreSync?.upsertTask(task) ?: PathResult.Success(Unit)
+            syncOrEnqueue("task", persisted.id, "upsert") {
+                firestoreSync?.upsertTask(persisted) ?: PathResult.Success(Unit)
             }
         }
     }
@@ -638,9 +795,14 @@ class DefaultPathRepository(
         var toggled: PlannerTask? = null
         var newReward: PlannerFreedomRewardRecord? = null
         mutate { snap ->
+            val target = snap.tasks.firstOrNull { it.id == taskId } ?: return@mutate snap
+            // Tapping/toggling cannot complete a task unless its required focus work has finished.
+            if (!target.completed && !DailyPlannerTimerEngine.hasCompletedRequiredFocus(target)) {
+                return@mutate snap
+            }
             val next = snap.tasks.map { t ->
                 if (t.id == taskId) {
-                    val done = !t.completed
+                    val done = if (t.completed) false else DailyPlannerTimerEngine.hasCompletedRequiredFocus(t)
                     t.copy(completed = done, completedAt = if (done) System.currentTimeMillis() else null).also { toggled = it }
                 } else t
             }
@@ -653,9 +815,11 @@ class DefaultPathRepository(
                 val r = PlannerFreedomRewardRecord("frw_${uid()}", updated.currentUser?.id ?: "local", today).also { newReward = it }
                 listOf(r) + updated.plannerFreedomRewards
             } else updated.plannerFreedomRewards
-            updated.copy(plannerFreedomRewards = nextRewards).withSyncReceipt("planner_tasks", taskId, "toggle")
+            val finalSnap = updated.copy(plannerFreedomRewards = nextRewards).withSyncReceipt("planner_tasks", taskId, "toggle")
+            timerCheckpoint.saveFromSnapshot(finalSnap, savedAtMs = finalSnap.dailyPlannerTimer.lastUpdatedAtMs)
+            finalSnap
         }
-        if (hasFirebaseSession()) {
+        if (hasFirebaseSession() && toggled != null) {
             toggled?.let { t -> syncOrEnqueue("task", t.id, "upsert") { firestoreSync?.upsertTask(t) ?: PathResult.Success(Unit) } }
             newReward?.let { r -> syncOrEnqueue("freedom_reward", r.id, "upsert") { firestoreSync?.upsertFreedomReward(r) ?: PathResult.Success(Unit) } }
             val hist = _snapshot.value.history
@@ -665,9 +829,24 @@ class DefaultPathRepository(
 
     override suspend fun deleteTask(taskId: String) {
         mutate { snap ->
-            snap.copy(tasks = snap.tasks.filterNot { it.id == taskId })
+            val remaining = snap.tasks.filterNot { it.id == taskId }
+            val today = LocalDate.now().toString()
+            val nextTimer = if (snap.dailyPlannerTimer.activeTaskId == taskId) {
+                val fallbackId = DailyPlannerTimerEngine.nextIncompleteTaskForDay(remaining, today)?.id
+                val keepRunning = snap.dailyPlannerTimer.running &&
+                    (fallbackId != null || snap.dailyPlannerTimer.phase != DailyTimerPhase.FOCUS)
+                snap.dailyPlannerTimer.copy(
+                    activeTaskId = fallbackId,
+                    running = keepRunning,
+                )
+            } else {
+                snap.dailyPlannerTimer
+            }
+            val finalSnap = snap.copy(tasks = remaining, dailyPlannerTimer = nextTimer)
                 .let(::recomputeHistoryAndAchievements)
                 .withSyncReceipt("planner_tasks", taskId, "delete")
+            timerCheckpoint.saveFromSnapshot(finalSnap, savedAtMs = finalSnap.dailyPlannerTimer.lastUpdatedAtMs)
+            finalSnap
         }
         if (hasFirebaseSession()) {
             syncOrEnqueue("task", taskId, "delete") {
@@ -727,6 +906,229 @@ class DefaultPathRepository(
             syncOrEnqueue("focus_session", s.id, "upsert") { firestoreSync?.syncFocusSession(s) ?: PathResult.Success(Unit) }
             val hist = _snapshot.value.history
             syncOrEnqueue("history", "latest", "upsert") { firestoreSync?.syncHistory(hist) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun startPlannerDay(taskId: String?, nowMs: Long) {
+        val today = LocalDate.now().toString()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            mutex.withLock {
+                val snap = _snapshot.value
+                // Task-driven: always starts the FIRST incomplete task for today (cannot start empty day).
+                val nextTimer = DailyPlannerTimerEngine.startDay(snap.dailyPlannerTimer, snap.tasks, today, nowMs)
+                val updated = snap.copy(dailyPlannerTimer = nextTimer)
+                _snapshot.value = updated
+                timerCheckpoint.saveFromSnapshot(updated, savedAtMs = nowMs)
+                store.save(updated)
+                lastTimerDiskPersistMs = nowMs
+            }
+        }
+    }
+
+    override suspend fun togglePlannerTimerPause(nowMs: Long) {
+        val today = LocalDate.now().toString()
+        val createdSessions = mutableListOf<FocusSession>()
+        val completedTasksToSync = mutableListOf<PlannerTask>()
+        var newReward: PlannerFreedomRewardRecord? = null
+
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            mutex.withLock {
+                if (!isHydrated) return@withLock
+                val snap = _snapshot.value
+                val timer = snap.dailyPlannerTimer
+                if (timer.running) {
+                    val caughtUp = advanceTimerLocked(snap, today, nowMs, createdSessions, completedTasksToSync)
+                    newReward = caughtUp.newReward
+                    val paused = caughtUp.snapshot.copy(
+                        dailyPlannerTimer = DailyPlannerTimerEngine.pause(caughtUp.snapshot.dailyPlannerTimer, nowMs),
+                    )
+                    _snapshot.value = paused
+                    timerCheckpoint.saveFromSnapshot(paused, savedAtMs = nowMs)
+                    store.save(paused)
+                } else {
+                    val resumed = snap.copy(
+                        dailyPlannerTimer = DailyPlannerTimerEngine.resume(timer, snap.tasks, today, nowMs),
+                    )
+                    _snapshot.value = resumed
+                    timerCheckpoint.saveFromSnapshot(resumed, savedAtMs = nowMs)
+                    store.save(resumed)
+                }
+                lastTimerDiskPersistMs = nowMs
+            }
+        }
+
+        if (hasFirebaseSession()) {
+            syncTimerOutcomes(completedTasksToSync, createdSessions, newReward)
+        }
+    }
+
+    override suspend fun resetPlannerTimer(nowMs: Long) {
+        val today = LocalDate.now().toString()
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            mutex.withLock {
+                val updated = _snapshot.value.copy(dailyPlannerTimer = DailyPlannerTimerEngine.reset(today, nowMs))
+                _snapshot.value = updated
+                timerCheckpoint.saveFromSnapshot(updated, savedAtMs = nowMs)
+                store.save(updated)
+                lastTimerDiskPersistMs = nowMs
+            }
+        }
+    }
+
+    override suspend fun selectPlannerFocusTask(taskId: String) {
+        val today = LocalDate.now().toString()
+        mutex.withLock {
+            val snap = _snapshot.value
+            // Never skip unfinished tasks: keep the first incomplete task active when running the day queue.
+            val currentActive = snap.dailyPlannerTimer.activeTaskId
+                ?.let { id -> snap.tasks.firstOrNull { it.id == id && !it.completed && it.scheduledDate == today } }
+            if (currentActive != null) return@withLock
+            val nextTask = DailyPlannerTimerEngine.nextIncompleteTaskForDay(snap.tasks, today) ?: return@withLock
+            val updated = snap.copy(dailyPlannerTimer = snap.dailyPlannerTimer.copy(activeTaskId = nextTask.id))
+            _snapshot.value = updated
+            timerCheckpoint.saveFromSnapshot(updated, savedAtMs = updated.dailyPlannerTimer.lastUpdatedAtMs)
+            store.save(updated)
+        }
+    }
+
+    private data class TimerAdvanceLockedResult(
+        val snapshot: PathAppSnapshot,
+        val phaseChanged: Boolean,
+        val completedTaskIds: List<String>,
+        val newReward: PlannerFreedomRewardRecord?,
+        val mutated: Boolean,
+    )
+
+    private fun advanceTimerLocked(
+        snap: PathAppSnapshot,
+        today: String,
+        nowMs: Long,
+        createdSessions: MutableList<FocusSession>,
+        completedTasksToSync: MutableList<PlannerTask>,
+    ): TimerAdvanceLockedResult {
+        val timer = snap.dailyPlannerTimer
+        if (!timer.running) {
+            return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
+        }
+        // Hold activeTaskId & remainingSeconds intact if the task list is still recovering after a corrupted snapshot.
+        if (timerCheckpoint.isWaitingForTaskRecord(timer, snap.tasks)) {
+            return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
+        }
+        if (timer.lastUpdatedAtMs <= 0L) {
+            val initialized = snap.copy(dailyPlannerTimer = timer.copy(lastUpdatedAtMs = nowMs))
+            return TimerAdvanceLockedResult(initialized, false, emptyList(), null, mutated = true)
+        }
+        // Monotonic non-negative elapsed seconds — strictly prevents double-counting on reopen/skew.
+        if (nowMs <= timer.lastUpdatedAtMs) {
+            return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
+        }
+        val rawElapsedSec = ((nowMs - timer.lastUpdatedAtMs) / 1000L).coerceIn(0L, 86_400L).toInt()
+        if (rawElapsedSec <= 0) {
+            return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
+        }
+
+        val activeTaskBefore = snap.tasks.firstOrNull { it.id == timer.activeTaskId }
+        val adv = DailyPlannerTimerEngine.advanceWithTasks(
+            current = timer,
+            tasks = snap.tasks,
+            elapsedSeconds = rawElapsedSec,
+            today = today,
+            nowMs = nowMs,
+        )
+
+        repeat(adv.completedFocusBlocks) {
+            val session = FocusSession(
+                id = "foc_${uid()}",
+                userId = snap.currentUser?.id ?: "local",
+                subject = activeTaskBefore?.subject?.ifBlank { activeTaskBefore.title } ?: "Daily Planner Focus",
+                plannedMinutes = DailyPlannerTimerEngine.FOCUS_DURATION_MINUTES,
+                completedMinutes = DailyPlannerTimerEngine.FOCUS_DURATION_MINUTES,
+                completed = true,
+                startedAt = nowMs - DailyPlannerTimerEngine.FOCUS_DURATION_SECONDS * 1000L,
+                endedAt = nowMs,
+            )
+            createdSessions += session
+        }
+
+        var updated = snap.copy(
+            tasks = adv.tasks,
+            dailyPlannerTimer = adv.state,
+            focusSessions = createdSessions + snap.focusSessions,
+        )
+
+        var newReward: PlannerFreedomRewardRecord? = null
+        val shouldRecompute = adv.completedTaskIds.isNotEmpty() || createdSessions.isNotEmpty()
+        if (shouldRecompute) {
+            updated = recomputeHistoryAndAchievements(updated)
+            val todayReq = updated.tasks.filter { it.scheduledDate == today && it.isRequired }
+            val allDone = todayReq.isNotEmpty() && todayReq.all { it.completed }
+            val existingReward = updated.plannerFreedomRewards.any { it.date == today }
+            if (allDone && !existingReward) {
+                val r = PlannerFreedomRewardRecord("frw_${uid()}", updated.currentUser?.id ?: "local", today).also { newReward = it }
+                updated = updated.copy(plannerFreedomRewards = listOf(r) + updated.plannerFreedomRewards)
+            }
+            completedTasksToSync += updated.tasks.filter { it.id in adv.completedTaskIds }
+        }
+        return TimerAdvanceLockedResult(updated, adv.phaseChanged, adv.completedTaskIds, newReward, mutated = true)
+    }
+
+    private suspend fun syncTimerOutcomes(
+        completedTasksToSync: List<PlannerTask>,
+        createdSessions: List<FocusSession>,
+        newReward: PlannerFreedomRewardRecord?,
+    ) {
+        completedTasksToSync.forEach { t ->
+            syncOrEnqueue("task", t.id, "upsert") { firestoreSync?.upsertTask(t) ?: PathResult.Success(Unit) }
+        }
+        createdSessions.forEach { s ->
+            syncOrEnqueue("focus_session", s.id, "upsert") { firestoreSync?.syncFocusSession(s) ?: PathResult.Success(Unit) }
+        }
+        newReward?.let { r ->
+            syncOrEnqueue("freedom_reward", r.id, "upsert") { firestoreSync?.upsertFreedomReward(r) ?: PathResult.Success(Unit) }
+        }
+        if (completedTasksToSync.isNotEmpty() || createdSessions.isNotEmpty()) {
+            val hist = _snapshot.value.history
+            syncOrEnqueue("history", "latest", "upsert") { firestoreSync?.syncHistory(hist) ?: PathResult.Success(Unit) }
+        }
+    }
+
+    override suspend fun tickPlannerTimer(nowMs: Long, forcePersist: Boolean) {
+        val today = LocalDate.now().toString()
+        val createdSessions = mutableListOf<FocusSession>()
+        val completedTasksToSync = mutableListOf<PlannerTask>()
+        var newReward: PlannerFreedomRewardRecord? = null
+
+        mutex.withLock {
+            // Never tick or overwrite path_state_v1.json before hydrate() has loaded persisted state.
+            if (!isHydrated) return@withLock
+            val snap = _snapshot.value
+            val result = advanceTimerLocked(snap, today, nowMs, createdSessions, completedTasksToSync)
+            newReward = result.newReward
+            if (!result.mutated) return@withLock
+
+            _snapshot.value = result.snapshot
+            // Persist tiny atomic timer checkpoint on EVERY mutated tick so even instant process death loses <= 1s.
+            timerCheckpoint.saveFromSnapshot(result.snapshot, savedAtMs = nowMs)
+            val shouldPersist = forcePersist ||
+                result.phaseChanged ||
+                result.completedTaskIds.isNotEmpty() ||
+                createdSessions.isNotEmpty() ||
+                lastTimerDiskPersistMs == 0L ||
+                (nowMs - lastTimerDiskPersistMs) >= 5_000L
+            if (shouldPersist) {
+                store.save(result.snapshot)
+                lastTimerDiskPersistMs = nowMs
+            }
+        }
+
+        if (hasFirebaseSession()) {
+            syncTimerOutcomes(completedTasksToSync, createdSessions, newReward)
+        }
+    }
+
+    override suspend fun flushPlannerTimer(nowMs: Long) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            tickPlannerTimer(nowMs = nowMs, forcePersist = true)
         }
     }
 
@@ -1808,6 +2210,7 @@ class DefaultPathRepository(
                 )
             )
         }
+        appContext?.let { ctx -> PathLockRuntimeStore.saveStatus(ctx, status) }
     }
 
     override suspend fun updatePathLockSchedule(enabled: Boolean, start: String, end: String) {
@@ -1867,6 +2270,10 @@ class DefaultPathRepository(
     }
 
     override suspend fun syncWithRenderIfAvailable(): PathResult<String> {
+        // Never allow background connectivity callbacks to run mutate()/store.save() before hydrate() completes!
+        if (!isHydrated) {
+            return PathResult.Error("Sync deferred until local state is hydrated.", isOffline = false)
+        }
         if (hasFirebaseSession()) {
             val uid = firestoreSync?.activeUid()
             if (uid != null) {
@@ -2306,6 +2713,7 @@ class DefaultPathRepository(
     }
 
     private suspend fun flushPendingOutbox(force: Boolean = false): com.path.app.data.local.OutboxFlushReport? {
+        if (!isHydrated) return null
         val uid = firestoreSync?.activeUid() ?: return null
         val personal = firestoreSync
         val collab = collabSync ?: return null
@@ -2313,7 +2721,9 @@ class DefaultPathRepository(
         val report = queue.flush(uid, force = force) { mutation ->
             PathCloudSyncBridge.replayMutation(mutation, _snapshot.value, personal, collab)
         }
-        mutate { it.copy(pendingSyncCount = report.remaining) }
+        mutate { snap ->
+            if (!isHydrated) snap else snap.copy(pendingSyncCount = report.remaining)
+        }
         return report
     }
 
@@ -2390,15 +2800,20 @@ class DefaultPathRepository(
     }
 
     private suspend fun pullCloudDataIntoLocal(uid: String) {
+        // Never merge cloud records into an unhydrated default snapshot (prevents overwriting path_state_v1.json).
+        if (!isHydrated) return
         val fullPersonal = (personalRestorer?.restorePersonalState(uid) as? PathResult.Success)?.value
         val effectiveRole = fullPersonal?.profile?.role ?: _snapshot.value.currentUser?.role
         val fullCollab = (collabRestorer?.restoreCollaborativeState(uid, effectiveRole) as? PathResult.Success)?.value
         val pending = outbox?.listPending(uid).orEmpty()
+        val checkpoint = timerCheckpoint.load()
 
         if (fullPersonal != null || fullCollab != null) {
             mutate { snap ->
-                PathCloudSyncBridge.mergeFullRestore(snap, fullPersonal, fullCollab, pending)
+                if (!isHydrated) return@mutate snap
+                val merged = PathCloudSyncBridge.mergeFullRestore(snap, fullPersonal, fullCollab, pending)
                     .copy(pendingSyncCount = pending.count { !it.permanentFailure })
+                timerCheckpoint.applyToSnapshot(merged, checkpoint, preserveTimerState = true)
             }
             return
         }
@@ -2406,9 +2821,10 @@ class DefaultPathRepository(
         // Fallback to minimal delta pull when restorers are not injected (e.g., JVM unit tests).
         val delta = (firestoreSync?.pullPersonalSnapshot(uid) as? PathResult.Success)?.value ?: return
         val remoteClasses = (collabSync?.fetchUserClassrooms(uid) as? PathResult.Success)?.value.orEmpty()
+        val pendingTaskIds = pending.filterNot { it.permanentFailure }.filter { it.entityType == "task" }.mapTo(HashSet()) { it.entityId }
         mutate { snap ->
-            val mergedTasks = (delta.tasks + snap.tasks.filter { l -> delta.tasks.none { it.id == l.id } })
-                .sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" }))
+            if (!isHydrated) return@mutate snap
+            val mergedTasks = PathCloudSyncBridge.mergeTasksPreservingFocus(delta.tasks, snap.tasks, pendingTaskIds)
             val mergedFocus = (delta.focusSessions + snap.focusSessions.filter { l -> delta.focusSessions.none { it.id == l.id } })
             val mergedNotifs = (delta.notifications + snap.notifications.filter { l -> delta.notifications.none { it.id == l.id } })
             val mergedHistory = (delta.history + snap.history.filter { l -> delta.history.none { it.date == l.date } })
@@ -2416,7 +2832,7 @@ class DefaultPathRepository(
             val mergedClasses = if (remoteClasses.isNotEmpty()) {
                 remoteClasses + snap.classrooms.filter { l -> remoteClasses.none { it.id == l.id } }
             } else snap.classrooms
-            snap.copy(
+            val merged = snap.copy(
                 settings = delta.settings ?: snap.settings,
                 profileVisibility = delta.profileVisibility ?: snap.profileVisibility,
                 allowFriendRequests = delta.allowFriendRequests ?: snap.allowFriendRequests,
@@ -2427,6 +2843,7 @@ class DefaultPathRepository(
                 history = mergedHistory,
                 classrooms = mergedClasses,
             )
+            timerCheckpoint.applyToSnapshot(merged, checkpoint, preserveTimerState = true)
         }
     }
 

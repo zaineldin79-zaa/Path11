@@ -3,17 +3,24 @@ package com.path.app.ui.state
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.path.app.data.android.PathLockAccessibilityService
 import com.path.app.data.android.PathLockMonitor
+import com.path.app.data.android.PathLockPermissionHelper
 import com.path.app.data.android.PathSoundEngine
 import com.path.app.domain.model.*
+import com.path.app.domain.pathlock.PathLockHealth
+import com.path.app.domain.pathlock.PathLockPermissionStatus
+import com.path.app.domain.pathlock.PathLockStateController
 import com.path.app.domain.repository.LockScreenTimeGateway
 import com.path.app.domain.repository.PathDataRepository
 import com.path.app.domain.repository.PathResult
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class AppScreen {
     WELCOME,
@@ -33,7 +40,6 @@ enum class AppScreen {
 enum class SubOverlay {
     NONE,
     PLANNER,
-    FOCUS_TIMER,
     STUDY_PLAN,
     CLASSROOMS,
     CLASSROOM_DETAIL,
@@ -46,6 +52,7 @@ enum class SubOverlay {
     SCANNER,
     VOLT,
     LOCK_DEACTIVATE,
+    LOCK_TUTORIAL,
     RESTRICTION_EDITOR,
 }
 
@@ -67,6 +74,10 @@ data class PathUiState(
     val showFullChargeCelebration: Boolean = false,
     val voltMood: VoltMood = VoltMood.IDLE,
     val lastDetectedRestrictedApp: String? = null,
+    val pathLockPermissions: PathLockPermissionStatus = PathLockPermissionStatus(),
+    val pathLockHealth: PathLockHealth = PathLockHealth.SETUP_REQUIRED,
+    val pathLockLastBlocked: String? = null,
+    val pathLockOpenedSettings: Boolean = false,
 )
 
 class PathViewModel(
@@ -74,16 +85,21 @@ class PathViewModel(
     val screenTimeGateway: LockScreenTimeGateway,
     val soundEngine: PathSoundEngine? = null,
     val lockMonitor: PathLockMonitor? = null,
+    val permissionHelper: PathLockPermissionHelper? = null,
 ) : ViewModel() {
 
     val snapshot: StateFlow<PathAppSnapshot> = repository.snapshot
     val isOnline: StateFlow<Boolean> = repository.isOnline
     private val _ui = MutableStateFlow(PathUiState())
     val ui: StateFlow<PathUiState> = _ui.asStateFlow()
+    private var timerLoopJob: Job? = null
+    private val tickInFlight = AtomicBoolean(false)
 
     init {
         viewModelScope.launch {
             repository.hydrate()
+            // Restore & catch up any active Daily Planner Pomodoro timer before presenting UI.
+            repository.tickPlannerTimer(forcePersist = true)
             val user = repository.snapshot.value.currentUser
             val initialScreen = resolvePostAuthScreen(user)
             _ui.value = _ui.value.copy(
@@ -95,26 +111,109 @@ class PathViewModel(
                     ScreenTimeMeasurement(status = "denied")
                 },
             )
-            // Soft background check against Render health endpoint (never blocks UI startup)
-            launch { repository.syncWithRenderIfAvailable() }
-            // Lightweight foreground monitoring loop while PATH LOCK is active and Usage Access is granted
+            refreshPathLockPermissions()
+            // Soft background sync (never blocks UI startup). If cloud restore finishes onboarding state
+            // for an already signed-in user stuck on an onboarding screen, advance directly to MAIN_SHELL.
             launch {
-                while (true) {
-                    delay(12_000L)
-                    val lock = repository.snapshot.value.pathLock
-                    if (lock.status == LockSessionStatus.ACTIVE && screenTimeGateway.hasUsageAccess()) {
-                        val hit = lockMonitor?.detectCurrentForegroundRestrictedApp(lock.configs)
-                        if (hit != null && hit != _ui.value.lastDetectedRestrictedApp) {
-                            _ui.value = _ui.value.copy(lastDetectedRestrictedApp = hit)
-                            lockMonitor?.postFocusReminder(hit)
-                        }
-                    } else if (_ui.value.lastDetectedRestrictedApp != null) {
-                        _ui.value = _ui.value.copy(lastDetectedRestrictedApp = null)
+                repository.syncWithRenderIfAvailable()
+                val refreshed = repository.snapshot.value.currentUser
+                val curScreen = _ui.value.screen
+                if (
+                    refreshed != null &&
+                    curScreen != AppScreen.MAIN_SHELL &&
+                    curScreen != AppScreen.WELCOME &&
+                    curScreen != AppScreen.LOGIN &&
+                    curScreen != AppScreen.SIGNUP &&
+                    curScreen != AppScreen.FORGOT_PASSWORD &&
+                    resolvePostAuthScreen(refreshed) == AppScreen.MAIN_SHELL
+                ) {
+                    _ui.value = _ui.value.copy(screen = AppScreen.MAIN_SHELL)
+                }
+            }
+            // Observe live AccessibilityService connection & last blocked screen state
+            launch {
+                PathLockAccessibilityService.isConnected.collect {
+                    refreshPathLockPermissions()
+                }
+            }
+            launch {
+                PathLockAccessibilityService.lastBlockedSummary.collect { summary ->
+                    if (summary != _ui.value.pathLockLastBlocked) {
+                        _ui.value = _ui.value.copy(pathLockLastBlocked = summary)
                     }
+                }
+            }
+            // Lightweight permission health & optional UsageStats monitoring loop
+            launch {
+                var cycles = 0
+                while (true) {
+                    delay(3_000L)
+                    cycles++
+                    refreshPathLockPermissions()
+                    if (cycles % 4 == 0) {
+                        val lock = repository.snapshot.value.pathLock
+                        if (
+                            lock.status == LockSessionStatus.ACTIVE &&
+                            screenTimeGateway.hasUsageAccess() &&
+                            !PathLockAccessibilityService.isConnected.value
+                        ) {
+                            val hit = lockMonitor?.detectCurrentForegroundRestrictedApp(lock.configs)
+                            if (hit != null && hit != _ui.value.lastDetectedRestrictedApp) {
+                                _ui.value = _ui.value.copy(lastDetectedRestrictedApp = hit)
+                                lockMonitor?.postFocusReminder(hit)
+                            }
+                        } else if (_ui.value.lastDetectedRestrictedApp != null) {
+                            _ui.value = _ui.value.copy(lastDetectedRestrictedApp = null)
+                        }
+                    }
+                }
+            }
+            ensureSingleTimerLoop()
+        }
+    }
+
+    private fun ensureSingleTimerLoop() {
+        if (timerLoopJob?.isActive == true) return
+        timerLoopJob = viewModelScope.launch {
+            while (true) {
+                delay(1_000L)
+                if (!tickInFlight.compareAndSet(false, true)) continue
+                try {
+                    val before = repository.snapshot.value
+                    if (!before.dailyPlannerTimer.running) continue
+                    val beforePhase = before.dailyPlannerTimer.phase
+                    val today = java.time.LocalDate.now().toString()
+                    val beforeReq = before.tasks.filter { it.scheduledDate == today && it.isRequired }
+                    val wasAllDone = beforeReq.isNotEmpty() && beforeReq.all { it.completed }
+                    val prevCompletedIds = before.tasks.filter { it.completed }.mapTo(mutableSetOf()) { it.id }
+
+                    repository.tickPlannerTimer()
+
+                    val after = repository.snapshot.value
+                    val afterReq = after.tasks.filter { it.scheduledDate == today && it.isRequired }
+                    val nowAllDone = afterReq.isNotEmpty() && afterReq.all { it.completed }
+                    val newlyCompleted = after.tasks.any { it.completed && it.id !in prevCompletedIds }
+                    when {
+                        !wasAllDone && nowAllDone -> {
+                            _ui.value = _ui.value.copy(showFullChargeCelebration = true)
+                            soundEngine?.playFullChargeSurge(after.settings)
+                        }
+                        after.dailyPlannerTimer.phase != beforePhase -> {
+                            soundEngine?.playFocusComplete(after.settings)
+                        }
+                        newlyCompleted -> {
+                            soundEngine?.playTaskSpark(after.settings)
+                        }
+                    }
+                } finally {
+                    tickInFlight.set(false)
                 }
             }
         }
     }
+
+    val isTimerLoopActive: Boolean
+        get() = timerLoopJob?.isActive == true
 
     fun navigate(screen: AppScreen) {
         _ui.value = _ui.value.copy(screen = screen, feedbackError = null, feedbackInfo = null)
@@ -168,6 +267,64 @@ class PathViewModel(
             ScreenTimeMeasurement(status = "denied")
         }
         _ui.value = _ui.value.copy(screenTimeMeasurement = m)
+    }
+
+    fun refreshPathLockPermissions() {
+        val helper = permissionHelper ?: return
+        val perms = helper.readPermissionStatus()
+        val storedStatus = repository.snapshot.value.pathLock.status
+        val revocation = PathLockStateController.checkPermissionRevocation(storedStatus, perms)
+        if (revocation != null) {
+            val (newStatus, msg) = revocation
+            _ui.value = _ui.value.copy(
+                pathLockPermissions = perms,
+                pathLockHealth = PathLockHealth.PERMISSION_REVOKED,
+                feedbackError = msg,
+            )
+            viewModelScope.launch {
+                repository.setPathLockStatus(newStatus, msg)
+            }
+        } else {
+            val health = PathLockStateController.evaluateHealth(storedStatus, perms)
+            _ui.value = _ui.value.copy(
+                pathLockPermissions = perms,
+                pathLockHealth = health,
+            )
+        }
+    }
+
+    fun openPathLockAccessibilitySettings(): Boolean {
+        _ui.value = _ui.value.copy(pathLockOpenedSettings = true)
+        return permissionHelper?.openAccessibilitySettings() ?: false
+    }
+
+    fun activatePathLock() {
+        viewModelScope.launch {
+            val perms = permissionHelper?.readPermissionStatus() ?: PathLockPermissionStatus()
+            val attempt = PathLockStateController.attemptActivation(perms)
+            repository.setPathLockStatus(attempt.newStatus, attempt.message)
+            val health = PathLockStateController.evaluateHealth(attempt.newStatus, perms)
+            _ui.value = _ui.value.copy(
+                pathLockPermissions = perms,
+                pathLockHealth = health,
+                feedbackError = if (!attempt.allowed) attempt.message else null,
+                feedbackInfo = if (attempt.allowed) attempt.message else null,
+            )
+        }
+    }
+
+    fun deactivatePathLock() {
+        viewModelScope.launch {
+            repository.setPathLockStatus(LockSessionStatus.READY, "Deactivated by user after verification.")
+            val perms = permissionHelper?.readPermissionStatus() ?: PathLockPermissionStatus()
+            _ui.value = _ui.value.copy(
+                pathLockPermissions = perms,
+                pathLockHealth = PathLockStateController.evaluateHealth(LockSessionStatus.READY, perms),
+                feedbackInfo = "PATH LOCK deactivated.",
+                feedbackError = null,
+            )
+            closeOverlay()
+        }
     }
 
     fun login(username: String, password: String) = launchBusy {
@@ -334,14 +491,49 @@ class PathViewModel(
         _ui.value = PathUiState(hydrated = true, screen = AppScreen.WELCOME, feedbackInfo = "Local account data cleared.")
     }
 
+    fun startPlannerDay(taskId: String? = null) {
+        viewModelScope.launch(kotlinx.coroutines.NonCancellable) {
+            repository.startPlannerDay(taskId)
+        }
+    }
+
+    fun togglePlannerTimerPause() {
+        viewModelScope.launch(kotlinx.coroutines.NonCancellable) {
+            repository.togglePlannerTimerPause()
+        }
+    }
+
+    fun resetPlannerTimer() {
+        viewModelScope.launch(kotlinx.coroutines.NonCancellable) {
+            repository.resetPlannerTimer()
+        }
+    }
+
+    fun selectPlannerFocusTask(taskId: String) {
+        viewModelScope.launch {
+            repository.selectPlannerFocusTask(taskId)
+        }
+    }
+
+    fun flushPlannerTimer() {
+        if (!_ui.value.hydrated) return
+        viewModelScope.launch(kotlinx.coroutines.NonCancellable) {
+            repository.flushPlannerTimer()
+        }
+    }
+
     fun toggleTask(taskId: String) {
         viewModelScope.launch {
             val today = java.time.LocalDate.now().toString()
-            val beforeReq = repository.snapshot.value.tasks.filter { it.scheduledDate == today && it.isRequired }
+            val before = repository.snapshot.value
+            val beforeTask = before.tasks.firstOrNull { it.id == taskId } ?: return@launch
+            val beforeReq = before.tasks.filter { it.scheduledDate == today && it.isRequired }
             val wasAllDone = beforeReq.isNotEmpty() && beforeReq.all { it.completed }
-            val prevUnlocked = repository.snapshot.value.achievements.count { it.unlocked }
+            val prevUnlocked = before.achievements.count { it.unlocked }
             repository.toggleTaskCompleted(taskId)
             val snap = repository.snapshot.value
+            val afterTask = snap.tasks.firstOrNull { it.id == taskId } ?: return@launch
+            if (afterTask.completed == beforeTask.completed) return@launch
             val afterReq = snap.tasks.filter { it.scheduledDate == today && it.isRequired }
             val nowAllDone = afterReq.isNotEmpty() && afterReq.all { it.completed }
             val newUnlocked = snap.achievements.count { it.unlocked }
@@ -427,9 +619,10 @@ class PathViewModel(
         private val screenTimeGateway: LockScreenTimeGateway,
         private val soundEngine: PathSoundEngine? = null,
         private val lockMonitor: PathLockMonitor? = null,
+        private val permissionHelper: PathLockPermissionHelper? = null,
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T =
-            PathViewModel(repository, screenTimeGateway, soundEngine, lockMonitor) as T
+            PathViewModel(repository, screenTimeGateway, soundEngine, lockMonitor, permissionHelper) as T
     }
 }

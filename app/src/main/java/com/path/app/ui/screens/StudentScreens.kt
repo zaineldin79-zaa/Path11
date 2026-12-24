@@ -184,7 +184,6 @@ fun StudentHomeScreen(
             ) {
                 val actions: List<Triple<String, ImageVector, () -> Unit>> = listOf(
                     Triple(lang.tx("Planner", "المخطط", "Agenda"), Icons.Default.Checklist) { vm.openOverlay(SubOverlay.PLANNER) },
-                    Triple(lang.tx("Focus Timer", "التركيز", "Minuteur"), Icons.Default.Timer) { vm.openOverlay(SubOverlay.FOCUS_TIMER) },
                     Triple(lang.tx("Study Plan", "خطة الدراسة", "Plan d'étude"), Icons.Default.AutoAwesome) { vm.openOverlay(SubOverlay.STUDY_PLAN) },
                     Triple(lang.tx("Classrooms", "الفصول", "Classes"), Icons.Default.School) { vm.openOverlay(SubOverlay.CLASSROOMS) },
                     Triple(lang.tx("Challenges", "التحديات", "Défis"), Icons.Default.EmojiEvents) { vm.openOverlay(SubOverlay.CHALLENGES) },
@@ -266,7 +265,8 @@ fun StudentHomeScreen(
                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 5.dp)) {
                     PathCard(
                         selected = task.completed,
-                        onClick = { vm.toggleTask(task.id) },
+                        accentBorder = !task.completed && snapshot.dailyPlannerTimer.activeTaskId == task.id,
+                        onClick = { vm.openOverlay(SubOverlay.PLANNER) },
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -289,9 +289,11 @@ fun StudentHomeScreen(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(task.title, color = colors.textPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                                val reqSec = com.path.app.domain.model.DailyPlannerTimerEngine.requiredFocusSeconds(task)
+                                val hrs = com.path.app.domain.model.DailyPlannerTimerEngine.estimatedHours(task)
                                 val meta = listOfNotNull(
                                     task.subject.ifBlank { null },
-                                    "${task.durationMinutes}m",
+                                    "${hrs}h (${com.path.app.domain.model.DailyPlannerTimerEngine.formatFocusedMinutes(task.focusedSeconds)}/${com.path.app.domain.model.DailyPlannerTimerEngine.formatMinutes(reqSec)})",
                                     if (task.isRequired) lang.tx("Required", "أساسية", "Requise") else null,
                                 ).joinToString(" • ")
                                 Text(meta, color = colors.textMuted, fontSize = 12.sp)

@@ -312,8 +312,7 @@ object PathCloudSyncBridge {
                 allowFriendRequests = if (hasPending("settings")) next.allowFriendRequests else (personal.allowFriendRequests ?: next.allowFriendRequests),
                 weekStartsOn = if (hasPending("settings")) next.weekStartsOn else (personal.weekStartsOn ?: next.weekStartsOn),
                 notificationPreferences = if (hasPending("notification_preferences")) next.notificationPreferences else (personal.notificationPreferences ?: next.notificationPreferences),
-                tasks = mergeById(personal.tasks, next.tasks, pendingIds("task")) { it.id }
-                    .sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" })),
+                tasks = mergeTasksPreservingFocus(personal.tasks, next.tasks, pendingIds("task")),
                 history = mergeById(personal.history, next.history) { it.date }
                     .sortedByDescending { it.date },
                 focusSessions = mergeById(personal.focusSessions, next.focusSessions, pendingIds("focus_session")) { it.id }
@@ -367,6 +366,42 @@ object PathCloudSyncBridge {
             )
         }
         return next
+    }
+
+    /**
+     * Merges cloud tasks with local tasks without losing local focus progress,
+     * task creation timestamps, earned completions, or deterministic queue order.
+     */
+    fun mergeTasksPreservingFocus(
+        cloud: List<PlannerTask>,
+        local: List<PlannerTask>,
+        preferLocalIds: Set<String> = emptySet(),
+    ): List<PlannerTask> {
+        val localById = local.associateBy { it.id }
+        val mergedCloud = cloud.map { remote ->
+            val existing = localById[remote.id]
+            if (existing == null) {
+                remote
+            } else if (remote.id in preferLocalIds) {
+                existing
+            } else {
+                val safeFocused = maxOf(remote.focusedSeconds, existing.focusedSeconds)
+                val safeCreatedAt = if (existing.createdAt > 0L) existing.createdAt else remote.createdAt
+                val candidate = remote.copy(
+                    focusedSeconds = safeFocused,
+                    createdAt = safeCreatedAt,
+                )
+                val completedByFocus = DailyPlannerTimerEngine.hasCompletedRequiredFocus(candidate)
+                val mergedCompleted = remote.completed || existing.completed || completedByFocus
+                candidate.copy(
+                    completed = mergedCompleted,
+                    completedAt = if (mergedCompleted) (existing.completedAt ?: remote.completedAt) else null,
+                )
+            }
+        }
+        val cloudIds = mergedCloud.mapTo(HashSet()) { it.id }
+        return (mergedCloud + local.filter { it.id !in cloudIds })
+            .sortedWith(compareBy({ it.scheduledDate }, { it.startTime ?: "99:99" }, { it.createdAt }, { it.id }))
     }
 
     private fun <T> mergeById(

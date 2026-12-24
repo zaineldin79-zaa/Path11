@@ -75,13 +75,31 @@ object PathScoringEngine {
         }
     }
 
+    fun normalizeDeactivationText(raw: String): String {
+        val cleaned = raw
+            // Strip zero-width, BOM, soft hyphen, and directional mark characters
+            .replace(Regex("[\u200B\u200C\u200D\u200E\u200F\u061C\u2060\uFEFF\u00AD]"), "")
+            // Normalize Arabic tatweel and optional short vowel diacritics
+            .replace(Regex("[\u0640\u064B-\u065F\u0670]"), "")
+            // Normalize curly / smart apostrophes and prime marks from mobile keyboards
+            .replace(Regex("[\u2018\u2019\u02BC\u2032\u0060]"), "'")
+            // Normalize smart double quotes
+            .replace(Regex("[\u201C\u201D\u2033]"), "\"")
+            // Normalize NBSP and narrow/thin spaces to standard ASCII space
+            .replace(Regex("[\u00A0\u2007\u2009\u202F]"), " ")
+            // Collapse all whitespace including line breaks
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        return cleaned
+    }
+
     fun validateDeactivationParagraph(typed: String, language: AppLanguage): Boolean {
         val expected = when (language) {
             AppLanguage.AR -> PathConstants.DEACTIVATION_PARAGRAPH_AR
             AppLanguage.FR -> PathConstants.DEACTIVATION_PARAGRAPH_FR
             AppLanguage.EN -> PathConstants.DEACTIVATION_PARAGRAPH_EN
         }
-        return typed.trim().replace(Regex("\\s+"), " ") == expected.trim().replace(Regex("\\s+"), " ")
+        return normalizeDeactivationText(typed) == normalizeDeactivationText(expected)
     }
 
     fun isValidDurationPresetOrRange(days: Int): Boolean =

@@ -33,6 +33,12 @@ import androidx.compose.ui.unit.sp
 import com.path.app.data.android.DocumentTextExtractor
 import com.path.app.domain.i18n.tx
 import com.path.app.domain.model.*
+import com.path.app.domain.pathlock.AccessibilitySetupStatus
+import com.path.app.domain.pathlock.DeactivationChallengeState
+import com.path.app.domain.pathlock.PathLockContentClassifier
+import com.path.app.domain.pathlock.PathLockHealth
+import com.path.app.domain.pathlock.PathLockStateController
+import com.path.app.domain.pathlock.PathLockTutorial
 import com.path.app.domain.scoring.PathScoringEngine
 import com.path.app.ui.components.*
 import com.path.app.ui.state.PathUiState
@@ -235,24 +241,59 @@ fun PathLockDashboardScreen(
     val lang = snapshot.settings.language
     val scope = rememberCoroutineScope()
     val lock = snapshot.pathLock
-    val isActive = lock.status == LockSessionStatus.ACTIVE
+    val perms = ui.pathLockPermissions
+    val health = ui.pathLockHealth
+    val setupStatus = PathLockTutorial.resolveStatus(perms)
+    val tutorialContent = PathLockTutorial.content(lang)
+    val isActive = health == PathLockHealth.ACTIVE
+    val isConnecting = health == PathLockHealth.SERVICE_DISCONNECTED
+    val isRevoked = health == PathLockHealth.PERMISSION_REVOKED
+    val needsSetup = !perms.accessibilityEnabled || !perms.serviceConnected
     val m = ui.screenTimeMeasurement
     var schedStart by remember(lock.scheduleStart) { mutableStateOf(lock.scheduleStart) }
     var schedEnd by remember(lock.scheduleEnd) { mutableStateOf(lock.scheduleEnd) }
     var notifStatus by remember { mutableStateOf<String?>(null) }
 
+    LaunchedEffect(Unit) {
+        vm.refreshPathLockPermissions()
+        vm.refreshScreenTime()
+    }
+
     val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        notifStatus = if (granted) "Focus reminder notifications enabled." else "Notifications denied — PATH LOCK will still track sessions silently."
+        notifStatus = if (granted) {
+            "Reminder notifications enabled."
+        } else {
+            "Notifications denied — PATH LOCK still filters via Accessibility Service."
+        }
+        vm.refreshPathLockPermissions()
     }
 
     val reduceMotion = snapshot.settings.motion == AppearanceMotion.REDUCE
     val infinite = rememberInfiniteTransition(label = "lock_pulse")
     val pulse by infinite.animateFloat(
         initialValue = 1f,
-        targetValue = if (isActive && !reduceMotion) 1.07f else 1f,
+        targetValue = if (isActive && !reduceMotion) 1.06f else 1f,
         animationSpec = infiniteRepeatable(tween(1100, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "pulse",
     )
+
+    val badgeLabel = when (health) {
+        PathLockHealth.ACTIVE -> "ACTIVE"
+        PathLockHealth.SERVICE_DISCONNECTED -> "CONNECTING"
+        PathLockHealth.PERMISSION_REVOKED -> "REVOKED"
+        PathLockHealth.SETUP_REQUIRED -> "SETUP REQUIRED"
+        PathLockHealth.INACTIVE -> "READY"
+    }
+    val badgeTone = when (health) {
+        PathLockHealth.ACTIVE -> PathPalette.Black
+        PathLockHealth.PERMISSION_REVOKED -> PathPalette.ErrorDarkText
+        else -> PathPalette.Yellow
+    }
+    val badgeBg = when (health) {
+        PathLockHealth.ACTIVE -> PathPalette.Yellow
+        PathLockHealth.PERMISSION_REVOKED -> PathPalette.ErrorDarkBg
+        else -> PathPalette.Yellow.copy(alpha = 0.14f)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().background(colors.background),
@@ -261,53 +302,295 @@ fun PathLockDashboardScreen(
     ) {
         item {
             Spacer(Modifier.windowInsetsPadding(WindowInsets.statusBars))
-            Text("PATH LOCK", color = colors.textPrimary, fontFamily = PathThemeTokens.displayFont, fontWeight = FontWeight.Black, fontSize = 26.sp)
             Text(
-                lang.tx("Protect your focus window. Emergency calls, Settings & PATH stay accessible.", "احمِ وقت تركيزك مع بقاء المكالمات الطارئة والإعدادات متاحة دائماً.", "Protégez votre temps de concentration."),
+                "PATH LOCK",
+                color = colors.textPrimary,
+                fontFamily = PathThemeTokens.displayFont,
+                fontWeight = FontWeight.Black,
+                fontSize = 26.sp,
+            )
+            Text(
+                lang.tx(
+                    "Automatically blocks only short-form video feeds (Reels, Shorts, For You, Following & Spotlight) while keeping normal feeds, ordinary videos, messages, and uploads open.",
+                    "يحجب تلقائياً مقاطع الفيديو القصيرة فقط (Reels وShorts وFor You وFollowing وSpotlight) مع بقاء التصفح العادي والفيديوهات العادية والرسائل والرفع متاحة.",
+                    "Bloque automatiquement uniquement les flux vidéo courts (Reels, Shorts, For You, Following et Spotlight) tout en gardant les flux normaux, vidéos ordinaires, messages et publications accessibles.",
+                ),
                 color = colors.textMuted,
                 fontSize = 13.5.sp,
             )
         }
+
+        // Revocation warning banner (never falsely reports ACTIVE when permission is off)
+        if (isRevoked) {
+            item {
+                PathCard(accentBorder = false) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "Permission revoked warning",
+                            tint = PathPalette.ErrorDarkText,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                lang.tx("Protection Paused — Permission Off", "توقفت الحماية — الصلاحية معطّلة", "Protection en pause — autorisation désactivée"),
+                                color = PathPalette.ErrorDarkText,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp,
+                            )
+                            Text(
+                                PathLockStateController.REVOKED_MESSAGE,
+                                color = colors.textMuted,
+                                fontSize = 12.5.sp,
+                            )
+                            PathPrimaryButton(
+                                text = lang.tx("Re-enable Accessibility Service", "إعادة تفعيل خدمة إمكانية الوصول", "Réactiver l'accessibilité"),
+                                onClick = { vm.permissionHelper?.openAccessibilitySettings() },
+                                testTag = "path_lock_reenable_accessibility_button",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Hero activation / status shield card
         item {
             PathCard(selected = isActive, accentBorder = true) {
-                Column(modifier = Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Box(
                         modifier = Modifier
                             .size(96.dp)
                             .scale(pulse)
                             .clip(CircleShape)
-                            .background(if (isActive) PathPalette.Yellow else colors.surfaceElevated)
-                            .border(2.dp, PathPalette.Yellow, CircleShape)
+                            .background(if (health == PathLockHealth.ACTIVE) PathPalette.Yellow else colors.surfaceElevated)
+                            .border(
+                                width = 2.dp,
+                                color = if (isRevoked) PathPalette.ErrorDarkText else PathPalette.Yellow,
+                                shape = CircleShape,
+                            )
                             .clickable {
-                                if (isActive) vm.openOverlay(SubOverlay.LOCK_DEACTIVATE)
-                                else scope.launch {
-                                    vm.repository.setPathLockStatus(
-                                        LockSessionStatus.ACTIVE,
-                                        "Active. Foreground UsageStats reminders enabled where granted. Selective in-app blocking (Reels/Shorts/For You) is unsupported on stock Android.",
-                                    )
+                                when {
+                                    isActive -> vm.openOverlay(SubOverlay.LOCK_DEACTIVATE)
+                                    !perms.accessibilityEnabled -> vm.openOverlay(SubOverlay.LOCK_TUTORIAL)
+                                    !perms.serviceConnected -> vm.refreshPathLockPermissions()
+                                    else -> vm.activatePathLock()
                                 }
                             }
                             .testTag("path_lock_hero_button"),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(if (isActive) Icons.Default.Lock else Icons.Default.LockOpen, null, tint = if (isActive) PathPalette.Black else PathPalette.Yellow, modifier = Modifier.size(40.dp))
+                        Icon(
+                            imageVector = when {
+                                isActive -> Icons.Default.Lock
+                                isRevoked -> Icons.Default.GppBad
+                                else -> Icons.Default.LockOpen
+                            },
+                            contentDescription = if (isActive) "PATH LOCK active" else "Activate PATH LOCK",
+                            tint = when {
+                                health == PathLockHealth.ACTIVE -> PathPalette.Black
+                                isRevoked -> PathPalette.ErrorDarkText
+                                else -> PathPalette.Yellow
+                            },
+                            modifier = Modifier.size(40.dp),
+                        )
                     }
-                    PathBadge(if (isActive) "ACTIVE" else "READY", tone = if (isActive) PathPalette.Black else PathPalette.Yellow, bgColor = if (isActive) PathPalette.Yellow else PathPalette.Yellow.copy(alpha = 0.14f))
+                    PathBadge(badgeLabel, tone = badgeTone, bgColor = badgeBg)
                     Text(
-                        if (isActive) lang.tx("Focus Shield Enabled", "درع التركيز مفعّل", "Bouclier actif")
-                        else lang.tx("Tap shield to activate", "اضغط لتفعيل درع التركيز", "Touchez pour activer"),
+                        text = when (health) {
+                            PathLockHealth.ACTIVE -> lang.tx("Selective Filtering Active", "التصفية الانتقائية مفعّلة", "Filtrage sélectif actif")
+                            PathLockHealth.SERVICE_DISCONNECTED -> tutorialContent.statusEnabledNotConnected
+                            PathLockHealth.PERMISSION_REVOKED -> lang.tx("Protection Not Active", "الحماية غير مفعّلة", "Protection inactive")
+                            PathLockHealth.SETUP_REQUIRED -> lang.tx("Complete Setup to Activate", "أكمل الإعداد للتفعيل", "Finalisez la configuration")
+                            PathLockHealth.INACTIVE -> lang.tx("Ready — Tap Shield to Activate", "جاهز — اضغط لتفعيل الدرع", "Prêt — touchez pour activer")
+                        },
                         color = colors.textPrimary,
                         fontFamily = PathThemeTokens.displayFont,
                         fontWeight = FontWeight.Bold,
                         fontSize = 18.sp,
                     )
+                    lock.lastActivationMessage?.takeIf { it.isNotBlank() }?.let { msg ->
+                        Text(msg, color = colors.textMuted, fontSize = 12.5.sp)
+                    }
+                    ui.pathLockLastBlocked?.takeIf { isActive && it.isNotBlank() }?.let { last ->
+                        Text("Last blocked: $last", color = PathPalette.Yellow, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
                     if (isActive) {
-                        PathSecondaryButton(lang.tx("Deactivate PATH LOCK (10s + Paragraph)", "إلغاء تفعيل PATH LOCK", "Désactiver"), onClick = { vm.openOverlay(SubOverlay.LOCK_DEACTIVATE) }, testTag = "path_lock_deactivate_trigger")
+                        PathSecondaryButton(
+                            text = lang.tx("Deactivate PATH LOCK (Paragraph + 10s)", "إلغاء تفعيل PATH LOCK", "Désactiver"),
+                            onClick = { vm.openOverlay(SubOverlay.LOCK_DEACTIVATE) },
+                            testTag = "path_lock_deactivate_trigger",
+                        )
+                    } else if (needsSetup) {
+                        if (!perms.accessibilityEnabled) {
+                            PathPrimaryButton(
+                                text = lang.tx("Start Setup Tutorial", "بدء دليل الإعداد", "Commencer le guide"),
+                                onClick = { vm.openOverlay(SubOverlay.LOCK_TUTORIAL) },
+                                testTag = "path_lock_open_tutorial_button",
+                            )
+                            PathSecondaryButton(
+                                text = tutorialContent.openSettingsButton,
+                                onClick = { vm.openPathLockAccessibilitySettings() },
+                                testTag = "path_lock_open_accessibility_button",
+                            )
+                        } else if (isConnecting) {
+                            PathSecondaryButton(
+                                text = tutorialContent.checkAgainButton,
+                                onClick = { vm.refreshPathLockPermissions() },
+                                testTag = "path_lock_refresh_status_button",
+                            )
+                        }
                     }
                 }
             }
         }
-        // Auto-schedule card
+
+        // Required Permissions & Privacy Transparency Card
+        item {
+            PathCard {
+                Text(
+                    lang.tx("Required Setup & Permissions", "الإعداد والصلاحيات المطلوبة", "Autorisations requises"),
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+
+                // 1. Accessibility Service (Required)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        lang.tx("Accessibility Service", "خدمة إمكانية الوصول", "Service d'accessibilité"),
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp,
+                    )
+                    PathBadge(
+                        text = PathLockTutorial.statusLabel(setupStatus, lang),
+                        tone = if (setupStatus == AccessibilitySetupStatus.CONNECTED_AND_READY) PathPalette.Black else PathPalette.Yellow,
+                        bgColor = if (setupStatus == AccessibilitySetupStatus.CONNECTED_AND_READY) PathPalette.Yellow else PathPalette.Yellow.copy(alpha = 0.14f),
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Needed to detect short-form video feeds (Reels, Shorts, For You, Following, Spotlight) inside supported apps and show the blocking overlay. Processes only structural view IDs and tab labels on-device. Does NOT read, store, or transmit private messages, passwords, uploaded media, or typed text.",
+                    color = colors.textMuted,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PathSecondaryButton(
+                        text = tutorialContent.reopenTutorialButton,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.openOverlay(SubOverlay.LOCK_TUTORIAL) },
+                        testTag = "path_lock_reopen_tutorial_button",
+                    )
+                    PathSecondaryButton(
+                        text = if (perms.accessibilityEnabled) {
+                            lang.tx("Settings", "الإعدادات", "Paramètres")
+                        } else {
+                            lang.tx("Open Settings", "فتح الإعدادات", "Ouvrir")
+                        },
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.openPathLockAccessibilitySettings() },
+                        testTag = "path_lock_manage_accessibility_button",
+                    )
+                }
+
+                Spacer(Modifier.height(14.dp))
+
+                // 2. Display Over Other Apps (Explicitly NOT required)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Display Over Other Apps",
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp,
+                    )
+                    PathBadge(
+                        text = "NOT NEEDED",
+                        tone = colors.textMuted,
+                        bgColor = colors.surfaceElevated,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "PATH LOCK uses Android's built-in Accessibility Overlay window, so the separate SYSTEM_ALERT_WINDOW permission is not required.",
+                    color = colors.textMuted,
+                    fontSize = 12.sp,
+                )
+
+                Spacer(Modifier.height(14.dp))
+
+                // 3. Usage Access (Optional)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        lang.tx("Usage Access (Optional)", "صلاحية الاستخدام (اختياري)", "Accès usage (optionnel)"),
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp,
+                    )
+                    PathBadge(
+                        text = if (perms.usageAccessGranted) "GRANTED" else "OPTIONAL",
+                        tone = if (perms.usageAccessGranted) PathPalette.Black else colors.textMuted,
+                        bgColor = if (perms.usageAccessGranted) PathPalette.Yellow else colors.surfaceElevated,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                val avgText = if (m.status == "granted") {
+                    "${PathScoringEngine.formatMinutes(m.dailyAverageMinutes)} (${m.periodLabel})"
+                } else {
+                    "Not granted — used only for 7-day average screen time and fallback reminders"
+                }
+                Text(avgText, color = if (m.status == "granted") PathPalette.Yellow else colors.textMuted, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PathSecondaryButton(
+                        text = lang.tx("Usage Settings", "إعدادات الاستخدام", "Accès usage"),
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.permissionHelper?.openUsageAccessSettings() },
+                        testTag = "path_lock_usage_settings_button",
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        PathSecondaryButton(
+                            text = if (perms.notificationsGranted) {
+                                lang.tx("Alerts On", "التنبيهات مفعّلة", "Alertes actives")
+                            } else {
+                                lang.tx("Allow Alerts", "السماح بالتنبيهات", "Notifications")
+                            },
+                            modifier = Modifier.weight(1f),
+                            onClick = { notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
+                            testTag = "path_lock_notifications_button",
+                        )
+                    }
+                }
+                notifStatus?.let {
+                    Spacer(Modifier.height(6.dp))
+                    Text(it, color = PathPalette.Yellow, fontSize = 12.sp)
+                }
+            }
+        }
+
+        // Auto-schedule card (existing feature preserved)
         item {
             PathCard {
                 PathSettingSwitchRow(
@@ -322,57 +605,89 @@ fun PathLockDashboardScreen(
                     PathTextField(schedEnd, { schedEnd = it }, lang.tx("End (HH:MM)", "النهاية", "Fin"), modifier = Modifier.weight(1f))
                 }
                 Spacer(Modifier.height(8.dp))
-                PathSecondaryButton(lang.tx("Save Schedule", "حفظ الجدول", "Enregistrer"), onClick = {
-                    scope.launch { vm.repository.updatePathLockSchedule(lock.scheduleEnabled, schedStart, schedEnd) }
-                })
+                PathSecondaryButton(
+                    text = lang.tx("Save Schedule", "حفظ الجدول", "Enregistrer"),
+                    onClick = {
+                        scope.launch { vm.repository.updatePathLockSchedule(lock.scheduleEnabled, schedStart, schedEnd) }
+                    },
+                )
             }
         }
-        // Permissions & Honest Stock Android Capability Card
+
+        // Always-Allowed Emergency Whitelist
         item {
             PathCard {
-                Text(lang.tx("Permissions & Stock Android Capabilities", "الصلاحيات وقدرات أندرويد", "Capacités Android"), color = colors.textPrimary, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(6.dp))
-                val avgText = if (m.status == "granted") "${PathScoringEngine.formatMinutes(m.dailyAverageMinutes)} (${m.periodLabel})" else "Usage Access not granted yet"
-                Text("7-day average: $avgText", color = PathPalette.Yellow, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    lang.tx("Always Allowed", "مسموح دائماً", "Toujours autorisé"),
+                    color = colors.textPrimary,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 14.sp,
+                )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    lang.tx("Honest note: Stock Android does NOT allow blocking individual screens inside third-party apps (Reels/Shorts/For You) without Accessibility/MDM. When active with Usage Access, PATH posts gentle focus reminders instead.", "ملاحظة صريحة: لا يسمح أندرويد القياسي بحجب أقسام داخلية مثل Reels/Shorts. عند منح صلاحية الاستخدام يرسل PATH تنبيه تركيز.", "Le blocage sélectif interne n'est pas supporté sur Android standard."),
+                    "Phone / Dialer • Android Settings • Emergency • System Messaging • PATH • Private DMs & Replies • Your Own Video Uploads",
                     color = colors.textMuted,
                     fontSize = 12.sp,
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PathSecondaryButton(lang.tx("Usage Access", "صلاحية الاستخدام", "Accès usage"), modifier = Modifier.weight(1f), onClick = { vm.screenTimeGateway.openUsageAccessSettings() })
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        PathSecondaryButton(lang.tx("Reminders", "الإشعارات", "Notifications"), modifier = Modifier.weight(1f), onClick = { notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) })
-                    }
-                }
-                notifStatus?.let { Spacer(Modifier.height(6.dp)); Text(it, color = PathPalette.Yellow, fontSize = 12.sp) }
             }
         }
-        // Emergency Whitelist Viewer
+
+        // Automatic platform coverage summary (NO individual app selection toggles)
         item {
-            PathCard {
-                Text(lang.tx("Always-Allowed Emergency Whitelist", "القائمة المستثناة للطوارئ دائماً", "Liste blanche d'urgence"), color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                Spacer(Modifier.height(4.dp))
-                Text("Phone / Dialer • Android Settings • Emergency • PATH", color = colors.textMuted, fontSize = 12.sp)
-            }
+            Text(
+                lang.tx("Automatic Protection Coverage", "التغطية التلقائية للمنصات", "Couverture automatique"),
+                color = colors.textPrimary,
+                fontFamily = PathThemeTokens.displayFont,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp,
+            )
+            Text(
+                lang.tx(
+                    "Rules apply automatically to all supported platforms when PATH LOCK is active — no app selection needed.",
+                    "تُطبّق القواعد تلقائياً على جميع المنصات المدعومة عند تفعيل PATH LOCK.",
+                    "Les règles s'appliquent automatiquement à toutes les plateformes prises en charge.",
+                ),
+                color = colors.textMuted,
+                fontSize = 12.sp,
+            )
         }
-        items(PathConstants.DEFAULT_MANAGED_APPS, key = { it.id }) { app ->
-            val cfg = lock.configs[app.id] ?: AppRestrictionConfig(appId = app.id)
-            val installed = vm.screenTimeGateway.isPackageInstalled(app.androidPackage)
-            PathCard(onClick = { vm.openOverlay(SubOverlay.RESTRICTION_EDITOR, appId = app.id) }) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                    Column(Modifier.weight(1f)) {
-                        Text(app.name, color = colors.textPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+
+        items(PathLockContentClassifier.SUPPORTED_PLATFORMS, key = { it.id }) { platform ->
+            val installed = platform.packages.any { vm.screenTimeGateway.isPackageInstalled(it) }
+            PathCard {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            if (cfg.keepAllowed) lang.tx("Always allowed (essential messaging)", "مسموح دائماً (تواصل أساسي)", "Toujours autorisé")
-                            else "${if (cfg.enabled) "Enabled" else "Off"} • ${if (cfg.mode == RestrictionMode.FULL_APP) "Full App" else "Selective (${cfg.blockedFeatures.size} rules)"} • ${if (installed) "Installed" else "Not detected"}",
-                            color = colors.textMuted,
-                            fontSize = 12.sp,
+                            platform.name,
+                            color = colors.textPrimary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.5.sp,
+                        )
+                        PathBadge(
+                            text = if (installed) "INSTALLED" else "AUTO-READY",
+                            tone = if (installed) PathPalette.Black else colors.textMuted,
+                            bgColor = if (installed) PathPalette.Yellow else colors.surfaceElevated,
                         )
                     }
-                    Icon(Icons.Default.ChevronRight, null, tint = colors.textMuted)
+                    Text(
+                        "Blocked: ${platform.blockedSections.joinToString(", ")}",
+                        color = PathPalette.Yellow,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        "Kept open: ${platform.preservedSections.joinToString(", ")}",
+                        color = colors.textPrimary,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        "Honest capability: ${platform.capabilityLevel}. ${platform.limitationNote}",
+                        color = colors.textMuted,
+                        fontSize = 11.5.sp,
+                    )
                 }
             }
         }
@@ -440,52 +755,407 @@ fun RestrictionEditorOverlay(snapshot: PathAppSnapshot, appId: String?, vm: Path
 fun PathLockDeactivationOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
     val colors = PathThemeTokens.colors
     val lang = snapshot.settings.language
-    val scope = rememberCoroutineScope()
-    val expected = when (lang) {
-        AppLanguage.AR -> PathConstants.DEACTIVATION_PARAGRAPH_AR
-        AppLanguage.FR -> PathConstants.DEACTIVATION_PARAGRAPH_FR
-        AppLanguage.EN -> PathConstants.DEACTIVATION_PARAGRAPH_EN
+    val expected = PathLockStateController.expectedParagraph(lang)
+
+    var challenge by remember(lang) {
+        mutableStateOf(DeactivationChallengeState(language = lang))
     }
-    var typed by remember { mutableStateOf("") }
-    var countdown by remember { mutableIntStateOf(PathConstants.DEACTIVATION_COUNTDOWN_SECONDS) }
-    val paragraphMatches = PathScoringEngine.validateDeactivationParagraph(typed, lang)
+
+    // Countdown runs ONLY after the user submits valid paragraph text.
+    // PATH LOCK remains ACTIVE until the countdown finishes at 0.
+    LaunchedEffect(challenge.countdownActive) {
+        if (!challenge.countdownActive) return@LaunchedEffect
+        while (challenge.countdownActive && !challenge.completed) {
+            delay(1000L)
+            challenge = challenge.tickSecond()
+        }
+    }
+
+    // Trigger deactivation ONLY when the countdown genuinely reaches 0.
+    LaunchedEffect(challenge.completed) {
+        if (challenge.completed) {
+            vm.deactivatePathLock()
+        }
+    }
+
+    val feedback = challenge.feedback
+
+    BackHandler {
+        if (challenge.countdownActive) {
+            challenge = challenge.cancelCountdown()
+        } else {
+            vm.closeOverlay()
+        }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .safeDrawingPadding(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item {
+            PathTopBar(
+                title = lang.tx("Deactivate PATH LOCK", "إلغاء تفعيل PATH LOCK", "Désactiver"),
+                onBack = {
+                    if (challenge.countdownActive) {
+                        challenge = challenge.cancelCountdown()
+                    } else {
+                        vm.closeOverlay()
+                    }
+                },
+            )
+        }
+        item {
+            PathCard(accentBorder = true) {
+                Text(
+                    lang.tx(
+                        "Enter this exact paragraph to enable the 10-second unlock countdown:",
+                        "اكتب هذه العبارة تماماً لتفعيل العد التنازلي (10 ثوانٍ):",
+                        "Saisissez exactement cette phrase pour démarrer le compte à rebours de 10 s :",
+                    ),
+                    color = colors.textMuted,
+                    fontSize = 12.5.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    expected,
+                    color = PathPalette.Yellow,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+        item {
+            PathTextField(
+                value = challenge.typed,
+                onValueChange = { challenge = challenge.onTypedChanged(it) },
+                label = lang.tx("Confirmation Paragraph", "نص التأكيد", "Confirmation"),
+                singleLine = false,
+                minLines = 4,
+                testTag = "lock_deactivation_input",
+            )
+        }
+        item {
+            val statusText = when {
+                challenge.completed -> lang.tx("Deactivating PATH LOCK…", "جارٍ إلغاء التفعيل…", "Désactivation…")
+                challenge.countdownActive -> lang.tx(
+                    "PATH LOCK stays active during countdown: ${challenge.countdownRemainingSeconds}s remaining…",
+                    "يبقى PATH LOCK مفعّلاً خلال العد: ${challenge.countdownRemainingSeconds} ثانية…",
+                    "PATH LOCK reste actif : ${challenge.countdownRemainingSeconds}s restantes…",
+                )
+                challenge.paragraphValid -> lang.tx(
+                    "Paragraph verified! Tap the button below to start the 10-second countdown.",
+                    "تم التحقق من النص! اضغط لبدء العد التنازلي.",
+                    "Texte validé ! Touchez ci-dessous pour démarrer le compte à rebours.",
+                )
+                challenge.typed.isEmpty() -> lang.tx(
+                    "Type or paste the paragraph above (smart quotes & line breaks are handled automatically).",
+                    "اكتب أو الصق العبارة أعلاه.",
+                    "Saisissez ou collez le paragraphe ci-dessus.",
+                )
+                feedback.firstMismatchWordIndex != null -> lang.tx(
+                    "Not matching yet — check around word #${feedback.firstMismatchWordIndex} (${feedback.matchedPrefixLength}/${feedback.expectedLength} chars matched).",
+                    "غير مطابق بعد — راجع الكلمة رقم ${feedback.firstMismatchWordIndex} (${feedback.matchedPrefixLength}/${feedback.expectedLength}).",
+                    "Pas encore conforme — vérifiez vers le mot #${feedback.firstMismatchWordIndex} (${feedback.matchedPrefixLength}/${feedback.expectedLength}).",
+                )
+                else -> lang.tx(
+                    "Keep typing (${feedback.matchedPrefixLength}/${feedback.expectedLength} chars matched).",
+                    "أكمل الكتابة (${feedback.matchedPrefixLength}/${feedback.expectedLength}).",
+                    "Continuez (${feedback.matchedPrefixLength}/${feedback.expectedLength}).",
+                )
+            }
+            Text(
+                text = statusText,
+                color = when {
+                    challenge.paragraphValid || challenge.countdownActive || challenge.completed -> PathPalette.Yellow
+                    else -> colors.textMuted
+                },
+                fontSize = 13.sp,
+                fontWeight = if (challenge.paragraphValid || challenge.countdownActive) FontWeight.SemiBold else FontWeight.Normal,
+                modifier = Modifier.testTag("lock_deactivation_status_text"),
+            )
+        }
+        if (challenge.countdownActive) {
+            item {
+                PathCard(selected = true, accentBorder = true) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "${challenge.countdownRemainingSeconds}",
+                            color = PathPalette.Yellow,
+                            fontFamily = PathThemeTokens.displayFont,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 56.sp,
+                            modifier = Modifier.testTag("lock_deactivation_countdown_value"),
+                        )
+                        Text(
+                            lang.tx(
+                                "PATH LOCK remains active until the timer reaches 0.",
+                                "يبقى PATH LOCK مفعّلاً حتى يصل العداد إلى 0.",
+                                "PATH LOCK reste actif jusqu'à 0.",
+                            ),
+                            color = colors.textMuted,
+                            fontSize = 12.5.sp,
+                        )
+                        PathSecondaryButton(
+                            text = lang.tx("Cancel Unlock & Stay Focused", "إلغاء والبقاء في وضع التركيز", "Annuler"),
+                            onClick = { challenge = challenge.cancelCountdown() },
+                            testTag = "lock_deactivation_cancel_button",
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            PathPrimaryButton(
+                text = when {
+                    challenge.countdownActive -> lang.tx(
+                        "Unlocking in ${challenge.countdownRemainingSeconds}s…",
+                        "إلغاء التفعيل خلال ${challenge.countdownRemainingSeconds}ث…",
+                        "Déverrouillage dans ${challenge.countdownRemainingSeconds}s…",
+                    )
+                    else -> lang.tx(
+                        "Start 10s Unlock Countdown",
+                        "بدء عدّ إلغاء التفعيل (10ث)",
+                        "Démarrer le compte à rebours (10s)",
+                    )
+                },
+                enabled = challenge.canStartCountdown,
+                onClick = { challenge = challenge.startCountdown() },
+                testTag = "lock_deactivation_confirm_button",
+            )
+        }
+    }
+}
+
+@Composable
+fun PathLockSetupTutorialOverlay(
+    snapshot: PathAppSnapshot,
+    ui: PathUiState,
+    vm: PathViewModel,
+) {
+    val colors = PathThemeTokens.colors
+    val lang = snapshot.settings.language
+    val content = PathLockTutorial.content(lang)
+    val perms = ui.pathLockPermissions
+    val setupStatus = PathLockTutorial.resolveStatus(perms)
+    val statusText = PathLockTutorial.statusLabel(setupStatus, lang)
 
     LaunchedEffect(Unit) {
-        while (countdown > 0) {
-            delay(1000L)
-            countdown -= 1
-        }
+        vm.refreshPathLockPermissions()
+    }
+
+    val statusTone = when (setupStatus) {
+        AccessibilitySetupStatus.CONNECTED_AND_READY -> PathPalette.Black
+        AccessibilitySetupStatus.ENABLED_NOT_CONNECTED -> PathPalette.Yellow
+        AccessibilitySetupStatus.NOT_ENABLED -> PathPalette.ErrorDarkText
+    }
+    val statusBg = when (setupStatus) {
+        AccessibilitySetupStatus.CONNECTED_AND_READY -> PathPalette.Yellow
+        AccessibilitySetupStatus.ENABLED_NOT_CONNECTED -> PathPalette.Yellow.copy(alpha = 0.14f)
+        AccessibilitySetupStatus.NOT_ENABLED -> PathPalette.ErrorDarkBg
     }
 
     BackHandler { vm.closeOverlay() }
 
-    Column(
-        modifier = Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().padding(16.dp),
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.background)
+            .safeDrawingPadding(),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 32.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PathTopBar(title = lang.tx("Deactivate PATH LOCK", "إلغاء تفعيل PATH LOCK", "Désactiver"), onBack = vm::closeOverlay)
-        PathCard(accentBorder = true) {
-            Text(lang.tx("Type this exact statement to unlock:", "اكتب هذه العبارة تماماً لإلغاء التفعيل:", "Saisissez exactement cette phrase :"), color = colors.textMuted, fontSize = 12.5.sp)
-            Spacer(Modifier.height(6.dp))
-            Text(expected, color = PathPalette.Yellow, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+        item {
+            PathTopBar(title = content.screenTitle, onBack = vm::closeOverlay)
         }
-        PathTextField(typed, { typed = it }, lang.tx("Confirmation Paragraph", "نص التأكيد", "Confirmation"), singleLine = false, minLines = 4, testTag = "lock_deactivation_input")
-        Text(
-            if (countdown > 0) lang.tx("Please wait ${countdown}s before deactivating…", "انتظر $countdown ثانية…", "Attendez ${countdown}s…")
-            else lang.tx("Countdown complete.", "انتهت المهلة.", "Compte à rebours terminé."),
-            color = if (countdown > 0) colors.textMuted else PathPalette.Yellow,
-            fontSize = 13.sp,
-        )
-        PathPrimaryButton(
-            text = lang.tx("Confirm Deactivation", "تأكيد إلغاء التفعيل", "Confirmer"),
-            enabled = countdown == 0 && paragraphMatches,
-            onClick = {
-                scope.launch {
-                    vm.repository.setPathLockStatus(LockSessionStatus.READY, "Deactivated by user.")
-                    vm.closeOverlay()
+
+        // Live 3-state Accessibility Service readiness card
+        item {
+            PathCard(selected = setupStatus == AccessibilitySetupStatus.CONNECTED_AND_READY, accentBorder = true) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        lang.tx("Service Status", "حالة الخدمة", "Statut du service"),
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 15.sp,
+                    )
+                    PathBadge(
+                        text = statusText,
+                        tone = statusTone,
+                        bgColor = statusBg,
+                        modifier = Modifier.testTag("lock_tutorial_status_badge"),
+                    )
                 }
-            },
-            testTag = "lock_deactivation_confirm_button",
-        )
+                if (setupStatus == AccessibilitySetupStatus.NOT_ENABLED && ui.pathLockOpenedSettings) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = content.returnedWithoutEnablingNote,
+                        color = PathPalette.ErrorDarkText,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.testTag("lock_tutorial_returned_warning"),
+                    )
+                } else if (setupStatus == AccessibilitySetupStatus.ENABLED_NOT_CONNECTED) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = PathLockStateController.ENABLED_NOT_CONNECTED_MESSAGE,
+                        color = PathPalette.Yellow,
+                        fontSize = 12.5.sp,
+                    )
+                } else if (setupStatus == AccessibilitySetupStatus.CONNECTED_AND_READY) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = lang.tx(
+                            "PATH LOCK is connected and ready. Return to PATH LOCK to activate protection.",
+                            "خدمة PATH LOCK متصلة وجاهزة. عُد إلى شاشة PATH LOCK لتفعيل الحماية.",
+                            "PATH LOCK est connecté et prêt. Revenez à PATH LOCK pour activer la protection.",
+                        ),
+                        color = PathPalette.Yellow,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+            }
+        }
+
+        // Intro: what Accessibility is & why PATH LOCK needs it
+        item {
+            PathCard {
+                Text(
+                    content.introHeading,
+                    color = colors.textPrimary,
+                    fontFamily = PathThemeTokens.displayFont,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 15.5.sp,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(content.introBody, color = colors.textMuted, fontSize = 13.sp)
+                Spacer(Modifier.height(8.dp))
+                Text(content.manualNote, color = PathPalette.Yellow, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text(content.privacyNote, color = colors.textPrimary, fontSize = 12.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(content.overlayPermissionNote, color = colors.textMuted, fontSize = 12.sp)
+            }
+        }
+
+        // Numbered beginner-friendly steps
+        items(content.steps, key = { it.number }) { step ->
+            val stepIcon = when (step.number) {
+                1 -> Icons.Default.Settings
+                2 -> Icons.Default.Apps
+                3 -> Icons.Default.ToggleOn
+                4 -> Icons.Default.CheckCircle
+                else -> Icons.Default.VerifiedUser
+            }
+            PathCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(PathPalette.Yellow),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "${step.number}",
+                            color = PathPalette.Black,
+                            fontFamily = PathThemeTokens.displayFont,
+                            fontWeight = FontWeight.Black,
+                            fontSize = 16.sp,
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = stepIcon,
+                                contentDescription = null,
+                                tint = PathPalette.Yellow,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = step.title,
+                                color = colors.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.5.sp,
+                            )
+                        }
+                        Text(
+                            text = step.description,
+                            color = colors.textMuted,
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                }
+            }
+        }
+
+        // Plain-language explanation of Android's confirmation dialog
+        item {
+            PathCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Security,
+                        contentDescription = null,
+                        tint = PathPalette.Yellow,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Text(
+                        content.confirmationHeading,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(content.confirmationBody, color = colors.textMuted, fontSize = 12.5.sp)
+            }
+        }
+
+        // Action buttons
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                PathPrimaryButton(
+                    text = content.openSettingsButton,
+                    onClick = { vm.openPathLockAccessibilitySettings() },
+                    testTag = "lock_tutorial_open_settings_button",
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PathSecondaryButton(
+                        text = content.checkAgainButton,
+                        modifier = Modifier.weight(1f),
+                        onClick = { vm.refreshPathLockPermissions() },
+                        testTag = "lock_tutorial_refresh_button",
+                    )
+                    PathSecondaryButton(
+                        text = content.doneButton,
+                        modifier = Modifier.weight(1f),
+                        onClick = vm::closeOverlay,
+                        testTag = "lock_tutorial_done_button",
+                    )
+                }
+            }
+        }
     }
 }
