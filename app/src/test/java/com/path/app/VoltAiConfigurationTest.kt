@@ -51,12 +51,13 @@ class VoltAiConfigurationTest {
 
     @Test
     fun trimmedHistory_boundsCountFiltersBlanksAndTruncatesLongMessages() {
-        val longText = "a".repeat(600)
-        val messages = (1..10).map { i ->
+        val total = VoltAiRequest.MAX_HISTORY_MESSAGES + 4
+        val longText = "a".repeat(VoltAiRequest.MAX_HISTORY_ITEM_CHARS + 300)
+        val messages = (1..total).map { i ->
             VoltMessage(
                 id = "m$i",
                 role = if (i % 2 == 1) "user" else "assistant",
-                content = if (i == 9) longText else "Message $i",
+                content = if (i == total - 1) longText else "Message $i",
             )
         } + VoltMessage(id = "blank", role = "user", content = "   ")
 
@@ -65,8 +66,8 @@ class VoltAiConfigurationTest {
 
         assertEquals(VoltAiRequest.MAX_HISTORY_MESSAGES, trimmed.size)
         assertEquals("m5", trimmed.first().id)
-        assertEquals("m10", trimmed.last().id)
-        assertEquals(VoltAiRequest.MAX_HISTORY_ITEM_CHARS, trimmed.first { it.id == "m9" }.content.length)
+        assertEquals("m$total", trimmed.last().id)
+        assertEquals(VoltAiRequest.MAX_HISTORY_ITEM_CHARS, trimmed.first { it.id == "m${total - 1}" }.content.length)
     }
 
     @Test
@@ -225,7 +226,8 @@ class VoltAiConfigurationTest {
             repo.hydrate()
 
             val att = VoltAttachmentMeta("lesson.txt", "text/plain", 40L, 40, false)
-            repeat(8) { idx ->
+            val totalChats = VoltAiRequest.MAX_HISTORY_MESSAGES + 4
+            repeat(totalChats) { idx ->
                 val res = repo.sendVoltMessage("Chat $idx", if (idx == 0) att else null, if (idx == 0) "Key lesson notes" else null)
                 assertTrue(res is PathResult.Success)
             }
@@ -233,7 +235,7 @@ class VoltAiConfigurationTest {
             assertEquals(VoltAiRequest.MAX_HISTORY_MESSAGES, capturedRequest.get()!!.conversationHistory.size)
             assertEquals(0, repo.snapshot.value.voltActionsUsedToday)
             // Full chat history remains stored on device even though only the bounded window is sent to AI.
-            assertEquals(16, repo.snapshot.value.voltMessages.size)
+            assertEquals(totalChats * 2, repo.snapshot.value.voltMessages.size)
 
             // Execute 10 successful actions; the 11th must be rejected by the daily limit.
             repeat(PathConstants.VOLT_ACTION_DAILY_LIMIT) { idx ->
@@ -564,6 +566,21 @@ class VoltAiConfigurationTest {
         } finally {
             server.stop(0)
         }
+    }
+
+    @Test
+    fun renderPathGateway_reportsTimeoutsTransparentlyInEnArFr() = runBlocking {
+        // Closed local port guarantees connection error (never silently returns fake reply)
+        val gateway = RenderPathGateway(baseUrl = "http://127.0.0.1:1", voltBaseUrl = "http://127.0.0.1:1")
+        val en = gateway.generateReply(VoltAiRequest("Hello", emptyList(), language = AppLanguage.EN), "tok")
+        val ar = gateway.generateReply(VoltAiRequest("مرحبا", emptyList(), language = AppLanguage.AR), "tok")
+        val fr = gateway.generateReply(VoltAiRequest("Bonjour", emptyList(), language = AppLanguage.FR), "tok")
+        assertTrue(en is AiOutcome.Unavailable)
+        assertTrue(ar is AiOutcome.Unavailable)
+        assertTrue(fr is AiOutcome.Unavailable)
+        assertTrue((en as AiOutcome.Unavailable).reason.contains("unreachable", ignoreCase = true))
+        assertTrue((ar as AiOutcome.Unavailable).reason.any { it in '\u0600'..'\u06FF' })
+        assertTrue((fr as AiOutcome.Unavailable).reason.contains("inaccessible", ignoreCase = true))
     }
 }
 

@@ -1001,5 +1001,235 @@ test("Arabic & mixed-language VOLT audit: all 65 action summaries, theme/languag
   );
 });
 
+test("Normal Gemini VOLT experience: EN/AR/FR & off-topic chat, real multi-turn contents, quota-safe replies, JSON recovery, safety block, and transparent timeouts", async () => {
+  let lastPayload = null;
+  let lastUrl = "";
+  let mode = "json";
+  let nextCandidate = null;
+  let nextRawText = null;
+  let nextStatus = 200;
+
+  const fakeFetch = async (url, init) => {
+    lastUrl = String(url);
+    lastPayload = JSON.parse(String(init?.body ?? "{}"));
+    if (mode === "timeout") {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      throw err;
+    }
+    if (mode === "http500") {
+      return new Response(JSON.stringify({ error: "upstream failure" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (mode === "safety") {
+      return new Response(
+        JSON.stringify({ promptFeedback: { blockReason: "SAFETY" }, candidates: [] }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (mode === "rawText") {
+      return new Response(
+        JSON.stringify({ candidates: [{ content: { parts: [{ text: nextRawText }] } }] }),
+        { status: nextStatus, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(nextCandidate) }] } }],
+      }),
+      { status: nextStatus, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  await withServer(
+    {
+      handleVoltChat: createGeminiVoltHandler({ apiKey: "k_test", fetchFn: fakeFetch }),
+    },
+    async ({ baseUrl, store }) => {
+      store.voltProfiles.set("usr_google_1", {
+        role: "student",
+        language: "en",
+        actionDate: new Date().toISOString().slice(0, 10),
+        actionsUsedToday: 0,
+      });
+
+      // 1) Normal off-topic English conversation reaches gemini-3.5-flash-lite with no action card & higher output cap
+      nextCandidate = {
+        reply: "Photosynthesis converts sunlight, water, and CO2 into glucose and oxygen inside chloroplasts.",
+        mode: "chat",
+        mood: "responding",
+        hasProposedAction: false,
+      };
+      const enChat = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Explain photosynthesis.", language: "en" }),
+      }).then((r) => r.json());
+      assert.match(lastUrl, /gemini-3\.5-flash-lite:generateContent/);
+      assert.equal(lastPayload.generationConfig.maxOutputTokens, 4096);
+      assert.equal("temperature" in lastPayload.generationConfig, false);
+      assert.equal(enChat.model, DEFAULT_VOLT_GEMINI_MODEL);
+      assert.equal(enChat.assistantMessage.action, null);
+      assert.equal(enChat.assistantMessage.mode, "chat");
+      assert.equal(store.voltUsage.size, 0);
+
+      // 2) Real multi-turn Gemini contents (user / model / user) for follow-up context
+      nextCandidate = {
+        reply: "It happens in the chloroplasts — specifically the thylakoids and stroma.",
+        mode: "chat",
+        mood: "responding",
+        hasProposedAction: false,
+      };
+      await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({
+          message: "Where inside the plant cell does that happen?",
+          language: "en",
+          history: [
+            { role: "user", content: "Explain photosynthesis." },
+            { role: "assistant", content: "It converts sunlight into glucose." },
+            { role: "assistant", content: "The light reactions occur in thylakoids." },
+          ],
+        }),
+      });
+      assert.equal(lastPayload.contents.length, 3);
+      assert.equal(lastPayload.contents[0].role, "user");
+      assert.equal(lastPayload.contents[1].role, "model");
+      assert.equal(lastPayload.contents[1].parts.length, 2);
+      assert.equal(lastPayload.contents[2].role, "user");
+
+      // 3) Arabic & French normal off-topic conversations return clean replies with no action cards
+      nextCandidate = {
+        reply: "عملية البناء الضوئي تحوّل ضوء الشمس إلى طاقة كيميائية داخل البلاستيدات الخضراء.",
+        mode: "chat",
+        mood: "responding",
+        hasProposedAction: false,
+      };
+      const arNormal = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "اشرح لي البناء الضوئي ببساطة", language: "ar" }),
+      }).then((r) => r.json());
+      assert.equal(arNormal.assistantMessage.action, null);
+      assert.match(arNormal.assistantMessage.content, /البناء الضوئي/);
+
+      nextCandidate = {
+        reply: "La photosynthèse transforme l'énergie lumineuse en glucose dans les chloroplastes.",
+        mode: "chat",
+        mood: "responding",
+        hasProposedAction: false,
+      };
+      const frNormal = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Explique la photosynthèse.", language: "fr" }),
+      }).then((r) => r.json());
+      assert.equal(frNormal.assistantMessage.action, null);
+      assert.match(frNormal.assistantMessage.content, /photosynthèse/);
+
+      // 4) When 10/10 daily actions are used, normal chat is NEVER overwritten (even if mode="action")
+      const todayKey = `usr_google_1:${new Date().toISOString().slice(0, 10)}`;
+      store.voltUsage.set(todayKey, 10);
+      nextCandidate = {
+        reply: "Here is a 3-step revision plan for biology.",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: false,
+      };
+      const quotaSafe = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "I'm struggling to organise my revision.", language: "en" }),
+      }).then((r) => r.json());
+      assert.equal(quotaSafe.assistantMessage.content, "Here is a 3-step revision plan for biology.");
+      assert.equal(quotaSafe.assistantMessage.action, null);
+
+      // 5) When 10/10 used AND Gemini proposes an authorized paid action, keep reply & append quota notice
+      nextCandidate = {
+        reply: "I can help with your theme.",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "set_theme",
+        actionParamsJson: JSON.stringify({ themeMode: "LIGHT" }),
+      };
+      const quotaBlocked = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Change theme to white", language: "en" }),
+      }).then((r) => r.json());
+      assert.equal(quotaBlocked.assistantMessage.action, null);
+      assert.match(quotaBlocked.assistantMessage.content, /already used all 10 actions/i);
+
+      // 6) Role-forbidden action at 10/10 quota must NOT show a misleading quota message
+      nextCandidate = {
+        reply: "Only teachers can create classrooms.",
+        mode: "chat",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "create_classroom",
+        actionParamsJson: JSON.stringify({ name: "Math" }),
+      };
+      const forbiddenNoQuotaMsg = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Create a classroom", language: "en" }),
+      }).then((r) => r.json());
+      assert.equal(forbiddenNoQuotaMsg.assistantMessage.content, "Only teachers can create classrooms.");
+      assert.equal(forbiddenNoQuotaMsg.assistantMessage.action, null);
+
+      // 7) Truncated JSON recovers reply cleanly without leaking raw {"reply":... wrapper
+      mode = "rawText";
+      nextRawText = `{"reply":"Here is the explanation\\nLine 2","mode":"chat`;
+      const recovered = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Long answer please", language: "en" }),
+      }).then((r) => r.json());
+      assert.equal(recovered.assistantMessage.content, "Here is the explanation\nLine 2");
+
+      // 8) Malformed JSON with no reply returns transparent 503 error (never raw JSON)
+      nextRawText = `{"broken_incomplete":`;
+      const badJson = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Hi", language: "en" }),
+      });
+      assert.equal(badJson.status, 503);
+      assert.match((await badJson.json()).error, /incomplete response/i);
+
+      // 9) Timeout, upstream HTTP 500, and safety block return transparent localized errors
+      mode = "timeout";
+      const timedOut = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Hi", language: "en" }),
+      });
+      assert.equal(timedOut.status, 503);
+      assert.match((await timedOut.json()).error, /timed out/i);
+
+      mode = "http500";
+      const err500 = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Hi", language: "en" }),
+      });
+      assert.equal(err500.status, 503);
+
+      mode = "safety";
+      const safety = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Blocked prompt", language: "en" }),
+      });
+      assert.equal(safety.status, 400);
+      assert.match((await safety.json()).error, /SAFETY/);
+    },
+  );
+});
+
 
 

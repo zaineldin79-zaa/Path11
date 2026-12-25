@@ -49,9 +49,9 @@ data class VoltAiRequest(
         const val MODEL_VOLT_FAST = "gemini-3.5-flash-lite"
         const val MODEL_VOLT_FALLBACK = "gemini-4-hydrogen"
 
-        const val MAX_HISTORY_MESSAGES = 6
-        const val MAX_HISTORY_ITEM_CHARS = 350
-        const val MAX_ATTACHMENT_PROMPT_CHARS = 4_000
+        const val MAX_HISTORY_MESSAGES = 20
+        const val MAX_HISTORY_ITEM_CHARS = 1_200
+        const val MAX_ATTACHMENT_PROMPT_CHARS = 12_000
     }
 }
 

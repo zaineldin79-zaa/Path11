@@ -2087,9 +2087,19 @@ class DefaultPathRepository(
         val snap = _snapshot.value
         val usedToday = if (snap.voltActionDate == todayUtc) snap.voltActionsUsedToday else 0
         val contextJson = VoltContextBuilder.buildContextJson(snap)
+        val historyForAi = snap.voltMessages
+            .takeLast(VoltAiRequest.MAX_HISTORY_MESSAGES)
+            .map { msg ->
+                val act = msg.pendingAction
+                if (msg.role == "assistant" && act != null && act.confirmed) {
+                    msg.copy(content = "${msg.content}\n[Action confirmed and applied: ${act.actionType}]")
+                } else {
+                    msg
+                }
+            }
         val req = VoltAiRequest(
             userMessage = clean,
-            conversationHistory = snap.voltMessages.takeLast(VoltAiRequest.MAX_HISTORY_MESSAGES),
+            conversationHistory = historyForAi,
             attachment = attachment,
             attachmentText = extractedText?.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS),
             language = snap.settings.language,
@@ -2130,41 +2140,12 @@ class DefaultPathRepository(
                 return PathResult.Error(liveOutcome.message)
             }
             is AiOutcome.Unavailable -> {
-                // Deterministic offline command parser (no fake AI Q&A pretending to be Gemini).
-                val offlineAction = VoltOfflineCommandParser.parse(clean, snap.settings.language)
-                val spec = offlineAction?.let { VoltActionCatalog.specFor(it.actionType) }
-                val allowedRole = spec != null && VoltActionCatalog.isAuthorized(spec, snap.currentUser?.role)
-                val hasQuota = offlineAction != null && (!offlineAction.consumesQuota || PathScoringEngine.canUseVoltAction(usedToday))
-                val lang = snap.settings.language
-                if (offlineAction != null && allowedRole && hasQuota) {
-                    mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
-                    val quotaNote = if (offlineAction.consumesQuota) {
-                        lang.tx(
-                            " ($usedToday/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used today).",
-                            " ($usedToday/${PathConstants.VOLT_ACTION_DAILY_LIMIT} إجراءات مستخدمة اليوم).",
-                            " ($usedToday/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions utilisées aujourd'hui).",
-                        )
-                    } else {
-                        lang.tx(" (free guidance, 0 quota).", " (إرشاد مجاني، بدون خصم من الرصيد).", " (gratuit, 0 quota).")
-                    }
-                    VoltMessage(
-                        "vm_${uid()}",
-                        "assistant",
-                        lang.tx(
-                            "Offline command ready — confirm below: ${offlineAction.summary}$quotaNote",
-                            "أمر دون اتصال جاهز — أكّد أدناه: ${offlineAction.summary}$quotaNote",
-                            "Commande hors ligne prête — confirmez ci-dessous : ${offlineAction.summary}$quotaNote",
-                        ),
-                        VoltMood.EXCITED,
-                        pendingAction = offlineAction,
-                    )
-                } else {
-                    mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
-                    if (hasFirebaseSession()) {
-                        syncOrEnqueue("volt_message", userMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(userMsg) ?: PathResult.Success(Unit) }
-                    }
-                    return PathResult.Error(liveOutcome.reason, isOffline = true)
+                // Report API/connectivity failures transparently — never silently fall back to an offline command parser.
+                mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
+                if (hasFirebaseSession()) {
+                    syncOrEnqueue("volt_message", userMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(userMsg) ?: PathResult.Success(Unit) }
                 }
+                return PathResult.Error(liveOutcome.reason, isOffline = true)
             }
         }
         mutate { it.copy(voltMessages = it.voltMessages + assistantMsg, voltActionDate = effectiveDate, voltActionsUsedToday = effectiveUsed) }

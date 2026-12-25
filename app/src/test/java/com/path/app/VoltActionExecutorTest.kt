@@ -78,12 +78,30 @@ class VoltActionExecutorTest {
     }
 
     @Test
-    fun themeSwitching_supportsLightDarkSystem_offlineAndOnline_andUpdatesSnapshot() = runBlocking {
-        val repo = newRepo("volt_theme", initialRole = UserRole.STUDENT)
+    fun themeSwitching_supportsLightDarkSystem_viaGeminiActionAndUpdatesSnapshot() = runBlocking {
+        val repo = newRepo(
+            name = "volt_theme",
+            initialRole = UserRole.STUDENT,
+            sparkReply = { req ->
+                val mode = when {
+                    req.userMessage.contains("white", ignoreCase = true) -> "LIGHT"
+                    req.userMessage.contains("dark", ignoreCase = true) -> "DARK"
+                    else -> "SYSTEM"
+                }
+                AiOutcome.Success(
+                    VoltAiReply(
+                        text = "Prepared theme change to $mode.",
+                        mood = VoltMood.EXCITED,
+                        pendingAction = VoltPendingAction("th_$mode", "set_theme", "Switch theme to $mode", """{"themeMode":"$mode"}"""),
+                    ),
+                    VoltAiRequest.MODEL_VOLT_PRIMARY,
+                    "test",
+                )
+            },
+        )
         setUserRole(repo, UserRole.STUDENT)
         assertEquals(ThemeMode.DARK, repo.snapshot.value.settings.themeMode)
 
-        // Offline natural command "change theme from black to white" -> LIGHT
         val lightMsg = repo.sendVoltMessage("Change theme from black to white") as PathResult.Success
         assertEquals("set_theme", lightMsg.value.pendingAction?.actionType)
         val confirmLight = repo.confirmVoltPendingAction(lightMsg.value.id)
@@ -91,13 +109,11 @@ class VoltActionExecutorTest {
         assertEquals(ThemeMode.LIGHT, repo.snapshot.value.settings.themeMode)
         assertEquals(1, repo.snapshot.value.voltActionsUsedToday)
 
-        // Switch back to DARK
         val darkMsg = repo.sendVoltMessage("Switch to dark mode") as PathResult.Success
         assertTrue(repo.confirmVoltPendingAction(darkMsg.value.id) is PathResult.Success)
         assertEquals(ThemeMode.DARK, repo.snapshot.value.settings.themeMode)
         assertEquals(2, repo.snapshot.value.voltActionsUsedToday)
 
-        // Switch to SYSTEM
         val sysMsg = repo.sendVoltMessage("Use system theme") as PathResult.Success
         assertTrue(repo.confirmVoltPendingAction(sysMsg.value.id) is PathResult.Success)
         assertEquals(ThemeMode.SYSTEM, repo.snapshot.value.settings.themeMode)
@@ -203,10 +219,26 @@ class VoltActionExecutorTest {
         assertTrue(repo.snapshot.value.tasks.none { it.id == task.id })
 
         // Cancellation never executes or deducts quota
-        val pending = repo.sendVoltMessage("Add task: Do not add") as PathResult.Success
-        repo.cancelVoltPendingAction(pending.value.id)
-        assertNull(repo.snapshot.value.voltMessages.first { it.id == pending.value.id }.pendingAction)
-        assertEquals(0, repo.snapshot.value.voltActionsUsedToday)
+        val cancelRepo = newRepo(
+            name = "volt_cancel_check",
+            initialRole = UserRole.STUDENT,
+            sparkReply = {
+                AiOutcome.Success(
+                    VoltAiReply(
+                        text = "Ready to add task.",
+                        mood = VoltMood.EXCITED,
+                        pendingAction = VoltPendingAction("cancel_1", "create_task", "Add Do not add", """{"title":"Do not add"}"""),
+                    ),
+                    VoltAiRequest.MODEL_VOLT_PRIMARY,
+                    "test",
+                )
+            },
+        )
+        setUserRole(cancelRepo, UserRole.STUDENT)
+        val pending = cancelRepo.sendVoltMessage("Add task: Do not add") as PathResult.Success
+        cancelRepo.cancelVoltPendingAction(pending.value.id)
+        assertNull(cancelRepo.snapshot.value.voltMessages.first { it.id == pending.value.id }.pendingAction)
+        assertEquals(0, cancelRepo.snapshot.value.voltActionsUsedToday)
     }
 
     @Test
@@ -375,32 +407,150 @@ class VoltActionExecutorTest {
 
             // Verify broker-backed precheck blocks BEFORE mutating theme when 10/10 used
             quotaUsed.set(10)
-            repo.hydrate()
-            assertEquals(UserRole.STUDENT, repo.snapshot.value.currentUser?.role)
-            // Seed pending theme action directly in store snapshot via offline parser
-            val seed = repo.sendVoltMessage("Change theme to white")
-            assertTrue(seed is PathResult.Success)
-            val blocked = repo.confirmVoltPendingAction((seed as PathResult.Success).value.id)
-            assertTrue(blocked is PathResult.Error)
-            assertEquals(ThemeMode.DARK, repo.snapshot.value.settings.themeMode)
-            assertEquals(0, consumeCalls.get())
+            val precheckServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            precheckServer.createContext("/api/volt/quota") { ex ->
+                val used = quotaUsed.get()
+                val body = """{"ok":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$used,"limit":10,"remaining":${10 - used}}"""
+                val bytes = body.toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            precheckServer.createContext("/api/volt/chat") { ex ->
+                val body = """{"assistantMessage":{"id":"a_pre","role":"assistant","mode":"action","content":"Ready","mood":"excited","action":{"id":"p_pre","actionType":"set_theme","title":"Light","summary":"Light","paramsJson":"{\"themeMode\":\"LIGHT\"}","consumesQuota":true}},"actionQuota":{"used":9,"limit":10,"remaining":1,"limitReached":false,"date":"${VoltActionCatalog.utcToday()}"}}"""
+                val bytes = body.toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            precheckServer.createContext("/api/volt/consume-action") { ex ->
+                consumeCalls.incrementAndGet()
+                val body = """{"ok":false,"error":"limit"}"""
+                val bytes = body.toByteArray()
+                ex.responseHeaders.add("Content-Type", "application/json")
+                ex.sendResponseHeaders(429, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+            precheckServer.start()
+            try {
+                val fbStore = LocalPathStore(tempFolder.newFolder("volt_fb_precheck"))
+                fbStore.save(
+                    PathAppSnapshot(
+                        currentUser = UserProfile("u_s", "s", "s@path.test", "S", role = UserRole.STUDENT),
+                    ),
+                )
+                val fbRepo = DefaultPathRepository(
+                    store = fbStore,
+                    remote = RenderPathGateway(
+                        baseUrl = "http://127.0.0.1:${precheckServer.address.port}",
+                        voltBaseUrl = "http://127.0.0.1:${precheckServer.address.port}",
+                    ),
+                    brokerClient = PathAuthBrokerClient(baseUrl = "http://127.0.0.1:${precheckServer.address.port}"),
+                    firebaseIdTokenProvider = { "tok_q1" },
+                    activeFirebaseUidProvider = { "uid_q1" },
+                )
+                fbRepo.hydrate()
+                val seed = fbRepo.sendVoltMessage("Change theme to white") as PathResult.Success
+                val blocked = fbRepo.confirmVoltPendingAction(seed.value.id)
+                assertTrue(blocked is PathResult.Error)
+                assertEquals(ThemeMode.DARK, fbRepo.snapshot.value.settings.themeMode)
+                assertEquals(0, consumeCalls.get())
+            } finally {
+                precheckServer.stop(0)
+            }
         } finally {
             server.stop(0)
         }
     }
 
     @Test
-    fun contextBuilder_isBoundedAndRoleScoped_andIncludesReadOnlyProgress() = runBlocking {
+    fun sendVoltMessage_neverSilentlyFallsBackToOfflineCommandParser_andAnnotatesConfirmedActionsInFollowUps() = runBlocking {
+        // When backend & Spark are unavailable, even a theme command returns a transparent error (no offline card)
+        val offlineRepo = newRepo("volt_no_offline_fallback", initialRole = UserRole.STUDENT)
+        setUserRole(offlineRepo, UserRole.STUDENT)
+        val err = offlineRepo.sendVoltMessage("Change theme to white")
+        assertTrue(err is PathResult.Error)
+        assertTrue((err as PathResult.Error).isOffline)
+        assertEquals(ThemeMode.DARK, offlineRepo.snapshot.value.settings.themeMode)
+        assertTrue(offlineRepo.snapshot.value.voltMessages.none { it.pendingAction != null })
+
+        // Follow-up history includes confirmation note after an action succeeds
+        val seenHistory = mutableListOf<String>()
+        val repo = newRepo(
+            name = "volt_followup_ctx",
+            initialRole = UserRole.STUDENT,
+            sparkReply = { req ->
+                seenHistory.clear()
+                seenHistory.addAll(req.conversationHistory.map { it.content })
+                val action = if (req.userMessage.contains("light", ignoreCase = true)) {
+                    VoltPendingAction("f_th", "set_theme", "Light mode", """{"themeMode":"LIGHT"}""")
+                } else null
+                AiOutcome.Success(
+                    VoltAiReply("Done.", mood = VoltMood.RESPONDING, pendingAction = action),
+                    VoltAiRequest.MODEL_VOLT_PRIMARY,
+                    "test",
+                )
+            },
+        )
+        setUserRole(repo, UserRole.STUDENT)
+        val first = repo.sendVoltMessage("Switch to light mode") as PathResult.Success
+        assertTrue(repo.confirmVoltPendingAction(first.value.id) is PathResult.Success)
+        assertTrue(repo.sendVoltMessage("Did that work?") is PathResult.Success)
+        assertTrue(seenHistory.any { it.contains("[Action confirmed and applied: set_theme]") })
+    }
+
+    @Test
+    fun contextBuilder_isBoundedAndRoleScoped_andIncludesLivePathDataAndParentPrivacy() = runBlocking {
         val repo = newRepo("volt_ctx", initialRole = UserRole.STUDENT)
         setUserRole(repo, UserRole.STUDENT)
-        repo.upsertTask(PlannerTask("t_1", "u1", "Physics Ch3", scheduledDate = VoltActionCatalog.utcToday(), notes = "Vectors"))
+        val today = VoltActionCatalog.utcToday()
+        repo.upsertTask(PlannerTask("t_1", "u_student", "Physics Ch3", subject = "Physics", scheduledDate = today, notes = "Vectors"))
+        repo.recordFocusSession("Physics", 25, 25, true)
+        repo.updateAppRestriction(AppRestrictionConfig("instagram", enabled = true, mode = RestrictionMode.SELECTIVE))
+        val cls = Classroom(
+            id = "cls_1",
+            name = "Grade 11 Physics",
+            subject = "Physics",
+            inviteCode = "PHY11",
+            teacherId = "u_t",
+            teacherName = "Mr. Ali",
+            homework = listOf(HomeworkItem("hw_1", "cls_1", "Forces Sheet", dueDate = today, totalMarks = 20.0)),
+            exams = listOf(ExamItem("ex_1", "cls_1", "Kinematics Quiz", dueDate = today, totalMarks = 30.0)),
+        )
+        repo.createClassroom(cls.name, cls.subject, "")
         val ctx = VoltContextBuilder.buildContextJson(repo.snapshot.value)
-        assertTrue(ctx.length <= 7_200)
+        assertTrue(ctx.length <= VoltContextBuilder.MAX_CONTEXT_JSON_CHARS)
         assertTrue(ctx.contains("\"themeMode\":\"DARK\""))
         assertTrue(ctx.contains("Physics Ch3"))
         assertTrue(ctx.contains("Vectors"))
+        assertTrue(ctx.contains("\"focusSessions\""))
+        assertTrue(ctx.contains("\"plannerTimer\""))
+        assertTrue(ctx.contains("\"restrictedApps\""))
+        assertTrue(ctx.contains("instagram"))
+        assertTrue(ctx.contains("\"recentHistory\""))
         assertFalse(ctx.contains("Password123"))
         assertFalse(ctx.contains("smartMarkAssignments"))
+
+        // Parent context MUST stay strictly read-only without student tasks/pathLock/smartMark controls
+        val parentStore = LocalPathStore(tempFolder.newFolder("volt_ctx_parent"))
+        parentStore.save(
+            PathAppSnapshot(
+                currentUser = UserProfile("u_p", "parent1", "p@path.test", "Parent", role = UserRole.PARENT),
+                tasks = listOf(PlannerTask("secret_t", "u_student", "Private Task", scheduledDate = today)),
+                parentLinks = listOf(ParentChildLink("pl_1", "u_student", "Ali", "ali", "active", pathPoints = 120.0, streakDays = 4)),
+            ),
+        )
+        val parentRepo = DefaultPathRepository(
+            store = parentStore,
+            remote = RenderPathGateway(baseUrl = "http://127.0.0.1:1", voltBaseUrl = "http://127.0.0.1:1"),
+            brokerClient = PathAuthBrokerClient(baseUrl = ""),
+        )
+        parentRepo.hydrate()
+        val pCtx = VoltContextBuilder.buildContextJson(parentRepo.snapshot.value)
+        assertTrue(pCtx.contains("\"linkedChildren\""))
+        assertFalse(pCtx.contains("Private Task"))
+        assertFalse(pCtx.contains("\"pathLock\""))
+        assertFalse(pCtx.contains("\"smartMarkAssignments\""))
     }
 
     @Test
@@ -447,8 +597,19 @@ class VoltActionExecutorTest {
         val arNotif = VoltOfflineCommandParser.parse("اقرأ كل الإشعارات", AppLanguage.AR)
         assertEquals("mark_all_notifications_read", arNotif?.actionType)
 
-        // Execute in Arabic repo and verify Arabic errors & 0-quota free sync
-        val repo = newRepo("volt_ar_exec", initialRole = UserRole.STUDENT)
+        // Execute in Arabic repo via Gemini-style replies and verify Arabic errors & 0-quota free sync
+        val repo = newRepo(
+            name = "volt_ar_exec",
+            initialRole = UserRole.STUDENT,
+            sparkReply = { req ->
+                val action = if (req.userMessage.contains("مزامنة")) {
+                    VoltPendingAction("ar_sync_1", "sync_now", "مزامنة الآن", "{}", consumesQuota = false)
+                } else {
+                    VoltPendingAction("ar_th_1", "set_theme", "تغيير المظهر إلى الفاتح", """{"themeMode":"LIGHT"}""")
+                }
+                AiOutcome.Success(VoltAiReply("تم التجهيز للتأكيد.", VoltMood.EXCITED, action), VoltAiRequest.MODEL_VOLT_PRIMARY, "test")
+            },
+        )
         setUserRole(repo, UserRole.STUDENT)
         repo.updateSettings { it.copy(language = AppLanguage.AR) }
 

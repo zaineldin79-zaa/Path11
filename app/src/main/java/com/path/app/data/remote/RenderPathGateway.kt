@@ -491,11 +491,20 @@ class RenderPathGateway(
                     )
                 }
             }.getOrElse { ex ->
+                val isTimeout = ex is java.net.SocketTimeoutException
                 AiOutcome.Unavailable(
-                    when (request.language) {
-                        AppLanguage.AR -> "تعذر الاتصال بخادم AI VOLT حالياً. يرجى المحاولة مرة أخرى بعد قليل."
-                        AppLanguage.FR -> "Serveur AI VOLT inaccessible pour le moment. Veuillez réessayer."
-                        AppLanguage.EN -> "VOLT backend unreachable (${ex.message ?: "timeout"}). Please try again shortly."
+                    if (isTimeout) {
+                        when (request.language) {
+                            AppLanguage.AR -> "انتهت مهلة انتظار رد Gemini. يرجى المحاولة مرة أخرى."
+                            AppLanguage.FR -> "Délai dépassé en attendant Gemini. Veuillez réessayer."
+                            AppLanguage.EN -> "VOLT timed out waiting for Gemini. Please try again."
+                        }
+                    } else {
+                        when (request.language) {
+                            AppLanguage.AR -> "تعذر الاتصال بخادم AI VOLT حالياً. يرجى المحاولة مرة أخرى بعد قليل."
+                            AppLanguage.FR -> "Serveur AI VOLT inaccessible pour le moment. Veuillez réessayer."
+                            AppLanguage.EN -> "VOLT backend unreachable (${ex.message ?: "network error"}). Please try again shortly."
+                        }
                     }
                 )
             }

@@ -138,9 +138,9 @@ fun VoltAssistantOverlay(
                                 Text(lang.tx("Hi! I'm VOLT.", "مرحباً! أنا VOLT.", "Salut ! Je suis VOLT."), color = colors.textPrimary, fontFamily = PathThemeTokens.displayFont, fontWeight = FontWeight.Bold, fontSize = 18.sp)
                                 Text(
                                     lang.tx(
-                                        "Attach PDF/TXT/DOCX/Images (up to 10 MB, 40k chars extracted), ask study questions via live Render or Firebase Spark AI, or say \"Add task: Review Math\".",
-                                        "أرفق ملفات PDF/TXT/DOCX/صور حتى 10 ميجا، أو قل \"أضف مهمة: مراجعة الرياضيات\".",
-                                        "Joignez vos notes ou dites \"Add task: ...\".",
+                                        "Ask me anything, get explanations or writing help, attach PDF/TXT/DOCX/image files, or ask me naturally to check or update PATH.",
+                                        "اسألني عن أي شيء، اطلب شروحات أو مساعدة في الكتابة، أرفق ملفات PDF/TXT/DOCX/صور، أو اطلب مني طبيعياً متابعة أو تعديل PATH.",
+                                        "Posez-moi n'importe quelle question, demandez des explications, joignez des fichiers ou demandez-moi naturellement de gérer PATH.",
                                     ),
                                     color = colors.textMuted,
                                     fontSize = 13.sp,
@@ -221,7 +221,7 @@ fun VoltAssistantOverlay(
                         value = draft,
                         onValueChange = { draft = it },
                         label = lang.tx("Message VOLT", "اكتب لـ VOLT", "Message à VOLT"),
-                        placeholder = lang.tx("Ask or say Add task: ...", "اسأل أو قل أضف مهمة: ...", "Demandez à VOLT..."),
+                        placeholder = lang.tx("Ask VOLT anything...", "اسأل VOLT أي شيء...", "Demandez n'importe quoi à VOLT..."),
                         testTag = "volt_input",
                     )
                 }

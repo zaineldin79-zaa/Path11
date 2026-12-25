@@ -159,7 +159,7 @@ object VoltActionCatalog {
  * target existing items accurately without exposing sensitive tokens or unrelated records.
  */
 object VoltContextBuilder {
-    private const val MAX_CONTEXT_JSON_CHARS = 7_200
+    internal const val MAX_CONTEXT_JSON_CHARS = 14_000
 
     fun buildContextJson(snapshot: PathAppSnapshot): String {
         val user = snapshot.currentUser
@@ -188,6 +188,9 @@ object VoltContextBuilder {
                 put("username", user?.username?.take(40).orEmpty())
                 put("pathPoints", user?.pathPoints ?: 0.0)
                 put("streakDays", user?.streakDays ?: 0)
+                if (!user?.goals.isNullOrEmpty()) {
+                    putJsonArray("goals") { user?.goals?.take(6)?.forEach { add(it.take(40)) } }
+                }
             }
             putJsonObject("progress") {
                 put("todayCompletionPercent", todayHist?.completionPercent ?: 0.0)
@@ -197,24 +200,92 @@ object VoltContextBuilder {
                 put("unreadNotifications", snapshot.notifications.count { !it.read })
                 put("backupCount", snapshot.backups.size)
                 put("pendingSyncCount", snapshot.pendingSyncCount)
+                putJsonArray("recentHistory") {
+                    snapshot.history.sortedByDescending { it.date }.take(7).forEach { h ->
+                        addJsonObject {
+                            put("date", h.date)
+                            put("done", h.requiredCompleted)
+                            put("total", h.requiredTotal)
+                            put("completionPct", h.completionPercent)
+                            put("focusMin", h.focusMinutes)
+                        }
+                    }
+                }
+            }
+            if (snapshot.achievements.isNotEmpty()) {
+                putJsonArray("achievements") {
+                    snapshot.achievements.sortedByDescending { it.unlocked }.take(10).forEach { a ->
+                        addJsonObject {
+                            put("title", a.title.take(50))
+                            put("unlocked", a.unlocked)
+                            if (!a.unlocked) {
+                                put("progress", a.progress)
+                                put("target", a.target)
+                            }
+                        }
+                    }
+                }
+            }
+            if (snapshot.notifications.isNotEmpty()) {
+                putJsonArray("recentNotifications") {
+                    snapshot.notifications.take(6).forEach { n ->
+                        addJsonObject {
+                            put("title", n.title.take(60))
+                            put("read", n.read)
+                        }
+                    }
+                }
             }
             if (role == UserRole.STUDENT) {
                 putJsonObject("pathLock") {
                     put("status", snapshot.pathLock.status.name)
+                    put("permissionStatus", snapshot.pathLock.permissionStatus.name)
                     put("scheduleEnabled", snapshot.pathLock.scheduleEnabled)
                     put("scheduleStart", snapshot.pathLock.scheduleStart)
                     put("scheduleEnd", snapshot.pathLock.scheduleEnd)
                     put("restrictedAppsCount", snapshot.pathLock.configs.count { it.value.enabled })
+                    putJsonArray("restrictedApps") {
+                        snapshot.pathLock.configs.values.filter { it.enabled }.take(10).forEach { cfg ->
+                            addJsonObject {
+                                put("appId", cfg.appId.take(40))
+                                put("mode", cfg.mode.name)
+                            }
+                        }
+                    }
+                }
+                val timer = snapshot.dailyPlannerTimer
+                putJsonObject("plannerTimer") {
+                    put("dayStarted", timer.dayStarted)
+                    put("running", timer.running)
+                    put("phase", timer.phase.name)
+                    put("remainingSeconds", timer.remainingSeconds)
+                    put("completedFocusSessions", timer.completedFocusSessions)
+                    put("totalFocusMinutes", timer.totalFocusSeconds / 60)
+                    timer.activeTaskId?.let { put("activeTaskId", it) }
                 }
                 putJsonArray("tasks") {
-                    snapshot.tasks.take(15).forEach { t ->
+                    snapshot.tasks.take(25).forEach { t ->
                         addJsonObject {
                             put("id", t.id)
                             put("title", t.title.take(80))
+                            if (t.subject.isNotBlank()) put("subject", t.subject.take(40))
                             put("date", t.scheduledDate)
+                            t.startTime?.let { put("startTime", it) }
                             put("done", t.completed)
+                            put("required", t.isRequired)
                             put("mins", t.durationMinutes)
-                            if (t.notes.isNotBlank()) put("notes", t.notes.take(80))
+                            if (t.focusedSeconds > 0) put("focusedMin", t.focusedSeconds / 60)
+                            if (t.notes.isNotBlank()) put("notes", t.notes.take(100))
+                        }
+                    }
+                }
+                putJsonArray("focusSessions") {
+                    snapshot.focusSessions.sortedByDescending { it.endedAt }.take(10).forEach { fs ->
+                        addJsonObject {
+                            put("subject", fs.subject.take(40))
+                            put("plannedMin", fs.plannedMinutes)
+                            put("completedMin", fs.completedMinutes)
+                            put("completed", fs.completed)
                         }
                     }
                 }
@@ -235,6 +306,7 @@ object VoltContextBuilder {
                             put("id", r.id)
                             put("subject", r.subject.take(40))
                             put("topic", r.topic.take(60))
+                            put("priority", r.priority)
                             put("done", r.completed)
                         }
                     }
@@ -250,6 +322,51 @@ object VoltContextBuilder {
                             put("code", c.inviteCode)
                             put("hwCount", c.homework.size)
                             put("examCount", c.exams.size)
+                            if (c.homework.isNotEmpty()) {
+                                putJsonArray("homework") {
+                                    c.homework.take(5).forEach { hw ->
+                                        addJsonObject {
+                                            put("id", hw.id)
+                                            put("title", hw.title.take(60))
+                                            put("dueDate", hw.dueDate)
+                                            put("totalMarks", hw.totalMarks)
+                                            if (role == UserRole.STUDENT) {
+                                                put("submitted", hw.mySubmitted)
+                                                hw.myMarksEarned?.let { put("score", it) }
+                                            } else {
+                                                put("submittedCount", hw.submittedCount)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (c.exams.isNotEmpty()) {
+                                putJsonArray("exams") {
+                                    c.exams.take(4).forEach { ex ->
+                                        addJsonObject {
+                                            put("id", ex.id)
+                                            put("title", ex.title.take(60))
+                                            put("dueDate", ex.dueDate)
+                                            put("mins", ex.durationMinutes)
+                                            put("totalMarks", ex.totalMarks)
+                                            if (role == UserRole.STUDENT) {
+                                                put("submitted", ex.submitted)
+                                                ex.marksEarned?.let { put("score", it) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (c.messages.isNotEmpty()) {
+                                putJsonArray("recentMessages") {
+                                    c.messages.takeLast(3).forEach { msg ->
+                                        addJsonObject {
+                                            put("sender", msg.senderName.take(30))
+                                            put("text", msg.text.take(80))
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -259,6 +376,8 @@ object VoltContextBuilder {
                             put("userId", f.userId)
                             put("username", f.username.take(40))
                             put("status", f.status)
+                            put("points", f.points)
+                            put("streak", f.streakDays)
                         }
                     }
                 }
@@ -268,6 +387,7 @@ object VoltContextBuilder {
                             put("id", g.id)
                             put("name", g.name.take(50))
                             put("code", g.inviteCode)
+                            put("members", g.memberNames.size)
                         }
                     }
                 }
@@ -278,6 +398,8 @@ object VoltContextBuilder {
                             put("title", ch.title.take(50))
                             put("format", ch.format)
                             put("days", ch.durationDays)
+                            put("active", ch.isActive)
+                            put("participants", ch.participants.size)
                         }
                     }
                 }
@@ -290,7 +412,21 @@ object VoltContextBuilder {
                             put("title", a.title.take(60))
                             put("subject", a.subject.take(40))
                             put("type", a.type.name)
-                            put("submissions", a.submissions.size)
+                            put("totalMarks", a.totalMarks)
+                            put("dueDate", a.dueDate)
+                            put("submissionsCount", a.submissions.size)
+                            if (a.submissions.isNotEmpty()) {
+                                putJsonArray("submissions") {
+                                    a.submissions.take(8).forEach { sub ->
+                                        addJsonObject {
+                                            put("id", sub.id)
+                                            put("student", sub.studentName.take(40))
+                                            put("status", sub.status.name)
+                                            sub.finalTotalMarks?.let { put("finalMarks", it) }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -303,10 +439,23 @@ object VoltContextBuilder {
                             put("linkId", l.id)
                             put("studentId", l.studentId)
                             put("name", l.studentName.take(60))
+                            put("status", l.status)
                             put("points", l.pathPoints)
                             put("streak", l.streakDays)
                             put("avgScore", l.avgScorePercent)
                             put("weeklyFocusMin", l.weeklyFocusMinutes)
+                            if (l.releasedAssignments.isNotEmpty()) {
+                                putJsonArray("releasedAssignments") {
+                                    l.releasedAssignments.take(6).forEach { ra ->
+                                        addJsonObject {
+                                            put("assignmentId", ra.assignmentId)
+                                            put("status", ra.status.name)
+                                            ra.finalTotalMarks?.let { put("marks", it) }
+                                            put("totalMarks", ra.totalMarks)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
