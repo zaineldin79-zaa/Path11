@@ -166,6 +166,8 @@ class DailyPlannerTimerCheckpointStore(
         val snapIsBreak = snapTimer.phase != DailyTimerPhase.FOCUS
         if (cpIsBreak && !snapIsBreak) return cpTimer
         if (snapIsBreak && !cpIsBreak) return snapTimer
+        if (cpTimer.totalElapsedDaySeconds > snapTimer.totalElapsedDaySeconds) return cpTimer
+        if (snapTimer.totalElapsedDaySeconds > cpTimer.totalElapsedDaySeconds) return snapTimer
         if (cpTimer.phase == snapTimer.phase && cpTimer.remainingSeconds < snapTimer.remainingSeconds) return cpTimer
         return snapTimer
     }

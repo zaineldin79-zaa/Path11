@@ -3,26 +3,26 @@ package com.path.app.data.android
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
-import android.graphics.PixelFormat
-import android.net.Uri
-import android.view.Gravity
-import android.view.WindowManager
+import android.os.Build
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
-import com.path.app.MainActivity
+import android.view.accessibility.AccessibilityWindowInfo
 import com.path.app.PathApplication
 import com.path.app.domain.model.LockSessionStatus
+import com.path.app.domain.pathlock.EnforcementAction
+import com.path.app.domain.pathlock.InAppReturnStep
 import com.path.app.domain.pathlock.LockDecision
-import com.path.app.domain.pathlock.MessagingNavigationStrategy
+import com.path.app.domain.pathlock.NavigationClickContext
 import com.path.app.domain.pathlock.PathLockContentClassifier
-import com.path.app.domain.pathlock.PathLockMessagingNavigator
+import com.path.app.domain.pathlock.PathLockEnforcementController
+import com.path.app.domain.pathlock.PathLockHomeNavigator
 import com.path.app.domain.pathlock.ScreenClassificationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -31,45 +31,61 @@ import kotlinx.coroutines.launch
 /**
  * Selective distraction-content blocking AccessibilityService for PATH LOCK.
  *
+ * Enforcement behaviour:
+ * - When restricted short-form video content is confidently detected across Instagram Reels,
+ *   TikTok For You / Following / restricted vertical video viewers, YouTube Shorts,
+ *   Facebook Reels, or Snapchat Spotlight (from ANY entry point: tabs, Search, profiles,
+ *   recommendations, or shared public links), keeps the social app OPEN and navigates the
+ *   user in-app to that app's own Home / safe non-restricted feed via [PathLockHomeNavigator].
+ * - Never calls GLOBAL_ACTION_HOME and never exits the social app to the Android launcher.
+ * - Never displays an overlay, dialog, banner, image, buttons, or warning message.
+ * - Never navigates to PATH or attempts to redirect to messages.
+ * - Keeps PATH LOCK ACTIVE and keeps monitoring connected after returning to the app's Home feed.
+ * - Uses [PathLockEnforcementController] + destination verification to prevent event loops
+ *   while re-enforcing cleanly whenever the user opens restricted content again.
+ *
  * Privacy & Play-policy guarantees:
  * - Event delivery is restricted in XML config to supported social media packages only.
  * - Inspects ONLY structural identifiers in memory (activity/window class name, view resource IDs,
- *   selected tab labels, and short non-editable UI navigation labels <= 40 chars).
+ *   selected tab labels, and short non-editable UI navigation labels <= 48 chars).
  * - NEVER reads EditText / password / private message body content, sender names, or chat history.
  * - NEVER stores, logs, or transmits accessibility node content off-device.
- * - Uses TYPE_ACCESSIBILITY_OVERLAY (does NOT require SYSTEM_ALERT_WINDOW).
  */
 class PathLockAccessibilityService : AccessibilityService() {
 
-    private var windowManager: WindowManager? = null
-    private var overlayView: PathLockOverlayView? = null
-    private var overlayShown: Boolean = false
     private var serviceScope: CoroutineScope? = null
     private var snapshotObserverJob: Job? = null
 
-    private var lastWindowPackage: String = ""
+    private val enforcementController = PathLockEnforcementController()
     private var lastWindowClassByPackage = mutableMapOf<String, String>()
-    private var lastBlockedPackage: String = ""
-    private var lastMessagingPackage: String = ""
-    private var lastMessagingAtMs: Long = 0L
     private var lastEventHandledAtMs: Long = 0L
-    private var pendingNavVerifyJob: Job? = null
+
+    // Bounded in-app return verification state (zero loops, zero launcher exits).
+    private var activeReturnPackage: String? = null
+    private var pendingHomeVerification: Boolean = false
+    private var returnStartedAtMs: Long = 0L
+    private var lastReturnStepAtMs: Long = 0L
+    private var returnAttempts: Int = 0
+    private var backAttempts: Int = 0
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        windowManager = getSystemService(WINDOW_SERVICE) as? WindowManager
         // Reinforce strict package scoping programmatically.
         serviceInfo = (serviceInfo ?: AccessibilityServiceInfo()).apply {
             packageNames = PathLockContentClassifier.ALL_SUPPORTED_PACKAGES.toTypedArray()
             eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
                 AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED or
                 AccessibilityEvent.TYPE_VIEW_SELECTED or
+                AccessibilityEvent.TYPE_VIEW_CLICKED or
                 AccessibilityEvent.TYPE_VIEW_SCROLLED
             feedbackType = AccessibilityServiceInfo.FEEDBACK_GENERIC
-            flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+            flags = AccessibilityServiceInfo.DEFAULT or
+                AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
                 AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
-            notificationTimeout = 200L
+            notificationTimeout = 100L
         }
+        enforcementController.reset()
         _isConnected.value = true
 
         serviceScope?.cancel()
@@ -79,8 +95,12 @@ class PathLockAccessibilityService : AccessibilityService() {
         if (app != null) {
             snapshotObserverJob = scope.launch {
                 app.repository.snapshot.collect { snap ->
-                    if (snap.pathLock.status != LockSessionStatus.ACTIVE) {
-                        hideOverlay()
+                    if (
+                        snap.pathLock.status != LockSessionStatus.ACTIVE &&
+                        !PathLockRuntimeStore.isLockActive(applicationContext)
+                    ) {
+                        enforcementController.reset()
+                        lastWindowClassByPackage.clear()
                     }
                 }
             }
@@ -94,25 +114,29 @@ class PathLockAccessibilityService : AccessibilityService() {
 
         // Always verify lock status from synchronous runtime store first (works post process-death).
         if (!isLockCurrentlyActive()) {
-            hideOverlay()
+            enforcementController.reset()
             return
         }
 
         // Ignore events outside our supported platforms immediately (belt-and-suspenders safety).
         if (pkg !in PathLockContentClassifier.ALL_SUPPORTED_PACKAGES) {
-            hideOverlay()
+            enforcementController.reset()
             return
         }
 
-        val now = System.currentTimeMillis()
-        val isWindowChange = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
-        val isSelectionChange = event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED
-        // Never throttle window transitions or bottom-tab selections (prevents missed return from upload -> Reels/Shorts).
-        if (!isWindowChange && !isSelectionChange && (now - lastEventHandledAtMs) < EVENT_THROTTLE_MS) {
+        val wallNow = System.currentTimeMillis()
+        val monotonicNow = SystemClock.elapsedRealtime()
+        val eventType = event.eventType
+        val isWindowChange = eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+        val isSelectionChange = eventType == AccessibilityEvent.TYPE_VIEW_SELECTED
+        val isClickEvent = eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+        // Never throttle window transitions, tab selections, or tab clicks.
+        if (!isWindowChange && !isSelectionChange && !isClickEvent && (monotonicNow - lastEventHandledAtMs) < EVENT_THROTTLE_MS) {
             return
         }
-        lastEventHandledAtMs = now
-        _lastMonitoredEventAtMs.value = now
+        lastEventHandledAtMs = monotonicNow
+        _lastMonitoredEventAtMs.value = wallNow
+        _lastEventTypeSummary.value = eventTypeName(eventType)
 
         val eventClass = event.className?.toString().orEmpty()
         val isRealWindowClass = isWindowChange &&
@@ -122,55 +146,150 @@ class PathLockAccessibilityService : AccessibilityService() {
         if (isRealWindowClass) {
             lastWindowClassByPackage[pkg] = eventClass
         }
-        lastWindowPackage = pkg
 
-        // Build privacy-safe structural snapshot from the CURRENT active window.
         val cachedClass = lastWindowClassByPackage[pkg].orEmpty()
         val isFreshWindowClass = isRealWindowClass
+
+        // Build privacy-safe structural snapshot from the CURRENT active app window + event source.
         val rawCtx = buildPrivacySafeContext(
             packageName = pkg,
             className = if (isFreshWindowClass) eventClass else cachedClass,
             isClassFromCurrentEvent = isFreshWindowClass,
+            event = event,
         )
 
-        // Clear any stale upload/camera/picker cached class as soon as the current window
-        // no longer contains strong upload UI IDs (e.g., user returned from gallery/upload flow).
-        if (
-            !isFreshWindowClass &&
-            PathLockContentClassifier.isUploadOrPickerClassName(cachedClass) &&
-            !PathLockContentClassifier.hasStrongUploadViewIds(rawCtx.viewIds)
-        ) {
-            lastWindowClassByPackage.remove(pkg)
-        }
-
-        val ctx = if (!isFreshWindowClass && PathLockContentClassifier.isUploadOrPickerClassName(cachedClass)) {
-            rawCtx.copy(className = "", isClassFromCurrentEvent = false)
+        // Clear any stale upload/camera/picker OR DM/chat cached class as soon as the current window
+        // no longer contains matching strong UI IDs (e.g., returned from DM/gallery/upload to Reels/Shorts).
+        val ctx = if (rawCtx != null) {
+            val cachedIsUpload = PathLockContentClassifier.isUploadOrPickerClassName(cachedClass)
+            val cachedIsDm = PathLockContentClassifier.isCommunicationClassName(cachedClass)
+            if (!isFreshWindowClass) {
+                val staleUpload = cachedIsUpload && !PathLockContentClassifier.hasStrongUploadViewIds(rawCtx.viewIds)
+                val staleDm = cachedIsDm && !PathLockContentClassifier.hasStrongCommunicationViewIds(rawCtx.viewIds)
+                if (staleUpload || staleDm) {
+                    lastWindowClassByPackage.remove(pkg)
+                }
+            }
+            if (!isFreshWindowClass && (cachedIsUpload || cachedIsDm)) {
+                rawCtx.copy(className = "", isClassFromCurrentEvent = false)
+            } else {
+                rawCtx
+            }
         } else {
-            rawCtx
+            null
         }
 
-        val result = PathLockContentClassifier.classify(ctx)
+        // Fast-path: on active button/tab taps (TYPE_VIEW_CLICKED), immediately check whether the
+        // user tapped a safe Search/Explore control OR a restricted short-form video destination
+        // BEFORE waiting for video feeds to load.
+        val clickCtx = if (isClickEvent) {
+            buildPrivacySafeClickContext(packageName = pkg, event = event)
+        } else {
+            null
+        }
+        if (clickCtx != null && PathLockContentClassifier.isSafeSearchNavigationClick(clickCtx)) {
+            _lastDecisionSummary.value = "${PathLockContentClassifier.findPlatform(pkg)?.name ?: pkg}: ALLOW_SEARCH_CLICK"
+            return
+        }
+        val clickResult = if (clickCtx != null) {
+            PathLockContentClassifier.classifyNavigationClick(
+                click = clickCtx,
+                currentScreen = ctx ?: ScreenClassificationContext(packageName = pkg),
+            )
+        } else {
+            null
+        }
+
+        // If window root is temporarily unavailable and click-intent did not fire, keep guard untouched.
+        if (clickResult == null && ctx == null) {
+            return
+        }
+
+        val result = clickResult ?: PathLockContentClassifier.classify(ctx!!)
         _lastDecisionSummary.value = "${result.platformName ?: pkg}: ${result.decision.name}"
 
-        if (result.decision == LockDecision.ALLOW_COMMUNICATION) {
-            lastMessagingPackage = pkg
-            lastMessagingAtMs = now
+        // Verify or advance any in-progress return to the app's own Home feed first.
+        if (pendingHomeVerification && activeReturnPackage == pkg && ctx != null) {
+            if (PathLockHomeNavigator.isVerifiedSafeHomeDestination(ctx, result)) {
+                _lastDestinationVerified.value = true
+                _lastReturnStepSummary.value = "VERIFIED_HOME"
+                clearPendingReturn()
+                enforcementController.reset()
+                return
+            }
+            // Never yank the user out of private messages or upload/camera flows.
+            if (result.decision == LockDecision.ALLOW_COMMUNICATION || result.decision == LockDecision.ALLOW_UPLOAD) {
+                clearPendingReturn()
+                enforcementController.reset()
+                return
+            }
+            val elapsedSinceStart = monotonicNow - returnStartedAtMs
+            val elapsedSinceStep = monotonicNow - lastReturnStepAtMs
+            val spec = PathLockHomeNavigator.specFor(pkg)
+            if (
+                elapsedSinceStart >= PathLockHomeNavigator.RETURN_VERIFICATION_TIMEOUT_MS ||
+                returnAttempts >= PathLockHomeNavigator.MAX_RETURN_ATTEMPTS
+            ) {
+                clearPendingReturn()
+            } else if (
+                result.decision == LockDecision.ALLOW_UNKNOWN_SAFE &&
+                spec?.preferHomeTabAfterPop == true &&
+                elapsedSinceStep >= PathLockHomeNavigator.RETURN_STEP_RETRY_MS
+            ) {
+                // We just popped out of a full-screen Search/Profile viewer onto an intermediate
+                // screen — if the app's Home tab is now visible, click it to complete return to Home.
+                val clickedHome = tryClickInAppHomeTab(pkg)
+                if (clickedHome) {
+                    returnAttempts++
+                    lastReturnStepAtMs = monotonicNow
+                    _lastReturnStepSummary.value = InAppReturnStep.CLICK_HOME_TAB.name
+                    _lastActionSucceeded.value = true
+                    return
+                } else {
+                    clearPendingReturn()
+                }
+            } else if (
+                result.decision == LockDecision.BLOCK_DISTRACTION &&
+                elapsedSinceStep >= PathLockHomeNavigator.RETURN_STEP_RETRY_MS
+            ) {
+                val stepped = executeInAppReturn(pkg, ctx.className, monotonicNow)
+                if (stepped) {
+                    _lastBlockedSummary.value = "${result.platformName ?: pkg} (${result.category ?: "feed"})"
+                }
+                return
+            }
+        } else if (pendingHomeVerification && activeReturnPackage != pkg) {
+            clearPendingReturn()
         }
 
-        if (result.decision == LockDecision.BLOCK_DISTRACTION) {
-            lastBlockedPackage = pkg
-            _lastBlockedSummary.value = "${result.platformName ?: pkg} (${result.category ?: "feed"})"
-            showOverlay(result.platformName, result.category)
-        } else {
-            pendingNavVerifyJob?.cancel()
-            pendingNavVerifyJob = null
-            overlayView?.showNavigationNotice(null)
-            hideOverlay()
+        val enforcement = enforcementController.evaluate(
+            lockActive = true,
+            packageName = pkg,
+            classification = result,
+            nowMs = monotonicNow,
+        )
+        if (enforcement.action == EnforcementAction.RETURN_TO_APP_HOME) {
+            activeReturnPackage = pkg
+            pendingHomeVerification = true
+            returnStartedAtMs = monotonicNow
+            returnAttempts = 0
+            backAttempts = 0
+            _lastDestinationVerified.value = false
+
+            val currentClass = ctx?.className ?: cachedClass
+            val stepped = executeInAppReturn(pkg, currentClass, monotonicNow)
+            if (stepped) {
+                _lastBlockedSummary.value = "${result.platformName ?: pkg} (${result.category ?: "feed"})"
+            } else {
+                // Keep retrying cleanly on the next event if no in-app control was clickable yet.
+                enforcementController.clearGuardIfMatches(enforcement.guardKey)
+            }
         }
     }
 
     override fun onInterrupt() {
-        hideOverlay()
+        clearPendingReturn()
+        enforcementController.reset()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -183,10 +302,19 @@ class PathLockAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun clearPendingReturn() {
+        activeReturnPackage = null
+        pendingHomeVerification = false
+        returnStartedAtMs = 0L
+        lastReturnStepAtMs = 0L
+        returnAttempts = 0
+        backAttempts = 0
+    }
+
     private fun teardown() {
-        pendingNavVerifyJob?.cancel()
-        pendingNavVerifyJob = null
-        hideOverlay()
+        clearPendingReturn()
+        enforcementController.reset()
+        lastWindowClassByPackage.clear()
         snapshotObserverJob?.cancel()
         snapshotObserverJob = null
         serviceScope?.cancel()
@@ -200,37 +328,88 @@ class PathLockAccessibilityService : AccessibilityService() {
         return app?.repository?.snapshot?.value?.pathLock?.status == LockSessionStatus.ACTIVE
     }
 
+    private data class TraversalItem(
+        val node: AccessibilityNodeInfo,
+        val depth: Int,
+        val inheritedSelected: Boolean,
+        val selectedDepth: Int,
+        val ownsNode: Boolean,
+    )
+
+    private fun findActiveWindowRoot(packageName: String): AccessibilityNodeInfo? {
+        val activeRoot = runCatching { rootInActiveWindow }.getOrNull()
+        if (activeRoot != null) {
+            val rootPkg = activeRoot.packageName?.toString()
+            if (rootPkg == null || rootPkg == packageName) {
+                return activeRoot
+            }
+            @Suppress("DEPRECATION")
+            runCatching { activeRoot.recycle() }
+        }
+
+        val allWindows = runCatching { windows }.getOrNull() ?: return null
+        var fallbackRoot: AccessibilityNodeInfo? = null
+        for (window in allWindows) {
+            if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = runCatching { window.root }.getOrNull() ?: continue
+            val rootPkg = root.packageName?.toString()
+            if (rootPkg != packageName) {
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+                continue
+            }
+            if (window.isActive || window.isFocused) {
+                if (fallbackRoot != null) {
+                    @Suppress("DEPRECATION")
+                    runCatching { fallbackRoot.recycle() }
+                }
+                return root
+            }
+            if (fallbackRoot == null) {
+                fallbackRoot = root
+            } else {
+                @Suppress("DEPRECATION")
+                runCatching { root.recycle() }
+            }
+        }
+        return fallbackRoot
+    }
+
     /**
-     * Collects minimal structural UI tokens in memory only.
+     * Collects minimal structural UI tokens in memory only via breadth-first traversal so
+     * top/bottom navigation tabs AND deep video viewer containers are both inspected.
+     * Propagates `isSelected` down within a single tab subtree so parent-selected nav tabs
+     * expose their label in [ScreenClassificationContext.selectedLabels].
      * Explicitly skips editable fields, password fields, and long text nodes so private
      * message content is never inspected.
      */
     private fun buildPrivacySafeContext(
         packageName: String,
         className: String,
-        isClassFromCurrentEvent: Boolean = true,
-    ): ScreenClassificationContext {
-        val root = runCatching { rootInActiveWindow }.getOrNull()
-            ?: return ScreenClassificationContext(
-                packageName = packageName,
-                className = className,
-                isClassFromCurrentEvent = isClassFromCurrentEvent,
-            )
+        isClassFromCurrentEvent: Boolean,
+        event: AccessibilityEvent,
+    ): ScreenClassificationContext? {
+        val root = findActiveWindowRoot(packageName)
+        val eventSource = runCatching { event.source }.getOrNull()
+        if (root == null && eventSource == null) {
+            return null
+        }
 
         val viewIds = mutableSetOf<String>()
         val selectedLabels = mutableSetOf<String>()
         val structuralLabels = mutableSetOf<String>()
         var isEditableFocused = false
 
-        var visited = 0
-        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || depth > MAX_TRAVERSAL_DEPTH || visited >= MAX_TRAVERSAL_NODES) return
-            visited++
+        fun isNodeMarkedSelected(node: AccessibilityNodeInfo): Boolean {
+            if (node.isSelected) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val stateDesc = node.stateDescription?.toString()
+                if (PathLockContentClassifier.isSelectedStateDescription(stateDesc)) return true
+            }
+            return false
+        }
 
-            val nodePkg = node.packageName?.toString()
-            if (nodePkg != null && nodePkg != packageName) return
-
-            // Record resource ID suffix (pure structural identifier — never user content).
+        fun inspectSingleNode(node: AccessibilityNodeInfo, effectiveSelected: Boolean) {
             val resId = node.viewIdResourceName
             if (!resId.isNullOrEmpty()) {
                 val suffix = resId.substringAfter(":id/", resId)
@@ -242,57 +421,148 @@ class PathLockAccessibilityService : AccessibilityService() {
                 isEditableFocused = true
             }
 
-            // Never inspect text from editable or password inputs.
+            val nodeClass = node.className?.toString().orEmpty()
             val skipText = node.isEditable || node.isPassword ||
-                node.className?.toString()?.contains("EditText", ignoreCase = true) == true
+                nodeClass.contains("EditText", ignoreCase = true)
+            if (skipText) return
 
-            if (!skipText) {
-                val desc = node.contentDescription?.toString()?.trim().orEmpty()
-                val rawText = node.text?.toString()?.trim().orEmpty()
-                val shortDesc = if (desc.length in 1..MAX_STRUCTURAL_LABEL_LEN) desc else ""
-                val shortText = if (rawText.length in 1..MAX_STRUCTURAL_LABEL_LEN) rawText else ""
+            val desc = node.contentDescription?.toString()?.trim().orEmpty()
+            val rawText = node.text?.toString()?.trim().orEmpty()
+            val shortDesc = if (desc.length in 1..MAX_STRUCTURAL_LABEL_LEN) desc else ""
+            val shortText = if (rawText.length in 1..MAX_STRUCTURAL_LABEL_LEN) rawText else ""
 
-                if (node.isSelected) {
-                    if (shortDesc.isNotEmpty()) selectedLabels.add(shortDesc)
-                    if (shortText.isNotEmpty()) selectedLabels.add(shortText)
-                }
-
-                // Only collect short navigation/toolbar/button tokens; skip paragraphs/messages.
-                val nodeClass = node.className?.toString().orEmpty()
-                val isStructuralNode = node.isClickable ||
-                    node.isSelected ||
-                    nodeClass.contains("Tab", ignoreCase = true) ||
-                    nodeClass.contains("Button", ignoreCase = true) ||
-                    nodeClass.contains("ActionBar", ignoreCase = true) ||
-                    nodeClass.contains("Toolbar", ignoreCase = true) ||
-                    nodeClass.contains("TextView", ignoreCase = true)
-
-                if (isStructuralNode) {
-                    if (shortDesc.isNotEmpty() && !shortDesc.contains('\n')) structuralLabels.add(shortDesc)
-                    if (shortText.isNotEmpty() && !shortText.contains('\n') && shortText.length <= 28) {
-                        structuralLabels.add(shortText)
-                    }
-                }
+            if (effectiveSelected) {
+                if (shortDesc.isNotEmpty() && !shortDesc.contains('\n')) selectedLabels.add(shortDesc)
+                if (shortText.isNotEmpty() && !shortText.contains('\n')) selectedLabels.add(shortText)
             }
 
-            val count = node.childCount
-            for (i in 0 until count) {
-                if (visited >= MAX_TRAVERSAL_NODES) break
-                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                try {
-                    walk(child, depth + 1)
-                } finally {
-                    @Suppress("DEPRECATION")
-                    runCatching { child.recycle() }
+            // Only collect short navigation/toolbar/button tokens; skip paragraphs/messages.
+            val isStructuralNode = node.isClickable ||
+                effectiveSelected ||
+                nodeClass.contains("Tab", ignoreCase = true) ||
+                nodeClass.contains("Button", ignoreCase = true) ||
+                nodeClass.contains("ActionBar", ignoreCase = true) ||
+                nodeClass.contains("Toolbar", ignoreCase = true) ||
+                nodeClass.contains("TextView", ignoreCase = true) ||
+                nodeClass.contains("ImageView", ignoreCase = true)
+
+            if (isStructuralNode) {
+                if (shortDesc.isNotEmpty() && !shortDesc.contains('\n')) structuralLabels.add(shortDesc)
+                if (shortText.isNotEmpty() && !shortText.contains('\n') && shortText.length <= MAX_VISIBLE_TEXT_LEN) {
+                    structuralLabels.add(shortText)
                 }
             }
         }
 
+        // Capture event metadata for immediate tab selection changes before full window relayout.
+        if (event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED) {
+            val evClass = event.className?.toString().orEmpty()
+            if (!evClass.contains("EditText", ignoreCase = true)) {
+                val evDesc = event.contentDescription?.toString()?.trim().orEmpty()
+                if (evDesc.length in 1..MAX_STRUCTURAL_LABEL_LEN && !evDesc.contains('\n')) {
+                    selectedLabels.add(evDesc)
+                }
+                for (t in event.text) {
+                    val s = t?.toString()?.trim().orEmpty()
+                    if (s.length in 1..MAX_STRUCTURAL_LABEL_LEN && !s.contains('\n')) {
+                        selectedLabels.add(s)
+                    }
+                }
+            }
+        }
+
+        val queue = ArrayDeque<TraversalItem>()
+        if (root != null) {
+            queue.addLast(
+                TraversalItem(
+                    node = root,
+                    depth = 0,
+                    inheritedSelected = false,
+                    selectedDepth = 0,
+                    ownsNode = true,
+                ),
+            )
+        }
+        if (eventSource != null) {
+            val srcPkg = eventSource.packageName?.toString()
+            if (srcPkg == null || srcPkg == packageName) {
+                val srcSelected = isNodeMarkedSelected(eventSource) ||
+                    (
+                        event.eventType == AccessibilityEvent.TYPE_VIEW_SELECTED &&
+                            !eventSource.isScrollable &&
+                            eventSource.childCount <= 3
+                        )
+                queue.addFirst(
+                    TraversalItem(
+                        node = eventSource,
+                        depth = 0,
+                        inheritedSelected = srcSelected,
+                        selectedDepth = 0,
+                        ownsNode = true,
+                    ),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                runCatching { eventSource.recycle() }
+            }
+        }
+
+        var visited = 0
         try {
-            walk(root, 0)
+            while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+                val item = queue.removeFirst()
+                val node = item.node
+                try {
+                    visited++
+                    val nodePkg = node.packageName?.toString()
+                    if (nodePkg != null && nodePkg != packageName) continue
+                    // Skip hidden/offscreen cached subtrees (e.g., inactive Reels/Shorts tabs)
+                    // so invisible nodes never trigger false positives on Search/Explore/Home.
+                    if (item.depth > 0 && !node.isVisibleToUser) continue
+
+                    val selfSelected = isNodeMarkedSelected(node)
+                    val effectiveSelected = selfSelected || item.inheritedSelected
+                    val nextSelectedDepth = if (selfSelected) 1 else item.selectedDepth + 1
+                    inspectSingleNode(node, effectiveSelected)
+
+                    if (item.depth < MAX_TRAVERSAL_DEPTH && visited + queue.size < MAX_TRAVERSAL_NODES) {
+                        // Only propagate selection down a compact tab/button subtree (<= 3 levels from the
+                        // selected node itself) so a selected root container never marks an entire feed selected.
+                        val childCount = node.childCount
+                        val propagateSelected = effectiveSelected &&
+                            !node.isScrollable &&
+                            childCount <= MAX_SELECTED_SUBTREE_CHILDREN &&
+                            (selfSelected || item.selectedDepth < MAX_SELECTED_PROPAGATION_DEPTH)
+
+                        for (i in 0 until childCount) {
+                            if (visited + queue.size >= MAX_TRAVERSAL_NODES) break
+                            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                            queue.addLast(
+                                TraversalItem(
+                                    node = child,
+                                    depth = item.depth + 1,
+                                    inheritedSelected = propagateSelected,
+                                    selectedDepth = if (propagateSelected) nextSelectedDepth else 0,
+                                    ownsNode = true,
+                                ),
+                            )
+                        }
+                    }
+                } finally {
+                    if (item.ownsNode) {
+                        @Suppress("DEPRECATION")
+                        runCatching { node.recycle() }
+                    }
+                }
+            }
         } finally {
-            @Suppress("DEPRECATION")
-            runCatching { root.recycle() }
+            while (queue.isNotEmpty()) {
+                val leftover = queue.removeFirst()
+                if (leftover.ownsNode) {
+                    @Suppress("DEPRECATION")
+                    runCatching { leftover.node.recycle() }
+                }
+            }
         }
 
         return ScreenClassificationContext(
@@ -306,238 +576,346 @@ class PathLockAccessibilityService : AccessibilityService() {
         )
     }
 
-    private fun showOverlay(platformName: String?, category: String?) {
-        val wm = windowManager ?: return
-        val view = overlayView ?: PathLockOverlayView(
-            context = this,
-            onBackToPath = {
-                pendingNavVerifyJob?.cancel()
-                pendingNavVerifyJob = null
-                hideOverlay()
-                val launch = Intent(this, MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-                }
-                runCatching { startActivity(launch) }
-            },
-            onGoBack = {
-                handleGoBackToMessages()
-            },
-            onLeaveApp = {
-                pendingNavVerifyJob?.cancel()
-                pendingNavVerifyJob = null
-                hideOverlay()
-                performGlobalAction(GLOBAL_ACTION_HOME)
-            },
-        ).also { overlayView = it }
-
-        view.updateReason(platformName, category)
-
-        if (!overlayShown) {
-            val params = WindowManager.LayoutParams(
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                PixelFormat.OPAQUE,
-            ).apply {
-                gravity = Gravity.CENTER
-            }
-            val added = runCatching {
-                wm.addView(view, params)
-                true
-            }.getOrDefault(false)
-            overlayShown = added
-        }
-    }
-
     /**
-     * Handles "Go Back" by returning the user to the messaging area of the SAME social app.
-     * - Never opens PATH.
-     * - Never exits/closes the social app.
-     * - Never simply dismisses the overlay to expose a blocked public feed.
+     * Extracts ONLY structural view ID suffixes and short non-editable UI labels from a
+     * `TYPE_VIEW_CLICKED` event (event text/desc, clicked node, compact child subtree, and up to
+     * 2 compact non-scrollable ancestors when the clicked child holds no ID/label of its own).
+     * Never reads EditText / password / scrollable list / message body content.
      */
-    private fun handleGoBackToMessages() {
-        val pkg = lastBlockedPackage.ifBlank { lastWindowPackage }
-        val messagingNode = findInAppMessagingNode(pkg)
-        val hasVisibleControl = messagingNode != null
-        @Suppress("DEPRECATION")
-        runCatching { messagingNode?.recycle() }
+    private fun buildPrivacySafeClickContext(
+        packageName: String,
+        event: AccessibilityEvent,
+    ): NavigationClickContext {
+        val viewIds = mutableSetOf<String>()
+        val labels = mutableSetOf<String>()
 
-        val deepLinkUri = PathLockMessagingNavigator.verifiedDeepLinkFor(pkg)
-        val canResolveDeepLink = if (deepLinkUri != null) {
-            val probe = Intent(Intent.ACTION_VIEW, Uri.parse(deepLinkUri)).setPackage(pkg)
-            runCatching { probe.resolveActivity(packageManager)?.packageName == pkg }.getOrDefault(false)
-        } else {
-            false
+        fun recordShortLabel(raw: CharSequence?) {
+            val value = raw?.toString()?.trim().orEmpty()
+            if (value.length in 1..MAX_STRUCTURAL_LABEL_LEN && !value.contains('\n')) {
+                labels.add(value)
+            }
         }
-        val recentlyInSameAppMessaging = pkg.isNotEmpty() &&
-            lastMessagingPackage == pkg &&
-            (System.currentTimeMillis() - lastMessagingAtMs) <= RECENT_MESSAGING_WINDOW_MS
 
-        val plan = PathLockMessagingNavigator.planNavigation(
-            blockedPackage = pkg,
-            hasVisibleInAppMessagingControl = hasVisibleControl,
-            canResolveVerifiedDeepLink = canResolveDeepLink,
-            recentlyInSameAppMessaging = recentlyInSameAppMessaging,
+        fun recordNodeTokens(node: AccessibilityNodeInfo) {
+            val nodePkg = node.packageName?.toString()
+            if (nodePkg != null && nodePkg != packageName) return
+
+            val resId = node.viewIdResourceName
+            if (!resId.isNullOrEmpty()) {
+                val suffix = resId.substringAfter(":id/", resId)
+                if (suffix.length <= 64) viewIds.add(suffix)
+            }
+
+            val nodeClass = node.className?.toString().orEmpty()
+            val skipText = node.isEditable || node.isPassword ||
+                nodeClass.contains("EditText", ignoreCase = true)
+            if (skipText) return
+
+            recordShortLabel(node.contentDescription)
+            recordShortLabel(node.text)
+        }
+
+        val eventClass = event.className?.toString().orEmpty()
+        if (!eventClass.contains("EditText", ignoreCase = true)) {
+            recordShortLabel(event.contentDescription)
+            for (item in event.text) {
+                recordShortLabel(item)
+            }
+        }
+
+        val source = runCatching { event.source }.getOrNull() ?: return NavigationClickContext(
+            packageName = packageName,
+            clickedViewIds = viewIds,
+            clickedLabels = labels,
         )
 
-        when (plan.strategy) {
-            MessagingNavigationStrategy.CLICK_IN_APP_MESSAGES_CONTROL -> {
-                val target = findInAppMessagingNode(pkg)
-                val clicked = if (target != null) {
+        try {
+            val srcPkg = source.packageName?.toString()
+            if (srcPkg == null || srcPkg == packageName) {
+                recordNodeTokens(source)
+
+                // Walk a compact non-scrollable child subtree (depth <= 2, childCount <= 6) so
+                // container tab clicks (e.g., FrameLayout wrapping ImageView/TextView) expose their label.
+                if (!source.isScrollable && source.childCount <= MAX_SELECTED_SUBTREE_CHILDREN) {
+                    val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+                    for (i in 0 until source.childCount) {
+                        val child = runCatching { source.getChild(i) }.getOrNull() ?: continue
+                        queue.addLast(child to 1)
+                    }
                     try {
-                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        while (queue.isNotEmpty()) {
+                            val (node, depth) = queue.removeFirst()
+                            try {
+                                recordNodeTokens(node)
+                                if (depth < 2 && !node.isScrollable && node.childCount <= MAX_SELECTED_SUBTREE_CHILDREN) {
+                                    for (i in 0 until node.childCount) {
+                                        val grandChild = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                                        queue.addLast(grandChild to (depth + 1))
+                                    }
+                                }
+                            } finally {
+                                @Suppress("DEPRECATION")
+                                runCatching { node.recycle() }
+                            }
+                        }
+                    } finally {
+                        while (queue.isNotEmpty()) {
+                            val (leftover, _) = queue.removeFirst()
+                            @Suppress("DEPRECATION")
+                            runCatching { leftover.recycle() }
+                        }
+                    }
+                }
+
+                // If the tapped inner icon/text had no ID or label of its own, check up to 2 compact
+                // non-scrollable ancestors (never climbing into a TabLayout/list holding sibling tabs).
+                var ancestor: AccessibilityNodeInfo? = runCatching { source.parent }.getOrNull()
+                var steps = 0
+                while (ancestor != null && steps < 2) {
+                    val current = ancestor
+                    var next: AccessibilityNodeInfo? = null
+                    try {
+                        val ancestorClass = current.className?.toString().orEmpty()
+                        val ancestorId = current.viewIdResourceName?.lowercase().orEmpty()
+                        val isNavContainer = ancestorClass.contains("TabWidget", ignoreCase = true) ||
+                            ancestorClass.contains("TabLayout", ignoreCase = true) ||
+                            ancestorClass.contains("BottomNavigationView", ignoreCase = true) ||
+                            ancestorId.contains("tab_bar") ||
+                            ancestorId.contains("bottom_navigation") ||
+                            ancestorId.contains("pivot_bar") ||
+                            ancestorId.contains("navigation_bar")
+                        if (current.isScrollable || current.childCount > 4 || isNavContainer) break
+                        recordNodeTokens(current)
+                        if (viewIds.isNotEmpty() && labels.isNotEmpty()) break
+                        next = runCatching { current.parent }.getOrNull()
                     } finally {
                         @Suppress("DEPRECATION")
-                        runCatching { target.recycle() }
+                        runCatching { current.recycle() }
                     }
-                } else {
-                    false
+                    ancestor = next
+                    steps++
                 }
-                if (clicked) {
-                    overlayView?.showNavigationNotice(plan.message)
-                    scheduleMessagingVerification(pkg)
-                } else if (deepLinkUri != null && canResolveDeepLink) {
-                    launchVerifiedMessagingDeepLink(pkg, deepLinkUri, plan.message)
-                } else {
-                    overlayView?.showNavigationNotice("Could not tap the in-app messages button. Use Back to PATH or Leave App.")
+                if (ancestor != null) {
+                    @Suppress("DEPRECATION")
+                    runCatching { ancestor.recycle() }
                 }
             }
-            MessagingNavigationStrategy.OPEN_VERIFIED_MESSAGING_INTENT -> {
-                val uri = plan.deepLinkUri
-                if (uri != null) {
-                    launchVerifiedMessagingDeepLink(pkg, uri, plan.message)
-                } else {
-                    overlayView?.showNavigationNotice(plan.message)
-                }
-            }
-            MessagingNavigationStrategy.POP_TO_PREVIOUS_MESSAGING_SCREEN -> {
-                overlayView?.showNavigationNotice(plan.message)
-                performGlobalAction(GLOBAL_ACTION_BACK)
-                scheduleMessagingVerification(pkg)
-            }
-            MessagingNavigationStrategy.NO_SAFE_IN_APP_DESTINATION -> {
-                // Keep overlay visible so blocked public content is NEVER exposed.
-                overlayView?.showNavigationNotice(plan.message)
-            }
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { source.recycle() }
         }
-    }
 
-    private fun launchVerifiedMessagingDeepLink(pkg: String, uri: String, message: String) {
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
-            setPackage(pkg)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        val launched = runCatching {
-            val resolved = intent.resolveActivity(packageManager)
-            if (resolved?.packageName == pkg) {
-                startActivity(intent)
-                true
-            } else {
-                false
-            }
-        }.getOrDefault(false)
-        if (launched) {
-            overlayView?.showNavigationNotice(message)
-            scheduleMessagingVerification(pkg)
-        } else {
-            overlayView?.showNavigationNotice("This app did not allow opening its messages screen directly. Use Back to PATH or Leave App.")
-        }
-    }
-
-    private fun scheduleMessagingVerification(pkg: String) {
-        pendingNavVerifyJob?.cancel()
-        val scope = serviceScope ?: return
-        pendingNavVerifyJob = scope.launch {
-            delay(750L)
-            if (!isLockCurrentlyActive()) {
-                hideOverlay()
-                return@launch
-            }
-            val ctx = buildPrivacySafeContext(
-                packageName = pkg,
-                className = lastWindowClassByPackage[pkg].orEmpty(),
-                isClassFromCurrentEvent = false,
-            )
-            val result = PathLockContentClassifier.classify(ctx)
-            if (result.decision == LockDecision.BLOCK_DISTRACTION) {
-                // Still on a blocked public feed — keep overlay visible and explain honestly.
-                overlayView?.showNavigationNotice(
-                    "Could not reach messages inside ${result.platformName ?: "this app"} from this screen. Use Back to PATH or Leave App."
-                )
-            } else {
-                overlayView?.showNavigationNotice(null)
-                hideOverlay()
-            }
-        }
+        return NavigationClickContext(
+            packageName = packageName,
+            clickedViewIds = viewIds,
+            clickedLabels = labels,
+        )
     }
 
     /**
-     * Finds a clickable Messages / Direct / Inbox / Chat tab or button inside [targetPackage]
-     * strictly using structural resource IDs and short tab labels. Never reads message bodies.
+     * Executes an app-specific in-app navigation step away from restricted content.
+     * NEVER invokes GLOBAL_ACTION_HOME and NEVER closes the social app to the Android launcher.
      */
-    private fun findInAppMessagingNode(targetPackage: String): AccessibilityNodeInfo? {
-        if (targetPackage.isBlank()) return null
-        val root = runCatching { rootInActiveWindow }.getOrNull() ?: return null
-        var matched: AccessibilityNodeInfo? = null
-        var visited = 0
+    private fun executeInAppReturn(
+        packageName: String,
+        currentClassName: String,
+        monotonicNow: Long,
+    ): Boolean {
+        val hasSafeTab = hasClickableNodeMatching(packageName) { idSuffix, label, node ->
+            !node.isSelected && PathLockHomeNavigator.isSafeTabCandidate(packageName, idSuffix, label)
+        }
+        val hasInAppBack = hasClickableNodeMatching(packageName) { idSuffix, label, _ ->
+            PathLockHomeNavigator.isInAppBackCandidate(idSuffix, label)
+        }
+        val isPushedViewer = PathLockHomeNavigator.isPushedViewerClass(packageName, currentClassName)
 
-        fun find(node: AccessibilityNodeInfo?, depth: Int) {
-            if (node == null || matched != null || depth > MAX_TRAVERSAL_DEPTH || visited >= MAX_TRAVERSAL_NODES) return
-            visited++
-            val nodePkg = node.packageName?.toString()
-            if (nodePkg != null && nodePkg != targetPackage) return
+        val plan = PathLockHomeNavigator.planReturnStep(
+            packageName = packageName,
+            hasVisibleSafeTab = hasSafeTab,
+            hasVisibleInAppBack = hasInAppBack,
+            isPushedViewer = isPushedViewer,
+            backAttemptsUsed = backAttempts,
+        )
+        _lastReturnStepSummary.value = plan.step.name
 
-            val skip = node.isEditable || node.isPassword ||
-                node.className?.toString()?.contains("EditText", ignoreCase = true) == true
-            if (!skip && node.isClickable) {
-                val resId = node.viewIdResourceName?.substringAfter(":id/", node.viewIdResourceName.orEmpty())
-                val desc = node.contentDescription?.toString()
-                val text = node.text?.toString()
-                if (PathLockMessagingNavigator.isMessagingControlNode(targetPackage, resId, desc, text)) {
-                    @Suppress("DEPRECATION")
-                    matched = AccessibilityNodeInfo.obtain(node)
-                    return
-                }
+        val succeeded = when (plan.step) {
+            InAppReturnStep.CLICK_HOME_TAB -> tryClickInAppHomeTab(packageName)
+            InAppReturnStep.CLICK_IN_APP_BACK -> {
+                val clicked = tryClickInAppBack(packageName)
+                if (clicked) backAttempts++
+                clicked
             }
-
-            val count = node.childCount
-            for (i in 0 until count) {
-                if (matched != null || visited >= MAX_TRAVERSAL_NODES) break
-                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                try {
-                    find(child, depth + 1)
-                } finally {
-                    @Suppress("DEPRECATION")
-                    runCatching { child.recycle() }
-                }
+            InAppReturnStep.PERFORM_BACK_INSIDE_VIEWER -> {
+                // Strictly inside a non-root pushed viewer (never root, never GLOBAL_ACTION_HOME).
+                val backed = runCatching { performGlobalAction(GLOBAL_ACTION_BACK) }.getOrDefault(false)
+                if (backed) backAttempts++
+                backed
             }
+            InAppReturnStep.WAIT_IN_APP -> false
         }
 
+        _lastActionSucceeded.value = succeeded
+        if (succeeded) {
+            returnAttempts++
+            lastReturnStepAtMs = monotonicNow
+        }
+        return succeeded
+    }
+
+    private fun tryClickInAppHomeTab(packageName: String): Boolean =
+        findAndClickNode(packageName) { idSuffix, label, node ->
+            !node.isSelected && PathLockHomeNavigator.isSafeTabCandidate(packageName, idSuffix, label)
+        }
+
+    private fun tryClickInAppBack(packageName: String): Boolean =
+        findAndClickNode(packageName) { idSuffix, label, _ ->
+            PathLockHomeNavigator.isInAppBackCandidate(idSuffix, label)
+        }
+
+    private fun hasClickableNodeMatching(
+        packageName: String,
+        predicate: (idSuffix: String?, label: String?, node: AccessibilityNodeInfo) -> Boolean,
+    ): Boolean = findNodeAndOptionallyClick(packageName, performClick = false, predicate = predicate)
+
+    private fun findAndClickNode(
+        packageName: String,
+        predicate: (idSuffix: String?, label: String?, node: AccessibilityNodeInfo) -> Boolean,
+    ): Boolean = findNodeAndOptionallyClick(packageName, performClick = true, predicate = predicate)
+
+    private fun findNodeAndOptionallyClick(
+        packageName: String,
+        performClick: Boolean,
+        predicate: (idSuffix: String?, label: String?, node: AccessibilityNodeInfo) -> Boolean,
+    ): Boolean {
+        val root = findActiveWindowRoot(packageName) ?: return false
+        val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
+        queue.addLast(root to 0)
+        var visited = 0
+        var matched = false
+
         try {
-            find(root, 0)
+            while (queue.isNotEmpty() && visited < MAX_TRAVERSAL_NODES) {
+                val (node, depth) = queue.removeFirst()
+                try {
+                    visited++
+                    val nodePkg = node.packageName?.toString()
+                    if (nodePkg != null && nodePkg != packageName) continue
+
+                    val nodeClass = node.className?.toString().orEmpty()
+                    val skipText = node.isEditable || node.isPassword ||
+                        nodeClass.contains("EditText", ignoreCase = true)
+
+                    val idSuffix = node.viewIdResourceName?.let { it.substringAfter(":id/", it) }
+                    val desc = if (!skipText) node.contentDescription?.toString()?.trim()?.takeIf { it.length in 1..MAX_STRUCTURAL_LABEL_LEN } else null
+                    val text = if (!skipText) node.text?.toString()?.trim()?.takeIf { it.length in 1..MAX_STRUCTURAL_LABEL_LEN } else null
+                    val labelMatch = predicate(idSuffix, desc, node) || (text != null && predicate(idSuffix, text, node))
+
+                    if (labelMatch && node.isVisibleToUser && node.isEnabled) {
+                        if (!performClick) {
+                            if (isClickableOrHasClickableParent(node)) {
+                                matched = true
+                                break
+                            }
+                        } else if (performClickWithParentFallback(node)) {
+                            matched = true
+                            break
+                        }
+                    }
+
+                    if (depth < MAX_TRAVERSAL_DEPTH && visited + queue.size < MAX_TRAVERSAL_NODES) {
+                        val count = node.childCount
+                        for (i in 0 until count) {
+                            if (visited + queue.size >= MAX_TRAVERSAL_NODES) break
+                            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                            queue.addLast(child to (depth + 1))
+                        }
+                    }
+                } finally {
+                    @Suppress("DEPRECATION")
+                    runCatching { node.recycle() }
+                }
+            }
         } finally {
-            @Suppress("DEPRECATION")
-            runCatching { root.recycle() }
+            while (queue.isNotEmpty()) {
+                val (leftover, _) = queue.removeFirst()
+                @Suppress("DEPRECATION")
+                runCatching { leftover.recycle() }
+            }
         }
         return matched
     }
 
-    private fun hideOverlay() {
-        val view = overlayView ?: return
-        if (overlayShown) {
-            runCatching { windowManager?.removeView(view) }
-            overlayShown = false
+    private fun isClickableOrHasClickableParent(start: AccessibilityNodeInfo): Boolean {
+        if (start.isClickable) return true
+        var current: AccessibilityNodeInfo? = runCatching { start.parent }.getOrNull()
+        var steps = 0
+        while (current != null && steps < 3) {
+            val node = current
+            var next: AccessibilityNodeInfo? = null
+            try {
+                if (node.isScrollable || node.childCount > MAX_SELECTED_SUBTREE_CHILDREN) return false
+                if (node.isClickable && node.isEnabled) return true
+                next = runCatching { node.parent }.getOrNull()
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+            }
+            current = next
+            steps++
         }
+        if (current != null) {
+            @Suppress("DEPRECATION")
+            runCatching { current.recycle() }
+        }
+        return false
+    }
+
+    private fun performClickWithParentFallback(start: AccessibilityNodeInfo): Boolean {
+        if (start.isClickable) {
+            return runCatching { start.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+        }
+        var current: AccessibilityNodeInfo? = runCatching { start.parent }.getOrNull()
+        var steps = 0
+        while (current != null && steps < 3) {
+            val node = current
+            var next: AccessibilityNodeInfo? = null
+            try {
+                if (node.isScrollable || node.childCount > MAX_SELECTED_SUBTREE_CHILDREN) return false
+                if (node.isClickable && node.isEnabled) {
+                    return runCatching { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                }
+                next = runCatching { node.parent }.getOrNull()
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { node.recycle() }
+            }
+            current = next
+            steps++
+        }
+        if (current != null) {
+            @Suppress("DEPRECATION")
+            runCatching { current.recycle() }
+        }
+        return false
+    }
+
+    private fun eventTypeName(eventType: Int): String = when (eventType) {
+        AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> "TYPE_WINDOW_STATE_CHANGED"
+        AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> "TYPE_WINDOW_CONTENT_CHANGED"
+        AccessibilityEvent.TYPE_VIEW_SELECTED -> "TYPE_VIEW_SELECTED"
+        AccessibilityEvent.TYPE_VIEW_CLICKED -> "TYPE_VIEW_CLICKED"
+        AccessibilityEvent.TYPE_VIEW_SCROLLED -> "TYPE_VIEW_SCROLLED"
+        else -> "EVENT_$eventType"
     }
 
     companion object {
-        private const val EVENT_THROTTLE_MS = 250L
-        private const val RECENT_MESSAGING_WINDOW_MS = 2 * 60 * 1000L
-        private const val MAX_TRAVERSAL_DEPTH = 10
-        private const val MAX_TRAVERSAL_NODES = 140
-        private const val MAX_STRUCTURAL_LABEL_LEN = 36
+        private const val EVENT_THROTTLE_MS = 200L
+        private const val MAX_TRAVERSAL_DEPTH = 26
+        private const val MAX_TRAVERSAL_NODES = 420
+        private const val MAX_STRUCTURAL_LABEL_LEN = 48
+        private const val MAX_VISIBLE_TEXT_LEN = 32
+        private const val MAX_SELECTED_SUBTREE_CHILDREN = 6
+        private const val MAX_SELECTED_PROPAGATION_DEPTH = 3
 
         private val _isConnected = MutableStateFlow(false)
         val isConnected: StateFlow<Boolean> = _isConnected.asStateFlow()
@@ -547,6 +925,18 @@ class PathLockAccessibilityService : AccessibilityService() {
 
         private val _lastDecisionSummary = MutableStateFlow<String?>(null)
         val lastDecisionSummary: StateFlow<String?> = _lastDecisionSummary.asStateFlow()
+
+        private val _lastEventTypeSummary = MutableStateFlow<String?>(null)
+        val lastEventTypeSummary: StateFlow<String?> = _lastEventTypeSummary.asStateFlow()
+
+        private val _lastReturnStepSummary = MutableStateFlow<String?>(null)
+        val lastReturnStepSummary: StateFlow<String?> = _lastReturnStepSummary.asStateFlow()
+
+        private val _lastDestinationVerified = MutableStateFlow<Boolean?>(null)
+        val lastDestinationVerified: StateFlow<Boolean?> = _lastDestinationVerified.asStateFlow()
+
+        private val _lastActionSucceeded = MutableStateFlow<Boolean?>(null)
+        val lastActionSucceeded: StateFlow<Boolean?> = _lastActionSucceeded.asStateFlow()
 
         private val _lastMonitoredEventAtMs = MutableStateFlow(0L)
         val lastMonitoredEventAtMs: StateFlow<Long> = _lastMonitoredEventAtMs.asStateFlow()

@@ -68,6 +68,11 @@ import {
   registerMobileAuthRoutes,
   revokeAllMobileSessionsForUserInTx,
 } from './server/mobileAuth.ts';
+import {
+  extractBearerCredential,
+  resolveOrCreateFirebaseUser,
+  verifyFirebaseIdToken,
+} from './server/firebaseIdAuth.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const SESSION_COOKIE_NAME = 'path_session';
@@ -165,6 +170,28 @@ function getAuthenticatedUser(req: Request): UserRecord | null {
     touchUserPresence(user.id);
   }
   return user;
+}
+
+async function getAuthenticatedUserAsync(req: Request): Promise<UserRecord | null> {
+  const credential = extractBearerCredential(req);
+  if (credential.present) {
+    // Fail closed: never fall back to cookies if an Authorization header is present.
+    if (credential.kind === 'opaque' && credential.token) {
+      const mobileAuth = authenticateMobileAccessToken(credential.token);
+      return mobileAuth ? mobileAuth.user : null;
+    }
+    if (credential.kind === 'jwt' && credential.token) {
+      const verified = await verifyFirebaseIdToken(credential.token);
+      if (!verified.ok) return null;
+      return resolveOrCreateFirebaseUser(
+        { db, findUserById, touchUserPresence },
+        verified,
+      );
+    }
+    return null;
+  }
+
+  return getAuthenticatedUser(req);
 }
 
 function createSession(req: Request, res: Response, userId: string): void {
@@ -738,7 +765,7 @@ async function startServer(): Promise<void> {
   registerSmartMarkRoutes(app, { getAuthenticatedUser });
   registerStudyPlanRoutes(app, { getAuthenticatedUser });
   registerParentRoutes(app, { getAuthenticatedUser, getBaseAppUrl });
-  registerVoltRoutes(app, { getAuthenticatedUser });
+  registerVoltRoutes(app, { getAuthenticatedUser, getAuthenticatedUserAsync });
   registerStudentExpansionRoutes(app, { getAuthenticatedUser });
   registerTeacherExpansionRoutes(app, { getAuthenticatedUser });
   registerParentReportRoutes(app, { getAuthenticatedUser });

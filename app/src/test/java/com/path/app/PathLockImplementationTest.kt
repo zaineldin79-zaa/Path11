@@ -9,10 +9,15 @@ import com.path.app.domain.model.LockSessionStatus
 import com.path.app.domain.model.PathConstants
 import com.path.app.domain.pathlock.AccessibilitySetupStatus
 import com.path.app.domain.pathlock.DeactivationChallengeState
+import com.path.app.domain.pathlock.EnforcementAction
 import com.path.app.domain.pathlock.LockDecision
 import com.path.app.domain.pathlock.MessagingNavigationStrategy
+import com.path.app.domain.pathlock.NavigationClickContext
 import com.path.app.domain.pathlock.PathLockContentClassifier
+import com.path.app.domain.pathlock.PathLockEnforcementController
 import com.path.app.domain.pathlock.PathLockHealth
+import com.path.app.domain.pathlock.PathLockHomeNavigator
+import com.path.app.domain.pathlock.InAppReturnStep
 import com.path.app.domain.pathlock.PathLockMessagingNavigator
 import com.path.app.domain.pathlock.PathLockPermissionStatus
 import com.path.app.domain.pathlock.PathLockStateController
@@ -745,6 +750,1116 @@ class PathLockImplementationTest {
             assertTrue("Expected non-empty reopen button for $lang", c.reopenTutorialButton.isNotBlank())
             assertEquals("Expected 5 numbered steps for $lang", listOf(1, 2, 3, 4, 5), c.steps.map { it.number })
             assertTrue("All step titles & bodies must be non-empty for $lang", c.steps.all { it.title.isNotBlank() && it.description.isNotBlank() })
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. Direct Android HOME enforcement across all five supported social apps
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun homeEnforcement_allFiveRestrictedFeedsTriggerHomeWithNoOverlayOrRedirect() = runBlocking {
+        val dir = tempFolder.newFolder("pathlock_home_enforce")
+        val repo = newRepo(dir)
+        repo.hydrate()
+        repo.setPathLockStatus(LockSessionStatus.ACTIVE, PathLockStateController.ACTIVE_CONNECTED_MESSAGE)
+
+        val restrictedCases = listOf(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_viewer_view_pager"),
+                selectedLabels = setOf("Reels"),
+            ) to "instagram:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                selectedLabels = setOf("For You"),
+            ) to "tiktok:for_you_feed",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_TRILL,
+                viewIds = setOf("following_feed"),
+                selectedLabels = setOf("Following"),
+            ) to "tiktok:following_feed",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("reel_player_page_container"),
+                selectedLabels = setOf("Shorts"),
+            ) to "youtube:shorts",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                viewIds = setOf("reels_viewer"),
+                selectedLabels = setOf("Reels"),
+            ) to "facebook:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK_LITE,
+                viewIds = setOf("fb_shorts"),
+            ) to "facebook:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                viewIds = setOf("spotlight_feed"),
+                selectedLabels = setOf("Spotlight"),
+            ) to "snapchat:spotlight",
+        )
+
+        restrictedCases.forEachIndexed { idx, (ctx, expectedKey) ->
+            val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+            val classification = PathLockContentClassifier.classify(ctx)
+            val decision = controller.evaluate(
+                lockActive = repo.snapshot.value.pathLock.status == LockSessionStatus.ACTIVE,
+                packageName = ctx.packageName,
+                classification = classification,
+                nowMs = (idx + 1) * 10_000L,
+            )
+
+            assertEquals("Expected RETURN_TO_APP_HOME for $ctx", EnforcementAction.RETURN_TO_APP_HOME, decision.action)
+            assertEquals(expectedKey, decision.guardKey)
+            assertFalse("Must never call GLOBAL_ACTION_HOME", decision.usesAndroidHomeAction)
+            assertFalse("Must never exit the social app", decision.exitsSocialApp)
+            assertFalse("Must never show blocking overlay", decision.showOverlay)
+            assertFalse("Must never navigate to PATH", decision.navigateToPath)
+            assertFalse("Must never redirect to messages", decision.redirectToMessages)
+            assertTrue("Must keep PATH LOCK active", decision.keepLockActive)
+            assertTrue("Must keep Accessibility monitoring active", decision.keepMonitoring)
+            assertEquals(LockSessionStatus.ACTIVE, repo.snapshot.value.pathLock.status)
+        }
+    }
+
+    @Test
+    fun homeEnforcement_repeatedEventsDoNotLoopAndResetOnAllowedOrCooldown() {
+        val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+        val igReels = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_viewer_view_pager"),
+                selectedLabels = setOf("Reels"),
+            ),
+        )
+        val igHome = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("feed_timeline"),
+                selectedLabels = setOf("Home"),
+            ),
+        )
+
+        // First detection at t=0 triggers GO_HOME (also validates monotonic clock starting at 0).
+        val first = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = 0L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, first.action)
+        assertTrue(controller.isGuardActive())
+
+        // Rapid trailing events during HOME animation are suppressed to prevent loops.
+        listOf(120L, 350L, 700L, 1_499L).forEach { ts ->
+            val dup = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = ts)
+            assertEquals("Expected suppression at t=$ts", EnforcementAction.SUPPRESSED_DUPLICATE, dup.action)
+            assertFalse(dup.showOverlay)
+            assertTrue(dup.keepLockActive)
+            assertTrue(dup.keepMonitoring)
+        }
+
+        // Reopening directly onto Reels after cooldown triggers GO_HOME again.
+        val reopenedAfterCooldown = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = 1_500L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, reopenedAfterCooldown.action)
+
+        // Visiting an allowed screen resets the guard immediately even before cooldown expires.
+        val allowed = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igHome, nowMs = 1_650L)
+        assertEquals(EnforcementAction.NONE, allowed.action)
+        assertFalse(controller.isGuardActive())
+        assertTrue(allowed.keepLockActive)
+        assertTrue(allowed.keepMonitoring)
+
+        // Immediately tapping Reels after allowed screen fires GO_HOME with zero delay.
+        val immediateReentry = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = 1_750L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, immediateReentry.action)
+
+        // Different restricted feed (YouTube Shorts) enforces immediately without waiting on IG cooldown.
+        val ytShorts = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("reel_player_page_container"),
+                selectedLabels = setOf("Shorts"),
+            ),
+        )
+        val crossApp = controller.evaluate(true, PathLockContentClassifier.PKG_YOUTUBE, ytShorts, nowMs = 1_800L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, crossApp.action)
+        assertEquals("youtube:shorts", crossApp.guardKey)
+
+        // Inactive lock resets guard and takes no action.
+        val inactive = controller.evaluate(false, PathLockContentClassifier.PKG_YOUTUBE, ytShorts, nowMs = 1_900L)
+        assertEquals(EnforcementAction.NONE, inactive.action)
+        assertFalse(controller.isGuardActive())
+    }
+
+    @Test
+    fun homeEnforcement_messagesUploadsOrdinaryContentAndAmbiguousScreensStayAccessible() {
+        val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+
+        // Trigger initial block to confirm allowed/ambiguous screens also reset the guard.
+        val initialBlock = controller.evaluate(
+            lockActive = true,
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            classification = PathLockContentClassifier.classify(
+                ScreenClassificationContext(
+                    packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                    selectedLabels = setOf("For You"),
+                ),
+            ),
+            nowMs = 1_000L,
+        )
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, initialBlock.action)
+
+        val safeContexts = listOf(
+            // Private messages & shared video inside DM thread
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.direct.fragment.DirectThreadFragment",
+                viewIds = setOf("row_thread_composer", "clips_viewer_view_pager"),
+                structuralLabels = setOf("Direct Messages"),
+            ),
+            // Upload / camera / recording / publishing flow
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.creation.activity.MediaCaptureActivity",
+                viewIds = setOf("camera_preview", "shutter_button"),
+            ),
+            // Ordinary Instagram Home with unselected Reels tab in bottom bar
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("feed_timeline", "clips_tab", "reels_tab"),
+                selectedLabels = setOf("Home"),
+                structuralLabels = setOf("Home", "Explore", "Reels", "Profile"),
+            ),
+            // Ordinary YouTube Home with Shorts shelf & unselected Shorts pivot tab
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("home_feed", "shorts_shelf", "pivot_shorts"),
+                selectedLabels = setOf("Home"),
+                structuralLabels = setOf("Home", "Shorts", "Subscriptions"),
+            ),
+            // Ordinary Facebook News Feed with unselected Reels tab
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                viewIds = setOf("news_feed", "reels_tab"),
+                selectedLabels = setOf("Home"),
+                structuralLabels = setOf("Home", "Video", "Reels"),
+            ),
+            // Ordinary Snapchat Stories with unselected Spotlight tab
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                viewIds = setOf("public_stories", "spotlight_tab"),
+                selectedLabels = setOf("Stories"),
+                structuralLabels = setOf("Chat", "Stories", "Spotlight"),
+            ),
+            // Ambiguous screen inside TikTok (fail open)
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                className = "com.ss.android.ugc.aweme.main.MainActivity",
+            ),
+        )
+
+        safeContexts.forEachIndexed { idx, ctx ->
+            val classification = PathLockContentClassifier.classify(ctx)
+            assertNotEquals("Must not block safe/ambiguous screen $ctx", LockDecision.BLOCK_DISTRACTION, classification.decision)
+            val enforcement = controller.evaluate(true, ctx.packageName, classification, nowMs = 1_100L + idx * 50L)
+            assertEquals("Expected NONE for $ctx", EnforcementAction.NONE, enforcement.action)
+            assertFalse("Guard must reset on safe/ambiguous screen $ctx", controller.isGuardActive())
+            assertTrue(enforcement.keepLockActive)
+            assertTrue(enforcement.keepMonitoring)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Root-cause regressions: false DM bypasses, stale DM class, tab labels,
+    //    stateDescription, structural nav-bar false positives & HOME rollback
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun regression_unselectedInboxChatAndShareButtonsDoNotBypassShortVideoBlocking() {
+        val blockedWithChromeNoise = listOf(
+            // TikTok For You with always-visible unselected "Inbox" tab & share button ID
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                className = "com.ss.android.ugc.aweme.main.MainActivity",
+                selectedLabels = setOf("For You"),
+                structuralLabels = setOf("Home", "Friends", "Inbox", "Profile", "Following", "For You"),
+                viewIds = setOf("send_button", "btn_send"),
+            ) to ("tiktok" to "for_you_feed"),
+            // TikTok Following with unselected "Inbox" tab
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_TRILL,
+                selectedLabels = setOf("Following"),
+                structuralLabels = setOf("Home", "Inbox", "Profile", "For You", "Following"),
+            ) to ("tiktok" to "following_feed"),
+            // Instagram Reels with paper-airplane direct_share button & "Messages" label
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_media_info", "direct_share_button"),
+                selectedLabels = setOf("Reels"),
+                structuralLabels = setOf("Home", "Search", "Reels", "Profile", "Messages"),
+            ) to ("instagram" to "reels"),
+            // Snapchat Spotlight with always-visible unselected "Chat" / Arabic "دردشة" tab
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                viewIds = setOf("spotlight_opera"),
+                selectedLabels = setOf("Spotlight"),
+                structuralLabels = setOf("Map", "Chat", "دردشة", "Stories", "Spotlight"),
+            ) to ("snapchat" to "spotlight"),
+            // Facebook Reels with visible "Messages" / "Chats" toolbar buttons
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                viewIds = setOf("fb_shorts_viewer"),
+                selectedLabels = setOf("Reels"),
+                structuralLabels = setOf("Home", "Reels", "Video", "Messages", "Chats"),
+            ) to ("facebook" to "reels"),
+            // YouTube Shorts with share button & modern reel_watch_player ID
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("reel_watch_player", "btn_send"),
+                selectedLabels = setOf("Shorts"),
+                structuralLabels = setOf("Home", "Shorts", "Subscriptions", "You"),
+            ) to ("youtube" to "shorts"),
+        )
+
+        blockedWithChromeNoise.forEach { (ctx, expected) ->
+            val res = PathLockContentClassifier.classify(ctx)
+            assertEquals("Expected BLOCK_DISTRACTION for $ctx, got $res", LockDecision.BLOCK_DISTRACTION, res.decision)
+            assertEquals(expected.first, res.platformId)
+            assertEquals(expected.second, res.category)
+        }
+    }
+
+    @Test
+    fun regression_staleCachedDmClassDoesNotBypassBlockingAfterReturningToShortVideoFeed() {
+        assertTrue(PathLockContentClassifier.isCommunicationClassName("com.instagram.direct.fragment.DirectThreadFragment"))
+        assertTrue(PathLockContentClassifier.isCommunicationClassName("com.ss.android.ugc.aweme.im.chat.IMChatActivity"))
+        assertFalse(PathLockContentClassifier.isCommunicationClassName("com.instagram.mainactivity.InstagramMainActivity"))
+        assertTrue(PathLockContentClassifier.hasStrongCommunicationViewIds(setOf("direct_thread_container")))
+        assertFalse(PathLockContentClassifier.hasStrongCommunicationViewIds(setOf("direct_share_button", "send_button")))
+
+        // Returning from DM to Reels/Shorts/For You/Following/Spotlight with stale cached DM class must BLOCK.
+        val postDmBlocks = listOf(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.direct.fragment.DirectThreadFragment",
+                viewIds = setOf("clips_viewer_view_pager"),
+                selectedLabels = setOf("Reels"),
+                isClassFromCurrentEvent = false,
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                className = "com.ss.android.ugc.aweme.im.chat.IMChatActivity",
+                selectedLabels = setOf("For You"),
+                isClassFromCurrentEvent = false,
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                className = "com.facebook.messaging.thread.ThreadActivity",
+                selectedLabels = setOf("Reels"),
+                isClassFromCurrentEvent = false,
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                className = "com.snapchat.android.chat.ChatActivity",
+                selectedLabels = setOf("Spotlight"),
+                isClassFromCurrentEvent = false,
+            ),
+        )
+        postDmBlocks.forEach { ctx ->
+            val res = PathLockContentClassifier.classify(ctx)
+            assertEquals("Stale DM class must not bypass blocking for $ctx, got $res", LockDecision.BLOCK_DISTRACTION, res.decision)
+        }
+
+        // Actual active DM thread (fresh class or real DM view IDs) MUST still stay allowed!
+        val activeDm = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.direct.fragment.DirectThreadFragment",
+                viewIds = setOf("clips_viewer_view_pager"),
+                isClassFromCurrentEvent = true,
+            ),
+        )
+        assertEquals(LockDecision.ALLOW_COMMUNICATION, activeDm.decision)
+    }
+
+    @Test
+    fun regression_tabAccessibilityLabelNormalizationAndStateDescription() {
+        assertEquals("reels", PathLockContentClassifier.normalizeTabLabel("Reels, tab 4 of 5"))
+        assertEquals("shorts", PathLockContentClassifier.normalizeTabLabel("Shorts, selected"))
+        assertEquals("for you", PathLockContentClassifier.normalizeTabLabel("For You, tab"))
+        assertEquals("following", PathLockContentClassifier.normalizeTabLabel("Following tab 1 of 2"))
+        assertEquals("spotlight", PathLockContentClassifier.normalizeTabLabel("Spotlight, 5 of 5"))
+        assertEquals("inbox", PathLockContentClassifier.normalizeTabLabel("Inbox, 3 new notifications"))
+        assertEquals("reels and stories", PathLockContentClassifier.normalizeTabLabel("Reels and stories"))
+
+        assertTrue(PathLockContentClassifier.isSelectedStateDescription("Selected"))
+        assertTrue(PathLockContentClassifier.isSelectedStateDescription("Tab 4 of 5, selected"))
+        assertTrue(PathLockContentClassifier.isSelectedStateDescription("محدد"))
+        assertFalse(PathLockContentClassifier.isSelectedStateDescription("Not selected"))
+        assertFalse(PathLockContentClassifier.isSelectedStateDescription("Unselected"))
+        assertFalse(PathLockContentClassifier.isSelectedStateDescription("غير محدد"))
+        assertFalse(PathLockContentClassifier.isSelectedStateDescription(null))
+
+        // Tab-suffixed selected labels must trigger BLOCK across all 5 apps.
+        val suffixedCases = listOf(
+            ScreenClassificationContext(PathLockContentClassifier.PKG_INSTAGRAM, selectedLabels = setOf("Reels, tab 4 of 5")),
+            ScreenClassificationContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, selectedLabels = setOf("For You, tab")),
+            ScreenClassificationContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, selectedLabels = setOf("Following, selected")),
+            ScreenClassificationContext(PathLockContentClassifier.PKG_YOUTUBE, selectedLabels = setOf("Shorts, 2 of 5")),
+            ScreenClassificationContext(PathLockContentClassifier.PKG_FACEBOOK, selectedLabels = setOf("Reels, onglet 3 sur 6")),
+            ScreenClassificationContext(PathLockContentClassifier.PKG_SNAPCHAT, selectedLabels = setOf("Spotlight, tab 5 of 5")),
+        )
+        suffixedCases.forEach { ctx ->
+            assertEquals("Expected BLOCK for suffixed label $ctx", LockDecision.BLOCK_DISTRACTION, PathLockContentClassifier.classify(ctx).decision)
+        }
+
+        // Empty selectedLabels with competing bottom-bar nav labels MUST fail open (protect Home/Explore/Stories).
+        val ambiguousNavBar = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_tab"),
+                structuralLabels = setOf("Home", "Search", "Reels", "Profile"),
+            ),
+        )
+        assertEquals(LockDecision.ALLOW_UNKNOWN_SAFE, ambiguousNavBar.decision)
+    }
+
+    @Test
+    fun regression_failedHomeActionRollsBackGuardForImmediateRetry() {
+        val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+        val igReels = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_viewer_view_pager"),
+                selectedLabels = setOf("Reels"),
+            ),
+        )
+
+        val first = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = 1_000L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, first.action)
+
+        // Simulate performGlobalAction(GLOBAL_ACTION_HOME) returning false.
+        controller.clearGuardIfMatches(first.guardKey)
+        assertFalse(controller.isGuardActive())
+
+        // Next event 100ms later retries immediately instead of stalling 1.5s.
+        val retry = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = 1_100L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, retry.action)
+
+        // After a successful GO_HOME, duplicates inside cooldown are still suppressed.
+        val dup = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, igReels, nowMs = 1_200L)
+        assertEquals(EnforcementAction.SUPPRESSED_DUPLICATE, dup.action)
+
+        // Mismatched key does NOT clear the active guard.
+        controller.clearGuardIfMatches("youtube:shorts")
+        assertTrue(controller.isGuardActive())
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Navigation click-intent enforcement (Social Lite-style) across all 5 apps
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun clickIntent_blocksRestrictedNavigationTapsAcrossAllFiveAppsBeforeFeedLoads() {
+        val igHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("feed_timeline"),
+            selectedLabels = setOf("Home"),
+            structuralLabels = setOf("Home", "Explore", "Reels", "Profile"),
+        )
+        val ttHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            className = "com.ss.android.ugc.aweme.main.MainActivity",
+            selectedLabels = setOf("Home"),
+            structuralLabels = setOf("Home", "Friends", "Inbox", "Profile"),
+        )
+        val ytHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_YOUTUBE,
+            viewIds = setOf("home_feed"),
+            selectedLabels = setOf("Home"),
+            structuralLabels = setOf("Home", "Shorts", "Subscriptions", "You"),
+        )
+        val fbHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_FACEBOOK,
+            viewIds = setOf("news_feed"),
+            selectedLabels = setOf("Home"),
+            structuralLabels = setOf("Home", "Video", "Reels", "Friends"),
+        )
+        val snapStories = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+            viewIds = setOf("public_stories"),
+            selectedLabels = setOf("Stories"),
+            structuralLabels = setOf("Map", "Chat", "Stories", "Spotlight"),
+        )
+
+        val cases = listOf(
+            // Instagram Reels tab (by ID, EN label, suffixed TalkBack label, AR, FR)
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("clips_tab")), igHome, "instagram" to "reels"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Reels, tab 4 of 5")), igHome, "instagram" to "reels"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("الريلز")), igHome, "instagram" to "reels"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Réels")), igHome, "instagram" to "reels"),
+            // TikTok For You & Following (by ID and EN/AR/FR labels)
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedViewIds = setOf("for_you_tab")), ttHome, "tiktok" to "for_you_feed"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedLabels = setOf("For You, tab")), ttHome, "tiktok" to "for_you_feed"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedLabels = setOf("Following, tab 1 of 2")), ttHome, "tiktok" to "following_feed"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_TRILL, clickedViewIds = setOf("following_tab")), ttHome, "tiktok" to "following_feed"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedLabels = setOf("لك")), ttHome, "tiktok" to "for_you_feed"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedLabels = setOf("Suivis")), ttHome, "tiktok" to "following_feed"),
+            // YouTube Shorts (pivot tab ID, label, suffixed label, Shorts card "- play Short")
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedViewIds = setOf("pivot_shorts")), ytHome, "youtube" to "shorts"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("Shorts, button")), ytHome, "youtube" to "shorts"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("شورتس")), ytHome, "youtube" to "shorts"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("Funny cat, 1.2M views - play Short")), ytHome, "youtube" to "shorts"),
+            // Facebook Reels (tab ID, label, FB Lite)
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK, clickedViewIds = setOf("reels_tab")), fbHome, "facebook" to "reels"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK_LITE, clickedLabels = setOf("Reels, tab 2 of 6")), fbHome, "facebook" to "reels"),
+            // Snapchat Spotlight (tab ID, label, AR)
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedViewIds = setOf("ngs_spotlight_icon_container")), snapStories, "snapchat" to "spotlight"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedLabels = setOf("Spotlight, tab 5 of 5")), snapStories, "snapchat" to "spotlight"),
+            Triple(NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedLabels = setOf("أضواء")), snapStories, "snapchat" to "spotlight"),
+        )
+
+        cases.forEach { (click, screen, expected) ->
+            val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+            val result = PathLockContentClassifier.classifyNavigationClick(click, screen)
+            assertNotNull("Expected click block for $click", result)
+            assertEquals(LockDecision.BLOCK_DISTRACTION, result!!.decision)
+            assertEquals(expected.first, result.platformId)
+            assertEquals(expected.second, result.category)
+
+            val enforcement = controller.evaluate(true, click.packageName, result, nowMs = 5_000L)
+            assertEquals(EnforcementAction.RETURN_TO_APP_HOME, enforcement.action)
+            assertFalse(enforcement.showOverlay)
+            assertFalse(enforcement.navigateToPath)
+            assertFalse(enforcement.redirectToMessages)
+            assertTrue(enforcement.keepLockActive)
+            assertTrue(enforcement.keepMonitoring)
+        }
+
+        // Switching from Snapchat Chat/TikTok Inbox tab via the bottom-bar tab button MUST still block.
+        val snapChatTab = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+            selectedLabels = setOf("Chat"),
+            structuralLabels = setOf("Map", "Chat", "Stories", "Spotlight"),
+        )
+        val snapLeaveChat = PathLockContentClassifier.classifyNavigationClick(
+            NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedLabels = setOf("Spotlight")),
+            snapChatTab,
+        )
+        assertEquals(LockDecision.BLOCK_DISTRACTION, snapLeaveChat?.decision)
+    }
+
+    @Test
+    fun clickIntent_preservesAllowedNavigationDmsUploadsCreationAndProfiles() {
+        val igHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("feed_timeline"),
+            selectedLabels = setOf("Home"),
+        )
+        val igUpload = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            className = "com.instagram.creation.activity.MediaCaptureActivity",
+            viewIds = setOf("camera_preview", "shutter_button"),
+            isClassFromCurrentEvent = true,
+        )
+        val igDmThread = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            className = "com.instagram.direct.fragment.DirectThreadFragment",
+            viewIds = setOf("row_thread_composer"),
+            isClassFromCurrentEvent = true,
+        )
+        val ttProfile = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            selectedLabels = setOf("Profile"),
+            structuralLabels = setOf("Edit profile", "Followers", "Following", "Likes"),
+        )
+        val ytHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_YOUTUBE,
+            viewIds = setOf("home_feed"),
+            selectedLabels = setOf("Home"),
+        )
+
+        val allowedClicks = listOf(
+            // Normal navigation tabs
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Home")) to igHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Explore")) to igHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Profile")) to igHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Messages")) to igHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Stories")) to igHome,
+            // Creation / upload / share / remix actions mentioning Reels/Shorts/Spotlight
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Create reel")) to igHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Share to Reels")) to igHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("Create Short")) to ytHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("Upload Short")) to ytHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedLabels = setOf("Add to Spotlight")) to ScreenClassificationContext(PathLockContentClassifier.PKG_SNAPCHAT),
+            // Mode switches inside Camera/Upload screen stay allowed
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Reels"), clickedViewIds = setOf("reels_tab")) to igUpload,
+            // Inside an active DM thread: tapping a message saying "Reels" or a shared reel player stays allowed
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Reels")) to igDmThread,
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("clips_viewer_view_pager")) to igDmThread,
+            // TikTok Profile "Following" counter stays allowed
+            NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedLabels = setOf("Following")) to ttProfile,
+            NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedLabels = setOf("120 Following")) to ttProfile,
+            // Ordinary YouTube video whose title contains "play short film"
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("How to play short film music")) to ytHome,
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("Subscriptions")) to ytHome,
+            // Facebook ordinary Video/Watch tab
+            NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK, clickedLabels = setOf("Video")) to ScreenClassificationContext(PathLockContentClassifier.PKG_FACEBOOK),
+            // Typing inside an editable field never interrupts
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Reels")) to igHome.copy(isEditableFocused = true),
+        )
+
+        allowedClicks.forEach { (click, screen) ->
+            val res = PathLockContentClassifier.classifyNavigationClick(click, screen)
+            assertNull("Expected click ALLOWED (null) for $click on $screen, got $res", res)
+        }
+
+        // Inside an active DM thread, tapping an EXPLICIT bottom-bar nav tab ID still blocks navigation out to Reels.
+        val dmTabExit = PathLockContentClassifier.classifyNavigationClick(
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("clips_tab")),
+            igDmThread,
+        )
+        assertEquals(LockDecision.BLOCK_DISTRACTION, dmTabExit?.decision)
+    }
+
+    @Test
+    fun clickAndTrailingFeedEvents_doNotTriggerDuplicateHomeLoopsAndRetryOnFailure() {
+        val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+        val ytHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_YOUTUBE,
+            viewIds = setOf("home_feed"),
+            selectedLabels = setOf("Home"),
+        )
+        val clickResult = PathLockContentClassifier.classifyNavigationClick(
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedViewIds = setOf("pivot_shorts"), clickedLabels = setOf("Shorts")),
+            ytHome,
+        )!!
+        val feedResult = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("reel_player_page_container"),
+                selectedLabels = setOf("Shorts"),
+            ),
+        )
+
+        // 1. Tap fires GO_HOME immediately at t=1000ms.
+        val first = controller.evaluate(true, PathLockContentClassifier.PKG_YOUTUBE, clickResult, nowMs = 1_000L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, first.action)
+
+        // 2. Trailing feed-load event 200ms later shares guardKey "youtube:shorts" -> suppressed (no loop!).
+        val trailing = controller.evaluate(true, PathLockContentClassifier.PKG_YOUTUBE, feedResult, nowMs = 1_200L)
+        assertEquals(EnforcementAction.SUPPRESSED_DUPLICATE, trailing.action)
+
+        // 3. If performGlobalAction(GLOBAL_ACTION_HOME) failed, rollback lets the trailing event retry immediately.
+        controller.clearGuardIfMatches(first.guardKey)
+        val retry = controller.evaluate(true, PathLockContentClassifier.PKG_YOUTUBE, feedResult, nowMs = 1_250L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, retry.action)
+
+        // 4. After cooldown expires (e.g., user reopens directly onto Shorts from launcher), enforces again.
+        val reopen = controller.evaluate(true, PathLockContentClassifier.PKG_YOUTUBE, feedResult, nowMs = 2_800L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, reopen.action)
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. All entry routes (Search, Profiles, Recommendations, Links) &
+    //     in-app Home return / destination verification (never Android launcher)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun allEntryRoutes_blocksRestrictedContentOpenedFromSearchProfilesRecommendationsAndLinks() {
+        val igSearch = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("search_bar", "explore_grid"),
+            selectedLabels = setOf("Search"),
+        )
+        val ttSearch = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            viewIds = setOf("search_result_list"),
+            selectedLabels = setOf("Search"),
+        )
+        val ytSearch = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_YOUTUBE,
+            viewIds = setOf("search_results"),
+            selectedLabels = setOf("Search"),
+        )
+        val fbSearch = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_FACEBOOK,
+            viewIds = setOf("search_results"),
+            selectedLabels = setOf("Search"),
+        )
+        val snapSearch = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+            viewIds = setOf("search_results"),
+            selectedLabels = setOf("Search"),
+        )
+
+        // 1. Clicks inside Search / Profiles / Recommendations
+        val blockedEntryClicks = listOf(
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Reel by @creator · 1.2M views")) to (igSearch to "instagram:reels"),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("clips_thumbnail")) to (igSearch to "instagram:reels"),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Watch Reel")) to (igSearch to "instagram:reels"),
+            NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedViewIds = setOf("search_video_card")) to (ttSearch to "tiktok:for_you_feed"),
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedLabels = setOf("Short by Creator")) to (ytSearch to "youtube:shorts"),
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedViewIds = setOf("shorts_lockup")) to (ytSearch to "youtube:shorts"),
+            NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK, clickedLabels = setOf("Reel from PageName")) to (fbSearch to "facebook:reels"),
+            NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK, clickedViewIds = setOf("reels_card")) to (fbSearch to "facebook:reels"),
+            NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedLabels = setOf("Spotlight by creator")) to (snapSearch to "snapchat:spotlight"),
+            NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedViewIds = setOf("spotlight_card")) to (snapSearch to "snapchat:spotlight"),
+        )
+        blockedEntryClicks.forEach { (click, pair) ->
+            val (screen, expectedKey) = pair
+            val res = PathLockContentClassifier.classifyNavigationClick(click, screen)
+            assertNotNull("Expected click block for $click", res)
+            assertEquals(LockDecision.BLOCK_DISTRACTION, res!!.decision)
+            assertEquals(expectedKey, "${res.platformId}:${res.category}")
+        }
+
+        // 2. Passive viewer screens opened from Search / Profile / Shared public link (bottom bar hidden or Search still selected)
+        val blockedViewersFromAnyRoute = listOf(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_audio_attribution", "clips_caption"),
+                selectedLabels = setOf("Search"),
+            ) to "instagram:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.clips.ClipsViewerActivity",
+                isClassFromCurrentEvent = true,
+            ) to "instagram:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                viewIds = setOf("aweme_detail_view_pager"),
+                selectedLabels = setOf("Search"),
+            ) to "tiktok:for_you_feed",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("reel_sequence_controller", "reel_engagement_panel"),
+                selectedLabels = setOf("Search"),
+            ) to "youtube:shorts",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                viewIds = setOf("fb_shorts_container"),
+                selectedLabels = setOf("Profile"),
+            ) to "facebook:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                viewIds = setOf("opera_spotlight_viewer"),
+            ) to "snapchat:spotlight",
+        )
+        blockedViewersFromAnyRoute.forEach { (ctx, expectedKey) ->
+            val res = PathLockContentClassifier.classify(ctx)
+            assertEquals("Expected BLOCK for viewer $ctx, got $res", LockDecision.BLOCK_DISTRACTION, res.decision)
+            assertEquals(expectedKey, "${res.platformId}:${res.category}")
+        }
+
+        // 3. Search pages themselves, ordinary photos/videos, and DM shared media MUST remain allowed.
+        val allowedScreens = listOf(
+            igSearch,
+            ttSearch,
+            ytSearch,
+            fbSearch,
+            snapSearch,
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("explore_grid", "clips_thumbnail"),
+                selectedLabels = setOf("Explore"),
+                structuralLabels = setOf("Reel by @creator", "Photo by @friend"),
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("watch_next_feed", "related_videos", "player_view"),
+                structuralLabels = setOf("Subscribe", "Up next"),
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.direct.fragment.DirectThreadFragment",
+                viewIds = setOf("clips_audio_attribution", "row_thread_composer"),
+                isClassFromCurrentEvent = true,
+            ),
+        )
+        allowedScreens.forEach { ctx ->
+            assertNotEquals("Must not block allowed screen $ctx", LockDecision.BLOCK_DISTRACTION, PathLockContentClassifier.classify(ctx).decision)
+        }
+        assertNull(
+            PathLockContentClassifier.classifyNavigationClick(
+                NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Photo by @friend")),
+                igSearch,
+            ),
+        )
+        assertNull(
+            PathLockContentClassifier.classifyNavigationClick(
+                NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Video by @friend")),
+                igSearch,
+            ),
+        )
+    }
+
+    @Test
+    fun inAppHomeNavigation_neverUsesAndroidLauncherAndPicksAppSpecificSafeDestination() {
+        // Root Reels/Shorts/Spotlight tab -> CLICK_HOME_TAB (never GLOBAL_ACTION_HOME)
+        listOf(
+            PathLockContentClassifier.PKG_INSTAGRAM,
+            PathLockContentClassifier.PKG_YOUTUBE,
+            PathLockContentClassifier.PKG_FACEBOOK,
+            PathLockContentClassifier.PKG_SNAPCHAT,
+        ).forEach { pkg ->
+            val plan = PathLockHomeNavigator.planReturnStep(
+                packageName = pkg,
+                hasVisibleSafeTab = true,
+                hasVisibleInAppBack = true,
+                isPushedViewer = false,
+                backAttemptsUsed = 0,
+            )
+            assertEquals(InAppReturnStep.CLICK_HOME_TAB, plan.step)
+            assertFalse(plan.usesAndroidHomeAction)
+            assertFalse(plan.exitsSocialApp)
+            assertFalse(plan.showOverlay)
+            assertFalse(plan.navigateToPath)
+            assertTrue(plan.keepLockActive)
+            assertTrue(plan.keepMonitoring)
+        }
+
+        // Full-screen viewer with hidden Home tab -> in-app Back button first, then bounded BACK inside pushed viewer only
+        val clickBack = PathLockHomeNavigator.planReturnStep(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            hasVisibleSafeTab = false,
+            hasVisibleInAppBack = true,
+            isPushedViewer = true,
+            backAttemptsUsed = 0,
+        )
+        assertEquals(InAppReturnStep.CLICK_IN_APP_BACK, clickBack.step)
+        assertFalse(clickBack.usesAndroidHomeAction)
+
+        val viewerBack = PathLockHomeNavigator.planReturnStep(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            hasVisibleSafeTab = false,
+            hasVisibleInAppBack = false,
+            isPushedViewer = true,
+            backAttemptsUsed = 0,
+        )
+        assertEquals(InAppReturnStep.PERFORM_BACK_INSIDE_VIEWER, viewerBack.step)
+        assertFalse(viewerBack.usesAndroidHomeAction)
+
+        // Root screen with NO visible Home/Back control -> WAIT_IN_APP (never exit app to launcher!)
+        val waitAtRoot = PathLockHomeNavigator.planReturnStep(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            hasVisibleSafeTab = false,
+            hasVisibleInAppBack = false,
+            isPushedViewer = false,
+            backAttemptsUsed = 0,
+        )
+        assertEquals(InAppReturnStep.WAIT_IN_APP, waitAtRoot.step)
+        assertFalse(waitAtRoot.usesAndroidHomeAction)
+        assertFalse(waitAtRoot.exitsSocialApp)
+
+        // Exhausted back attempts inside pushed viewer -> WAIT_IN_APP (prevents infinite back-to-launcher loop)
+        val exhausted = PathLockHomeNavigator.planReturnStep(
+            packageName = PathLockContentClassifier.PKG_YOUTUBE,
+            hasVisibleSafeTab = false,
+            hasVisibleInAppBack = false,
+            isPushedViewer = true,
+            backAttemptsUsed = PathLockHomeNavigator.MAX_BACK_ATTEMPTS,
+        )
+        assertEquals(InAppReturnStep.WAIT_IN_APP, exhausted.step)
+
+        // TikTok pushed video viewer (from Search/Profile) prefers popping back to Search/Profile
+        val ttPushed = PathLockHomeNavigator.planReturnStep(
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            hasVisibleSafeTab = true,
+            hasVisibleInAppBack = true,
+            isPushedViewer = true,
+            backAttemptsUsed = 0,
+        )
+        assertEquals(InAppReturnStep.CLICK_IN_APP_BACK, ttPushed.step)
+
+        // TikTok NEVER treats its Home/For You/Following tabs as safe click targets
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, "home_tab", "Home"))
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, "for_you_tab", "For You"))
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, "following_tab", "Following"))
+        assertTrue(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, "explore_tab", "Explore"))
+        assertTrue(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, "profile_tab", "Profile"))
+
+        // Instagram/YouTube/Facebook/Snapchat safe tab guards
+        assertTrue(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_INSTAGRAM, "feed_tab", "Home"))
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_INSTAGRAM, "clips_tab", "Reels"))
+        assertTrue(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_YOUTUBE, "pivot_home", "Home"))
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_YOUTUBE, "pivot_shorts", "Shorts"))
+        assertTrue(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_FACEBOOK, "feed_tab", "Home"))
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_FACEBOOK, "reels_tab", "Reels"))
+        assertTrue(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_SNAPCHAT, "ngs_camera_icon_container", "Camera"))
+        assertFalse(PathLockHomeNavigator.isSafeTabCandidate(PathLockContentClassifier.PKG_SNAPCHAT, "spotlight_tab", "Spotlight"))
+    }
+
+    @Test
+    fun destinationVerification_confirmsSafeHomeAndPreventsReturnLoops() {
+        val igHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("feed_timeline"),
+            selectedLabels = setOf("Home"),
+        )
+        val igReels = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("clips_viewer_view_pager"),
+            selectedLabels = setOf("Reels"),
+        )
+        val ytHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_YOUTUBE,
+            viewIds = setOf("home_feed"),
+            selectedLabels = setOf("Home"),
+        )
+        val fbHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_FACEBOOK,
+            viewIds = setOf("news_feed"),
+            selectedLabels = setOf("Home"),
+        )
+        val snapCamera = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+            viewIds = setOf("camera_preview"),
+            selectedLabels = setOf("Camera"),
+        )
+        val ttForYou = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            selectedLabels = setOf("Home", "For You"),
+        )
+        val ttExplore = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+            viewIds = setOf("explore_grid"),
+            selectedLabels = setOf("Explore"),
+        )
+
+        assertTrue(PathLockHomeNavigator.isVerifiedSafeHomeDestination(igHome, PathLockContentClassifier.classify(igHome)))
+        assertFalse(PathLockHomeNavigator.isVerifiedSafeHomeDestination(igReels, PathLockContentClassifier.classify(igReels)))
+        assertTrue(PathLockHomeNavigator.isVerifiedSafeHomeDestination(ytHome, PathLockContentClassifier.classify(ytHome)))
+        assertTrue(PathLockHomeNavigator.isVerifiedSafeHomeDestination(fbHome, PathLockContentClassifier.classify(fbHome)))
+        assertTrue(PathLockHomeNavigator.isVerifiedSafeHomeDestination(snapCamera, PathLockContentClassifier.classify(snapCamera)))
+        assertFalse(PathLockHomeNavigator.isVerifiedSafeHomeDestination(ttForYou, PathLockContentClassifier.classify(ttForYou)))
+        assertTrue(PathLockHomeNavigator.isVerifiedSafeHomeDestination(ttExplore, PathLockContentClassifier.classify(ttExplore)))
+
+        // End-to-end guard cycle: Reels -> RETURN_TO_APP_HOME -> trailing event suppressed -> verified Home resets cleanly -> next Reels tap enforces again.
+        val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+        val block = PathLockContentClassifier.classify(igReels)
+        val d1 = controller.evaluate(true, igReels.packageName, block, nowMs = 1_000L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, d1.action)
+        assertFalse(d1.usesAndroidHomeAction)
+        assertFalse(d1.exitsSocialApp)
+
+        val d2 = controller.evaluate(true, igReels.packageName, block, nowMs = 1_200L)
+        assertEquals(EnforcementAction.SUPPRESSED_DUPLICATE, d2.action)
+
+        val homeResult = PathLockContentClassifier.classify(igHome)
+        assertTrue(PathLockHomeNavigator.isVerifiedSafeHomeDestination(igHome, homeResult))
+        val d3 = controller.evaluate(true, igHome.packageName, homeResult, nowMs = 1_350L)
+        assertEquals(EnforcementAction.NONE, d3.action)
+        assertFalse(controller.isGuardActive())
+
+        val d4 = controller.evaluate(true, igReels.packageName, block, nowMs = 1_450L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, d4.action)
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. Search false-positive regressions across Instagram and all 5 apps
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun searchRegression_instagramSearchButtonGridTypingAndResultsStayAllowed() {
+        val igHome = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("feed_timeline", "search_tab", "clips_tab"),
+            selectedLabels = setOf("Home"),
+            structuralLabels = setOf("Home", "Search and explore", "Reels", "Profile"),
+        )
+
+        // 1. Tapping Instagram Search button/tab/bar MUST be recognized as safe Search navigation.
+        val igSearchClicks = listOf(
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("search_tab"), clickedLabels = setOf("Search and explore")),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("tab_search"), clickedLabels = setOf("Search")),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("action_bar_search_edit_text")),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Search, tab 2 of 5")),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("بحث واستكشاف")),
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedLabels = setOf("Rechercher")),
+        )
+        igSearchClicks.forEach { click ->
+            assertTrue("Expected safe Search nav click for $click", PathLockContentClassifier.isSafeSearchNavigationClick(click))
+            assertNull("Must not block Instagram Search click $click", PathLockContentClassifier.classifyNavigationClick(click, igHome))
+        }
+
+        // 2. Instagram Search/Explore page with real preview/grid/overlay IDs and filter chips MUST stay allowed.
+        val igAllowedScreens = listOf(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("search_tab", "action_bar_search_edit_text", "explore_grid", "clips_item_container", "clips_overlay", "clips_video_container", "clips_thumbnail"),
+                selectedLabels = setOf("Search and explore"),
+                structuralLabels = setOf("Home", "Search and explore", "Reels", "Profile"),
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                className = "com.instagram.explore.fragment.ExploreFragment",
+                viewIds = setOf("clips_item_overlay", "clips_overlay", "clips_video_container"),
+                isClassFromCurrentEvent = true,
+            ),
+            // Typing a query inside Search (bottom bar hidden, editable focused).
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("action_bar_search_edit_text", "search_typeahead_list"),
+                isEditableFocused = true,
+            ),
+            // Search results page with "Reels" filter chip & preview cards (bottom bar hidden, selectedLabels empty).
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("action_bar_search_edit_text", "search_results", "clips_audio_attribution", "clips_caption", "clips_thumbnail"),
+                structuralLabels = setOf("Top", "Accounts", "Reels", "Audio", "Tags", "Places"),
+            ),
+            // Search result profile / photo / ordinary video post.
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("search_results", "row_feed_photo_imageview"),
+                selectedLabels = setOf("Search"),
+                structuralLabels = setOf("Photo by @friend", "Video by @channel"),
+            ),
+        )
+        igAllowedScreens.forEach { ctx ->
+            val res = PathLockContentClassifier.classify(ctx)
+            assertNotEquals("Must NOT block Instagram Search screen $ctx (got $res)", LockDecision.BLOCK_DISTRACTION, res.decision)
+        }
+
+        // 3. Opening an ACTUAL restricted Reel from Instagram Search OR tapping Reels tab MUST still block and return Home.
+        val igSearchScreen = ScreenClassificationContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            viewIds = setOf("action_bar_search_edit_text", "search_results"),
+            selectedLabels = setOf("Search and explore"),
+        )
+        val reelFromSearchClick = NavigationClickContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            clickedViewIds = setOf("clips_thumbnail"),
+            clickedLabels = setOf("Reel by @creator"),
+        )
+        assertFalse(PathLockContentClassifier.isSafeSearchNavigationClick(reelFromSearchClick))
+        assertEquals(
+            LockDecision.BLOCK_DISTRACTION,
+            PathLockContentClassifier.classifyNavigationClick(reelFromSearchClick, igSearchScreen)?.decision,
+        )
+
+        val reelsTabClick = NavigationClickContext(
+            packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+            clickedViewIds = setOf("clips_tab"),
+            clickedLabels = setOf("Reels, tab 4 of 5"),
+        )
+        assertFalse(PathLockContentClassifier.isSafeSearchNavigationClick(reelsTabClick))
+        assertEquals(
+            LockDecision.BLOCK_DISTRACTION,
+            PathLockContentClassifier.classifyNavigationClick(reelsTabClick, igSearchScreen)?.decision,
+        )
+
+        val activeReelViewerAfterSearch = PathLockContentClassifier.classify(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_viewer_view_pager", "clips_ufi_container"),
+                selectedLabels = setOf("Search and explore"),
+            ),
+        )
+        assertEquals(LockDecision.BLOCK_DISTRACTION, activeReelViewerAfterSearch.decision)
+        val controller = PathLockEnforcementController(cooldownMs = 1_500L)
+        val enforce = controller.evaluate(true, PathLockContentClassifier.PKG_INSTAGRAM, activeReelViewerAfterSearch, nowMs = 2_000L)
+        assertEquals(EnforcementAction.RETURN_TO_APP_HOME, enforce.action)
+        assertFalse(enforce.usesAndroidHomeAction)
+        assertFalse(enforce.exitsSocialApp)
+    }
+
+    @Test
+    fun searchRegression_allFiveAppsAllowSearchAndBlockRestrictedViewersFromSearch() {
+        val searchClicks = listOf(
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("search_tab"), clickedLabels = setOf("Search and explore")),
+            NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedViewIds = setOf("search_btn"), clickedLabels = setOf("Search")),
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedViewIds = setOf("menu_search"), clickedLabels = setOf("Search YouTube")),
+            NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK, clickedViewIds = setOf("search_button"), clickedLabels = setOf("Search")),
+            NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedViewIds = setOf("ngs_search_icon_container"), clickedLabels = setOf("Search")),
+        )
+        searchClicks.forEach { click ->
+            assertTrue("Expected safe Search click for $click", PathLockContentClassifier.isSafeSearchNavigationClick(click))
+            assertNull(
+                "Must allow Search button click for $click",
+                PathLockContentClassifier.classifyNavigationClick(click, ScreenClassificationContext(click.packageName)),
+            )
+        }
+
+        // Restricted card IDs inside Search must NOT be treated as safe Search navigation.
+        val restrictedResultClicks = listOf(
+            NavigationClickContext(PathLockContentClassifier.PKG_INSTAGRAM, clickedViewIds = setOf("clips_thumbnail")),
+            NavigationClickContext(PathLockContentClassifier.PKG_TIKTOK_GLOBAL, clickedViewIds = setOf("search_video_card")),
+            NavigationClickContext(PathLockContentClassifier.PKG_YOUTUBE, clickedViewIds = setOf("shorts_lockup")),
+            NavigationClickContext(PathLockContentClassifier.PKG_FACEBOOK, clickedViewIds = setOf("reels_card")),
+            NavigationClickContext(PathLockContentClassifier.PKG_SNAPCHAT, clickedViewIds = setOf("spotlight_card")),
+        )
+        restrictedResultClicks.forEach { click ->
+            assertFalse("Restricted result card must NOT be safe Search click: $click", PathLockContentClassifier.isSafeSearchNavigationClick(click))
+        }
+
+        // Search pages with preview/shelf/badge/card IDs & filter chips MUST remain allowed on all 5 apps.
+        val allowedSearchPages = listOf(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                viewIds = setOf("search_result_list", "et_search_kw", "search_video_card", "aweme_card"),
+                selectedLabels = setOf("Search"),
+                structuralLabels = setOf("Top", "Videos", "Users", "Sounds"),
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("search_results", "shorts_shelf", "shorts_lockup", "reel_player_badge"),
+                selectedLabels = setOf("Search"),
+                structuralLabels = setOf("All", "Shorts", "Videos", "Channels"),
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                viewIds = setOf("search_results", "fb_shorts_shelf", "fb_shorts_card", "reels_card"),
+                selectedLabels = setOf("Search"),
+                structuralLabels = setOf("All", "Posts", "Reels", "Videos", "People"),
+            ),
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                viewIds = setOf("search_results", "spotlight_card", "spotlight_tile"),
+                selectedLabels = setOf("Search"),
+                structuralLabels = setOf("Friends", "Stories", "Spotlight"),
+            ),
+        )
+        allowedSearchPages.forEach { ctx ->
+            val res = PathLockContentClassifier.classify(ctx)
+            assertNotEquals("Must NOT block Search page $ctx (got $res)", LockDecision.BLOCK_DISTRACTION, res.decision)
+        }
+
+        // Actual restricted viewers opened FROM Search MUST still be blocked across all 5 apps.
+        val blockedViewersFromSearch = listOf(
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_INSTAGRAM,
+                viewIds = setOf("clips_viewer_view_pager"),
+                selectedLabels = setOf("Search"),
+            ) to "instagram:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                className = "com.ss.android.ugc.aweme.detail.ui.AwemeDetailActivity",
+                isClassFromCurrentEvent = true,
+            ) to "tiktok:for_you_feed",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_TIKTOK_GLOBAL,
+                viewIds = setOf("search_video_pager"),
+                selectedLabels = setOf("Search"),
+            ) to "tiktok:for_you_feed",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_YOUTUBE,
+                viewIds = setOf("reel_player_page_container", "reel_sequence_controller"),
+                selectedLabels = setOf("Search"),
+            ) to "youtube:shorts",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_FACEBOOK,
+                viewIds = setOf("fb_shorts_viewer"),
+                selectedLabels = setOf("Search"),
+            ) to "facebook:reels",
+            ScreenClassificationContext(
+                packageName = PathLockContentClassifier.PKG_SNAPCHAT,
+                viewIds = setOf("opera_spotlight_viewer"),
+                selectedLabels = setOf("Search"),
+            ) to "snapchat:spotlight",
+        )
+        blockedViewersFromSearch.forEach { (ctx, expectedKey) ->
+            val res = PathLockContentClassifier.classify(ctx)
+            assertEquals("Expected BLOCK for restricted viewer from Search $ctx (got $res)", LockDecision.BLOCK_DISTRACTION, res.decision)
+            assertEquals(expectedKey, "${res.platformId}:${res.category}")
         }
     }
 }

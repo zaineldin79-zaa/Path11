@@ -13,8 +13,11 @@ import {
   type RegisterInput,
   type RegisterOutcome,
   type ResetTokenRecord,
+  type AppLanguageCode,
   type SetPasswordInput,
+  type UserVoltProfile,
   type VoltActionConsumeResult,
+  type VoltRole,
   type WeeklyReportResult,
 } from "./types.js";
 
@@ -291,6 +294,29 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
         eventId,
       };
     });
+  }
+
+  async getUserVoltProfile(uid: string, now: Date = new Date()): Promise<UserVoltProfile> {
+    const serverDate = utcDateString(now);
+    const [userSnap, usageSnap] = await Promise.all([
+      this.db.collection("users").doc(uid).get(),
+      this.db.collection("users").doc(uid).collection("voltActionUsage").doc(serverDate).get(),
+    ]);
+
+    const rawRole = String(userSnap.data()?.role ?? "").trim().toUpperCase();
+    const role: VoltRole =
+      rawRole === "TEACHER" ? "teacher" : rawRole === "PARENT" ? "parent" : "student";
+
+    const rawLang = String(userSnap.data()?.language ?? "").trim().toUpperCase();
+    const language: AppLanguageCode =
+      rawLang === "AR" ? "ar" : rawLang === "FR" ? "fr" : "en";
+
+    const rawCount = Number(usageSnap.data()?.countUsed ?? 0);
+    const actionsUsedToday = Number.isFinite(rawCount)
+      ? Math.max(0, Math.min(VOLT_DAILY_ACTION_LIMIT, Math.floor(rawCount)))
+      : 0;
+
+    return { role, language, actionDate: serverDate, actionsUsedToday };
   }
 
   async awardVerifiedPoints(input: AwardPointsRequest): Promise<AwardPointsOutcome> {

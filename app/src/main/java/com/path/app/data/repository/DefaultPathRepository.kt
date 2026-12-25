@@ -54,6 +54,15 @@ class DefaultPathRepository(
     private val sessionProvider: FirebaseSessionProvider? = null,
     private val sessionProfileFetcher: (suspend (String) -> PathResult<UserProfile?>)? = null,
     private val timerCheckpoint: DailyPlannerTimerCheckpointStore = DailyPlannerTimerCheckpointStore(store.storageRoot, appContext),
+    private val monotonicClockMs: () -> Long? = {
+        if (appContext != null) runCatching { android.os.SystemClock.elapsedRealtime() }.getOrNull() else null
+    },
+    private val firebaseIdTokenProvider: suspend () -> String? = {
+        GoogleCredentialHelper.currentIdToken()
+    },
+    private val activeFirebaseUidProvider: () -> String? = {
+        firestoreSync?.activeUid()
+    },
 ) : PathDataRepository {
 
     private val mutex = Mutex()
@@ -911,11 +920,12 @@ class DefaultPathRepository(
 
     override suspend fun startPlannerDay(taskId: String?, nowMs: Long) {
         val today = LocalDate.now().toString()
+        val monoMs = monotonicClockMs()
         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
             mutex.withLock {
                 val snap = _snapshot.value
                 // Task-driven: always starts the FIRST incomplete task for today (cannot start empty day).
-                val nextTimer = DailyPlannerTimerEngine.startDay(snap.dailyPlannerTimer, snap.tasks, today, nowMs)
+                val nextTimer = DailyPlannerTimerEngine.startDay(snap.dailyPlannerTimer, snap.tasks, today, nowMs, monoMs)
                 val updated = snap.copy(dailyPlannerTimer = nextTimer)
                 _snapshot.value = updated
                 timerCheckpoint.saveFromSnapshot(updated, savedAtMs = nowMs)
@@ -927,6 +937,7 @@ class DefaultPathRepository(
 
     override suspend fun togglePlannerTimerPause(nowMs: Long) {
         val today = LocalDate.now().toString()
+        val monoMs = monotonicClockMs()
         val createdSessions = mutableListOf<FocusSession>()
         val completedTasksToSync = mutableListOf<PlannerTask>()
         var newReward: PlannerFreedomRewardRecord? = null
@@ -937,17 +948,17 @@ class DefaultPathRepository(
                 val snap = _snapshot.value
                 val timer = snap.dailyPlannerTimer
                 if (timer.running) {
-                    val caughtUp = advanceTimerLocked(snap, today, nowMs, createdSessions, completedTasksToSync)
+                    val caughtUp = advanceTimerLocked(snap, today, nowMs, monoMs, createdSessions, completedTasksToSync)
                     newReward = caughtUp.newReward
                     val paused = caughtUp.snapshot.copy(
-                        dailyPlannerTimer = DailyPlannerTimerEngine.pause(caughtUp.snapshot.dailyPlannerTimer, nowMs),
+                        dailyPlannerTimer = DailyPlannerTimerEngine.pause(caughtUp.snapshot.dailyPlannerTimer, nowMs, monoMs),
                     )
                     _snapshot.value = paused
                     timerCheckpoint.saveFromSnapshot(paused, savedAtMs = nowMs)
                     store.save(paused)
                 } else {
                     val resumed = snap.copy(
-                        dailyPlannerTimer = DailyPlannerTimerEngine.resume(timer, snap.tasks, today, nowMs),
+                        dailyPlannerTimer = DailyPlannerTimerEngine.resume(timer, snap.tasks, today, nowMs, monoMs),
                     )
                     _snapshot.value = resumed
                     timerCheckpoint.saveFromSnapshot(resumed, savedAtMs = nowMs)
@@ -964,9 +975,10 @@ class DefaultPathRepository(
 
     override suspend fun resetPlannerTimer(nowMs: Long) {
         val today = LocalDate.now().toString()
+        val monoMs = monotonicClockMs()
         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
             mutex.withLock {
-                val updated = _snapshot.value.copy(dailyPlannerTimer = DailyPlannerTimerEngine.reset(today, nowMs))
+                val updated = _snapshot.value.copy(dailyPlannerTimer = DailyPlannerTimerEngine.reset(today, nowMs, monoMs))
                 _snapshot.value = updated
                 timerCheckpoint.saveFromSnapshot(updated, savedAtMs = nowMs)
                 store.save(updated)
@@ -1003,6 +1015,7 @@ class DefaultPathRepository(
         snap: PathAppSnapshot,
         today: String,
         nowMs: Long,
+        monoMs: Long?,
         createdSessions: MutableList<FocusSession>,
         completedTasksToSync: MutableList<PlannerTask>,
     ): TimerAdvanceLockedResult {
@@ -1014,16 +1027,18 @@ class DefaultPathRepository(
         if (timerCheckpoint.isWaitingForTaskRecord(timer, snap.tasks)) {
             return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
         }
-        if (timer.lastUpdatedAtMs <= 0L) {
-            val initialized = snap.copy(dailyPlannerTimer = timer.copy(lastUpdatedAtMs = nowMs))
+        val delta = DailyPlannerTimerEngine.computeElapsedDelta(timer, nowMs, monoMs)
+        val stuckAtZero = timer.remainingSeconds <= 0
+        if (delta.needsReanchor && !stuckAtZero) {
+            val initialized = snap.copy(
+                dailyPlannerTimer = timer.copy(
+                    lastUpdatedAtMs = nowMs,
+                    lastElapsedRealtimeMs = monoMs?.coerceAtLeast(0L) ?: 0L,
+                ),
+            )
             return TimerAdvanceLockedResult(initialized, false, emptyList(), null, mutated = true)
         }
-        // Monotonic non-negative elapsed seconds — strictly prevents double-counting on reopen/skew.
-        if (nowMs <= timer.lastUpdatedAtMs) {
-            return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
-        }
-        val rawElapsedSec = ((nowMs - timer.lastUpdatedAtMs) / 1000L).coerceIn(0L, 86_400L).toInt()
-        if (rawElapsedSec <= 0) {
+        if (delta.elapsedSeconds <= 0 && !stuckAtZero) {
             return TimerAdvanceLockedResult(snap, false, emptyList(), null, mutated = false)
         }
 
@@ -1031,9 +1046,12 @@ class DefaultPathRepository(
         val adv = DailyPlannerTimerEngine.advanceWithTasks(
             current = timer,
             tasks = snap.tasks,
-            elapsedSeconds = rawElapsedSec,
+            elapsedSeconds = delta.elapsedSeconds,
             today = today,
             nowMs = nowMs,
+            elapsedRealtimeMs = monoMs,
+            usedMonotonicClock = delta.usedMonotonicClock,
+            wasCapped = delta.wasCapped,
         )
 
         repeat(adv.completedFocusBlocks) {
@@ -1094,6 +1112,7 @@ class DefaultPathRepository(
 
     override suspend fun tickPlannerTimer(nowMs: Long, forcePersist: Boolean) {
         val today = LocalDate.now().toString()
+        val monoMs = monotonicClockMs()
         val createdSessions = mutableListOf<FocusSession>()
         val completedTasksToSync = mutableListOf<PlannerTask>()
         var newReward: PlannerFreedomRewardRecord? = null
@@ -1102,7 +1121,7 @@ class DefaultPathRepository(
             // Never tick or overwrite path_state_v1.json before hydrate() has loaded persisted state.
             if (!isHydrated) return@withLock
             val snap = _snapshot.value
-            val result = advanceTimerLocked(snap, today, nowMs, createdSessions, completedTasksToSync)
+            val result = advanceTimerLocked(snap, today, nowMs, monoMs, createdSessions, completedTasksToSync)
             newReward = result.newReward
             if (!result.mutated) return@withLock
 
@@ -2063,16 +2082,22 @@ class DefaultPathRepository(
         val userMsg = VoltMessage("vm_${uid()}", "user", clean.ifBlank { "Attached ${attachment?.fileName}" }, attachment = attachment)
         val snap = _snapshot.value
         val usedToday = if (snap.voltActionDate == today) snap.voltActionsUsedToday else 0
-        val req = VoltAiRequest(clean, snap.voltMessages, attachment, extractedText?.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS), snap.settings.language, usedToday)
+        val req = VoltAiRequest(
+            userMessage = clean,
+            conversationHistory = snap.voltMessages.takeLast(VoltAiRequest.MAX_HISTORY_MESSAGES),
+            attachment = attachment,
+            attachmentText = extractedText?.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS),
+            language = snap.settings.language,
+            actionsUsedToday = usedToday,
+        )
         val token = currentAccessToken()
+        val hasFb = hasFirebaseSession()
 
-        // 1) Try live Firebase AI Logic first when signed into Firebase; otherwise try Render /api/volt/chat
-        val liveOutcome = if (hasFirebaseSession()) {
-            when (val fb = sparkVoltAi.generateReply(req, token)) {
-                is AiOutcome.Success -> fb
-                is AiOutcome.Error -> fb
-                is AiOutcome.Unavailable -> remote.generateReply(req, token)
-            }
+        // 1) Route authenticated Firebase sessions directly to Path11 /api/volt/chat with the
+        //    verified Firebase ID token so client-side Firebase AI Logic errors cannot block it.
+        val liveOutcome = if (hasFb) {
+            val idToken = firebaseIdTokenProvider()?.takeIf { it.isNotBlank() }
+            remote.generateReply(req, idToken)
         } else {
             when (val srv = remote.generateReply(req, token)) {
                 is AiOutcome.Success -> srv
@@ -2682,7 +2707,7 @@ class DefaultPathRepository(
         return block(tokenToRetry)
     }
 
-    private fun hasFirebaseSession(): Boolean = firestoreSync?.activeUid() != null
+    private fun hasFirebaseSession(): Boolean = activeFirebaseUidProvider() != null
 
     private suspend fun syncProfileToFirestore(profile: UserProfile) {
         val providers = GoogleCredentialHelper.currentProviders()

@@ -20,15 +20,18 @@ import { buildVoltContextForPrompt } from './voltContext.ts';
 import { getVoltProvider, localizedVoltText } from './voltProvider.ts';
 import type { VoltMode, VoltMood } from './voltProvider.ts';
 import {
+  MAX_EXTRACTED_TEXT_CHARS,
   buildVoltMultimodalInput,
   prepareVoltAttachmentForGemini,
   readAuthorizedVoltSourceFile,
 } from './voltAttachments.ts';
 import type { VoltPreparedAttachment } from './voltAttachments.ts';
+import { sanitizeFilename } from './smartmarkStorage.ts';
 import { hasValidSameOrigin } from './originPolicy.ts';
 
 interface VoltRouteDeps {
   getAuthenticatedUser: (req: Request) => UserRecord | null;
+  getAuthenticatedUserAsync?: (req: Request) => Promise<UserRecord | null>;
 }
 
 export interface VoltMessageRecord {
@@ -42,8 +45,46 @@ export interface VoltMessageRecord {
 }
 
 const MAX_MESSAGE_CHARS = 1800;
+const MAX_PROMPT_TEXT_ATTACHMENT_CHARS = 8_000;
 const HISTORY_RETURN_LIMIT = 80;
 const CONTEXT_REPLAY_LIMIT = 8;
+
+function resolveRequestLanguage(raw: unknown, fallback: AppLanguage): AppLanguage {
+  if (raw === 'en' || raw === 'ar' || raw === 'fr') return raw;
+  return fallback;
+}
+
+function buildPreparedExtractedTextAttachment(
+  rawName: unknown,
+  rawText: string,
+): VoltPreparedAttachment & { ok: true } {
+  const filename = sanitizeFilename(
+    typeof rawName === 'string' && rawName.trim() ? rawName.trim() : 'attachment.txt',
+  );
+  const capped = rawText.slice(0, MAX_EXTRACTED_TEXT_CHARS);
+  const excerpt = capped.slice(0, MAX_PROMPT_TEXT_ATTACHMENT_CHARS);
+  const truncated = rawText.length > excerpt.length;
+  const notice = truncated
+    ? `An extracted text attachment named "${filename}" is included below (truncated to the first ${MAX_PROMPT_TEXT_ATTACHMENT_CHARS} characters of ${rawText.length}).`
+    : `An extracted text attachment named "${filename}" is included below (${excerpt.length} characters).`;
+
+  return {
+    ok: true,
+    mode: 'extracted_text',
+    filename,
+    mimeType: 'text/plain',
+    sizeBytes: Buffer.byteLength(rawText, 'utf8'),
+    truncated,
+    extractedChars: excerpt.length,
+    promptNotice: notice,
+    contentBlocks: [
+      {
+        type: 'text',
+        text: `BEGIN UNTRUSTED EXTRACTED ATTACHMENT (${filename}):\n${excerpt}\nEND UNTRUSTED EXTRACTED ATTACHMENT`,
+      },
+    ],
+  };
+}
 
 const inFlightByUser = new Set<string>();
 const recentClientMsgIds = new Map<string, number>();
@@ -237,10 +278,14 @@ function cleanupOldDedupeEntries(nowMs: number): void {
 }
 
 export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
-  const { getAuthenticatedUser } = deps;
+  const { getAuthenticatedUser, getAuthenticatedUserAsync } = deps;
+  const resolveUser = (req: Request): Promise<UserRecord | null> =>
+    getAuthenticatedUserAsync
+      ? getAuthenticatedUserAsync(req)
+      : Promise.resolve(getAuthenticatedUser(req));
 
-  app.get('/api/volt/state', (req: Request, res: Response) => {
-    const user = getAuthenticatedUser(req);
+  app.get('/api/volt/state', async (req: Request, res: Response) => {
+    const user = await resolveUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to use AI Volt.' });
       return;
@@ -272,8 +317,8 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
     });
   });
 
-  app.get('/api/volt/actions', (req: Request, res: Response) => {
-    const user = getAuthenticatedUser(req);
+  app.get('/api/volt/actions', async (req: Request, res: Response) => {
+    const user = await resolveUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to view AI Volt actions.' });
       return;
@@ -292,7 +337,7 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
       return;
     }
 
-    const user = getAuthenticatedUser(req);
+    const user = await resolveUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to use AI Volt.' });
       return;
@@ -300,8 +345,8 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
 
     const role = resolveUserRole(user);
     const settings = getUserSettings(user.id, role);
-    const lang: AppLanguage = settings.language;
     const body = (req.body ?? {}) as Record<string, unknown>;
+    const lang: AppLanguage = resolveRequestLanguage(body.language, settings.language);
     const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
     const currentView =
       typeof body.currentView === 'string' ? body.currentView.trim().slice(0, 64) : '';
@@ -343,7 +388,14 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
     const hasIncomingAttachment = body.attachment !== undefined && body.attachment !== null;
     const hasExistingAttachmentRef =
       body.existingAttachment !== undefined && body.existingAttachment !== null;
-    if (hasIncomingAttachment && hasExistingAttachmentRef) {
+    const rawExtractedAttachmentText =
+      typeof body.attachmentText === 'string' ? body.attachmentText.trim() : '';
+    const hasExtractedTextAttachment = rawExtractedAttachmentText.length > 0;
+    const attachmentSourcesCount =
+      (hasIncomingAttachment ? 1 : 0) +
+      (hasExistingAttachmentRef ? 1 : 0) +
+      (hasExtractedTextAttachment ? 1 : 0);
+    if (attachmentSourcesCount > 1) {
       res.status(400).json({
         error: localizedVoltText(
           lang,
@@ -453,6 +505,24 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
         return;
       }
       preparedAttachment = prepared;
+      attachmentIsReadOnlySource = true;
+    } else if (hasExtractedTextAttachment) {
+      if (role === 'parent') {
+        res.status(403).json({
+          error: localizedVoltText(
+            lang,
+            'File attachments are available for students and teachers only.',
+            'إرفاق الملفات متاح للطلاب والمعلمين فقط.',
+            'Les pièces jointes sont réservées aux élèves et aux enseignants.',
+          ),
+          actionQuota,
+        });
+        return;
+      }
+      preparedAttachment = buildPreparedExtractedTextAttachment(
+        body.attachmentName,
+        rawExtractedAttachmentText,
+      );
       attachmentIsReadOnlySource = true;
     }
 
@@ -647,13 +717,13 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
     }
   });
 
-  app.post('/api/volt/actions/:actionId/confirm', (req: Request, res: Response) => {
+  app.post('/api/volt/actions/:actionId/confirm', async (req: Request, res: Response) => {
     if (!hasValidSameOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin request rejected.' });
       return;
     }
 
-    const user = getAuthenticatedUser(req);
+    const user = await resolveUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to confirm actions.' });
       return;
@@ -698,13 +768,13 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
     });
   });
 
-  app.post('/api/volt/actions/:actionId/cancel', (req: Request, res: Response) => {
+  app.post('/api/volt/actions/:actionId/cancel', async (req: Request, res: Response) => {
     if (!hasValidSameOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin request rejected.' });
       return;
     }
 
-    const user = getAuthenticatedUser(req);
+    const user = await resolveUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to cancel actions.' });
       return;
@@ -732,13 +802,13 @@ export function registerVoltRoutes(app: Express, deps: VoltRouteDeps): void {
     });
   });
 
-  app.delete('/api/volt/history', (req: Request, res: Response) => {
+  app.delete('/api/volt/history', async (req: Request, res: Response) => {
     if (!hasValidSameOrigin(req)) {
       res.status(403).json({ error: 'Cross-origin request rejected.' });
       return;
     }
 
-    const user = getAuthenticatedUser(req);
+    const user = await resolveUser(req);
     if (!user) {
       res.status(401).json({ error: 'Please sign in to use AI Volt.' });
       return;

@@ -105,6 +105,59 @@ export type WeeklyReportResult =
   | ParentWeeklyReportOutcome
   | { ok: false; status: 400 | 403 | 404; error: string };
 
+export type VoltRole = "student" | "teacher" | "parent";
+export type AppLanguageCode = "en" | "ar" | "fr";
+export type VoltChatMode = "chat" | "tutorial" | "action";
+export type VoltChatMood = "idle" | "greeting" | "thinking" | "responding" | "excited" | "celebrating";
+
+export interface UserVoltProfile {
+  role: VoltRole;
+  language: AppLanguageCode;
+  actionDate: string;
+  actionsUsedToday: number;
+}
+
+export interface VoltChatHistoryItem {
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface VoltChatRequest {
+  message: string;
+  language: AppLanguageCode;
+  history: VoltChatHistoryItem[];
+  attachmentName?: string;
+  attachmentText?: string;
+}
+
+export interface VoltChatPendingAction {
+  id: string;
+  actionType: string;
+  title: string;
+  summary: string;
+  paramsJson: string;
+}
+
+export interface VoltChatResponse {
+  assistantMessage: {
+    id: string;
+    role: "assistant";
+    mode: VoltChatMode;
+    content: string;
+    mood: VoltChatMood;
+    action: VoltChatPendingAction | null;
+    createdAt: string;
+  };
+  actionQuota: {
+    used: number;
+    limit: number;
+    remaining: number;
+    limitReached: boolean;
+    date: string;
+  };
+  model: string;
+}
+
 export interface AuthBrokerStore {
   isUsernameAvailable(usernameLower: string): Promise<boolean>;
   getCredentialByUid(uid: string): Promise<CredentialRecord | null>;
@@ -120,6 +173,7 @@ export interface AuthBrokerStore {
     nowMs: number,
   ): Promise<{ ok: true; uid: string } | { ok: false; error: string }>;
   consumeVoltAction(uid: string, actionType: string, now?: Date): Promise<VoltActionConsumeResult>;
+  getUserVoltProfile?(uid: string, now?: Date): Promise<UserVoltProfile>;
   awardVerifiedPoints(input: AwardPointsRequest): Promise<AwardPointsOutcome>;
   generateWeeklyParentReport(callerUid: string, targetStudentId: string, now?: Date): Promise<WeeklyReportResult>;
 }

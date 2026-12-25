@@ -42,6 +42,7 @@ sealed interface MobileRefreshResponse {
  */
 class RenderPathGateway(
     private val baseUrl: String = BuildConfig.PATH_RENDER_API_BASE.trimEnd('/'),
+    private val voltBaseUrl: String = BuildConfig.PATH_AUTH_BROKER_BASE.trim().trimEnd('/'),
 ) : CloudSyncAdapter, VoltAiEngine, SmartMarkAiEngine {
 
     private val json = Json { ignoreUnknownKeys = true }
@@ -51,10 +52,14 @@ class RenderPathGateway(
         .readTimeout(18, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .build()
+    private val voltClient = client.newBuilder()
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
 
     override val backendName: String = "Render ($baseUrl)"
-    override val providerName: String = "Render Backend AI Gateway"
+    override val providerName: String = "Path11 VOLT AI Gateway"
     override val isConfigured: Boolean = baseUrl.startsWith("https://")
+    internal val configuredVoltBaseUrl: String get() = voltBaseUrl
 
     override suspend fun ping(): Boolean = healthCheck()
 
@@ -367,52 +372,89 @@ class RenderPathGateway(
         withContext(Dispatchers.IO) {
             if (sessionToken.isNullOrBlank()) {
                 return@withContext AiOutcome.Unavailable(
-                    "Sign in online (Render backend) or enable Firebase AI Logic (Spark) for live VOLT AI replies."
+                    "Sign in to PATH to use live AI VOLT replies."
+                )
+            }
+            val isAllowedVoltHost = voltBaseUrl.startsWith("https://") ||
+                voltBaseUrl.startsWith("http://127.0.0.1") ||
+                voltBaseUrl.startsWith("http://10.0.2.2")
+            if (!isAllowedVoltHost) {
+                return@withContext AiOutcome.Unavailable(
+                    "VOLT backend URL is not configured securely."
                 )
             }
             val start = System.currentTimeMillis()
             runCatching {
+                val trimmedHistory = request.trimmedHistory()
                 val payload = buildJsonObject {
                     put("message", request.userMessage)
                     put("language", request.language.name.lowercase())
+                    if (trimmedHistory.isNotEmpty()) {
+                        putJsonArray("history") {
+                            trimmedHistory.forEach { msg ->
+                                addJsonObject {
+                                    put("role", if (msg.role == "assistant") "assistant" else "user")
+                                    put("content", msg.content)
+                                }
+                            }
+                        }
+                    }
                     request.attachment?.let { att ->
                         put("attachmentName", att.fileName)
                         put("attachmentText", request.attachmentText.orEmpty().take(PathConstants.MAX_EXTRACTED_TEXT_CHARS))
                     }
                 }.toString()
                 val req = Request.Builder()
-                    .url("$baseUrl/api/volt/chat")
+                    .url("${voltBaseUrl.trim().trimEnd('/')}/api/volt/chat")
                     .header("Authorization", "Bearer $sessionToken")
                     .post(payload.toRequestBody(mediaJson))
                     .build()
-                client.newCall(req).execute().use { resp ->
+                voltClient.newCall(req).execute().use { resp ->
                     val body = resp.body?.string().orEmpty()
                     if (!resp.isSuccessful) {
-                        val err = extractError(body, "VOLT backend returned HTTP ${resp.code}.")
-                        return@use if (resp.code == 503 || resp.code == 502) {
-                            AiOutcome.Unavailable(err)
-                        } else {
-                            AiOutcome.Error(err)
+                        val fallbackErr = "VOLT backend returned HTTP ${resp.code}."
+                        val err = extractError(body, fallbackErr)
+                        return@use when (resp.code) {
+                            401 -> AiOutcome.Error(formatVoltAuthError(request.language, isForbidden = false))
+                            403 -> AiOutcome.Error(formatVoltAuthError(request.language, isForbidden = true))
+                            404 -> AiOutcome.Error(formatVoltNotFoundError(request.language))
+                            429 -> {
+                                val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+                                AiOutcome.Error(formatVoltQuotaError(request.language, retryAfterSec))
+                            }
+                            502, 503, 504 -> AiOutcome.Unavailable(err)
+                            else -> AiOutcome.Error(err)
                         }
                     }
                     val obj = json.parseToJsonElement(body).jsonObject
-                    val replyText = obj["reply"]?.jsonPrimitive?.contentOrNull
+                    val assistantObj = obj["assistantMessage"]?.takeUnless { it is JsonNull }?.jsonObject
+                    val replyText = assistantObj?.get("content")?.jsonPrimitive?.contentOrNull
+                        ?: obj["reply"]?.jsonPrimitive?.contentOrNull
                         ?: obj["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
                         ?: obj["content"]?.jsonPrimitive?.contentOrNull
                         ?: return@use AiOutcome.Error("Empty reply from VOLT backend.")
-                    val pendingObj = obj["pendingAction"]?.jsonObject
+                    val pendingObj = assistantObj?.get("action")?.takeUnless { it is JsonNull }?.jsonObject
+                        ?: obj["pendingAction"]?.takeUnless { it is JsonNull }?.jsonObject
                     val pending = pendingObj?.let { p ->
                         VoltPendingAction(
                             id = p["id"]?.jsonPrimitive?.contentOrNull ?: "vact_srv",
                             actionType = p["actionType"]?.jsonPrimitive?.contentOrNull ?: "create_task",
-                            summary = p["summary"]?.jsonPrimitive?.contentOrNull ?: "Apply suggested change",
-                            paramsJson = p["paramsJson"]?.jsonPrimitive?.contentOrNull ?: "{}",
+                            summary = p["summary"]?.jsonPrimitive?.contentOrNull
+                                ?: p["title"]?.jsonPrimitive?.contentOrNull
+                                ?: "Apply suggested change",
+                            paramsJson = p["paramsJson"]?.jsonPrimitive?.contentOrNull
+                                ?: p["title"]?.jsonPrimitive?.contentOrNull
+                                ?: "{}",
                         )
                     }
+                    val mood = parseVoltMood(
+                        raw = assistantObj?.get("mood")?.jsonPrimitive?.contentOrNull,
+                        hasPending = pending != null,
+                    )
                     AiOutcome.Success(
                         data = VoltAiReply(
                             text = replyText,
-                            mood = if (pending != null) VoltMood.EXCITED else VoltMood.RESPONDING,
+                            mood = mood,
                             pendingAction = pending,
                             latencyMs = System.currentTimeMillis() - start,
                         ),
@@ -421,7 +463,7 @@ class RenderPathGateway(
                     )
                 }
             }.getOrElse { ex ->
-                AiOutcome.Unavailable("Render backend unreachable (${ex.message ?: "timeout"}). Live AI requires Render or Firebase Spark.")
+                AiOutcome.Unavailable("VOLT backend unreachable (${ex.message ?: "timeout"}). Please try again shortly.")
             }
         }
 
@@ -703,5 +745,52 @@ class RenderPathGateway(
                 "skipped" -> "skipped"
                 else -> if (actualMinutes != null) "granted" else "skipped"
             }
+
+        internal fun formatVoltQuotaError(language: AppLanguage, retryAfterSeconds: Int?): String = when (language) {
+            AppLanguage.AR -> if (retryAfterSeconds != null) {
+                "وصل AI VOLT إلى حد الاستخدام المؤقت. حاول مجدداً بعد $retryAfterSeconds ثانية."
+            } else {
+                "وصل AI VOLT إلى حد الاستخدام المؤقت. يرجى الانتظار قليلاً ثم المحاولة مرة أخرى."
+            }
+            AppLanguage.FR -> if (retryAfterSeconds != null) {
+                "AI VOLT a atteint une limite temporaire. Réessayez dans ${retryAfterSeconds}s."
+            } else {
+                "AI VOLT a atteint une limite d'utilisation temporaire. Veuillez patienter un instant et réessayer."
+            }
+            AppLanguage.EN -> if (retryAfterSeconds != null) {
+                "AI VOLT hit a temporary usage limit. Please try again in ${retryAfterSeconds}s."
+            } else {
+                "AI VOLT hit a temporary usage limit. Please wait a moment and try again."
+            }
+        }
+
+        internal fun formatVoltAuthError(language: AppLanguage, isForbidden: Boolean): String = when {
+            isForbidden -> when (language) {
+                AppLanguage.AR -> "لا تملك صلاحية تنفيذ هذا الطلب عبر AI VOLT."
+                AppLanguage.FR -> "Vous n'avez pas l'autorisation d'effectuer cette demande avec AI VOLT."
+                AppLanguage.EN -> "You don't have permission to complete this request with AI VOLT."
+            }
+            else -> when (language) {
+                AppLanguage.AR -> "انتهت جلستك أو يتعذر التحقق منها. يرجى تسجيل الدخول مجدداً لاستخدام AI VOLT."
+                AppLanguage.FR -> "Votre session a expiré ou n'a pas pu être vérifiée. Reconnectez-vous pour utiliser AI VOLT."
+                AppLanguage.EN -> "Your sign-in session could not be verified. Please sign in again to use AI VOLT."
+            }
+        }
+
+        internal fun formatVoltNotFoundError(language: AppLanguage): String = when (language) {
+            AppLanguage.AR -> "مسار خدمة AI VOLT (/api/volt/chat) غير متاح على خادم Path11 بعد (HTTP 404). يرجى إعادة نشر أحدث إصدار من auth-broker."
+            AppLanguage.FR -> "Le point d'accès AI VOLT (/api/volt/chat) est introuvable sur Path11 (HTTP 404). Veuillez redéployer auth-broker."
+            AppLanguage.EN -> "AI VOLT endpoint (/api/volt/chat) was not found on Path11 (HTTP 404). Please redeploy the latest auth-broker update."
+        }
+
+        internal fun parseVoltMood(raw: String?, hasPending: Boolean): VoltMood = when (raw?.trim()?.lowercase()) {
+            "greeting" -> VoltMood.GREETING
+            "thinking" -> VoltMood.THINKING
+            "responding" -> VoltMood.RESPONDING
+            "excited" -> VoltMood.EXCITED
+            "celebrating" -> VoltMood.CELEBRATING
+            "idle" -> VoltMood.IDLE
+            else -> if (hasPending) VoltMood.EXCITED else VoltMood.RESPONDING
+        }
     }
 }

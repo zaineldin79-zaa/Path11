@@ -138,9 +138,9 @@ fun DailyPlannerOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
                     val reqMins = selectedHours * DailyPlannerTimerEngine.FOCUS_DURATION_MINUTES
                     Text(
                         lang.tx(
-                            "$selectedHours ${if (selectedHours == 1) "hour" else "hours"} = $selectedHours focus ${if (selectedHours == 1) "session" else "sessions"} (${reqMins}m focus; breaks don't count)",
-                            "$selectedHours ${if (selectedHours == 1) "ساعة" else "ساعات"} = $selectedHours جلسات تركيز ($reqMins دقيقة تركيز؛ الاستراحات لا تُحتسب)",
-                            "$selectedHours h = $selectedHours ${if (selectedHours == 1) "session" else "sessions"} (${reqMins} min focus; pauses exclues)",
+                            "$selectedHours ${if (selectedHours == 1) "hour" else "hours"} = $selectedHours focus ${if (selectedHours == 1) "session" else "sessions"} (${reqMins}m focus; breaks count toward day time)",
+                            "$selectedHours ${if (selectedHours == 1) "ساعة" else "ساعات"} = $selectedHours جلسات تركيز ($reqMins د تركيز؛ الاستراحات تُحتسب ضمن وقت اليوم)",
+                            "$selectedHours h = $selectedHours ${if (selectedHours == 1) "session" else "sessions"} (${reqMins} min focus ; pauses comptées dans la journée)",
                         ),
                         color = colors.textMuted,
                         fontSize = 12.sp,
@@ -500,12 +500,24 @@ private fun DailyPlannerFocusTimerCard(
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 13.5.sp,
             )
+            if (timer.dayStarted || timer.totalElapsedDaySeconds > 0) {
+                Text(
+                    lang.tx(
+                        "Day elapsed: ${DailyPlannerTimerEngine.formatElapsedTime(timer.totalElapsedDaySeconds)} (Focus ${DailyPlannerTimerEngine.formatMinutes(timer.totalFocusSeconds)} · Break ${DailyPlannerTimerEngine.formatMinutes(timer.totalBreakSeconds)})",
+                        "وقت اليوم المنقضي: ${DailyPlannerTimerEngine.formatElapsedTime(timer.totalElapsedDaySeconds)} (تركيز ${DailyPlannerTimerEngine.formatMinutes(timer.totalFocusSeconds)} · استراحة ${DailyPlannerTimerEngine.formatMinutes(timer.totalBreakSeconds)})",
+                        "Temps du jour : ${DailyPlannerTimerEngine.formatElapsedTime(timer.totalElapsedDaySeconds)} (Focus ${DailyPlannerTimerEngine.formatMinutes(timer.totalFocusSeconds)} · Pause ${DailyPlannerTimerEngine.formatMinutes(timer.totalBreakSeconds)})",
+                    ),
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
             if (timer.phase != DailyTimerPhase.FOCUS) {
                 Text(
                     lang.tx(
-                        "Break time does not count toward task focus workload.",
-                        "وقت الاستراحة لا يُحتسب ضمن وقت تركيز المهمة.",
-                        "La pause ne compte pas dans le temps de focus.",
+                        "Break counts toward total elapsed day time, not task focus. Next focus session starts automatically.",
+                        "الاستراحة تُحتسب ضمن إجمالي وقت اليوم لا ضمن تركيز المهمة. تبدأ جلسة التركيز التالية تلقائياً.",
+                        "La pause compte dans le temps du jour, pas dans le focus. La session suivante démarre automatiquement.",
                     ),
                     color = colors.textMuted,
                     fontSize = 11.5.sp,

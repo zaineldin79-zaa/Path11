@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBrokerServer } from "../src/broker.ts";
+import { createGeminiVoltHandler, DEFAULT_VOLT_GEMINI_MODEL } from "../src/volt.ts";
 
 function createMemoryStore() {
   const usernames = new Map(); // lower -> uid
@@ -11,6 +12,7 @@ function createMemoryStore() {
   const awardedKeys = new Set(); // `${sourceType}:${sourceId}:${studentId}`
   const bonusAwarded = new Set(); // `${sourceType}:${sourceId}`
   const parentLinks = new Map(); // `plink_${parentId}_${studentId}` -> "active"|"revoked"
+  const voltProfiles = new Map(); // uid -> { role, language, actionDate, actionsUsedToday }
 
   return {
     usernames,
@@ -18,6 +20,7 @@ function createMemoryStore() {
     resets,
     voltUsage,
     parentLinks,
+    voltProfiles,
     async isUsernameAvailable(lower) {
       return !usernames.has(lower);
     },
@@ -104,6 +107,17 @@ function createMemoryStore() {
       const next = cur + 1;
       voltUsage.set(key, next);
       return { allowed: true, date, countUsed: next, limit: 10, eventId: `vue_${next}` };
+    },
+    async getUserVoltProfile(uid, now = new Date()) {
+      const date = now.toISOString().slice(0, 10);
+      const override = voltProfiles.get(uid);
+      const used = voltUsage.get(`${uid}:${date}`) ?? override?.actionsUsedToday ?? 0;
+      return {
+        role: override?.role ?? "student",
+        language: override?.language ?? "en",
+        actionDate: date,
+        actionsUsedToday: used,
+      };
     },
     async awardVerifiedPoints(input) {
       const targetStudentId = input.studentId || input.callerUid;
@@ -195,6 +209,7 @@ async function withServer(options, fn) {
       sentEmails.push(params);
       return true;
     },
+    handleVoltChat: options?.handleVoltChat,
     allowedOrigins: options?.allowedOrigins ?? ["https://allowed.path.app"],
     resetUrlBase: "https://path.app/reset",
   });
@@ -522,5 +537,194 @@ test("Weekly parent report enforces active approved parent link", async () => {
     assert.equal(allowed.status, 200);
     assert.equal((await allowed.json()).report.studentId, "usr_google_1");
   });
+});
+
+test("VOLT /api/volt/chat verifies Firebase token, returns 503 when API key missing, enforces parent 403, and uses gemini-3.5-flash-lite without double-counting quota", async () => {
+  // 1) Missing GEMINI_API_KEY -> 503 without breaking server or auth
+  await withServer(
+    { handleVoltChat: createGeminiVoltHandler({ apiKey: "" }) },
+    async ({ baseUrl }) => {
+      const unauth = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: "Hello" }),
+      });
+      assert.equal(unauth.status, 401);
+
+      const missingKey = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer google_ok",
+        },
+        body: JSON.stringify({ message: "Hello" }),
+      });
+      assert.equal(missingKey.status, 503);
+
+      // Existing /health still 200
+      const health = await fetch(`${baseUrl}/health`);
+      assert.equal(health.status, 200);
+    },
+  );
+
+  // 2) Full mocked Gemini REST fetch verifying endpoint, headers, payload, role enforcement & non-double-counting
+  let seenUrl = "";
+  let seenHeaders = null;
+  let seenPayload = null;
+  let mockStatus = 200;
+  let mockResponseJson = {
+    candidates: [
+      {
+        content: {
+          parts: [
+            {
+              text: JSON.stringify({
+                reply: "Prepared your Math task for confirmation.",
+                mode: "action",
+                mood: "excited",
+                hasProposedAction: true,
+                actionType: "create_task",
+                actionSummary: "Add Math Review to today's planner",
+                actionTaskTitle: "Math Review",
+              }),
+            },
+          ],
+        },
+      },
+    ],
+  };
+
+  const fakeFetch = async (url, init) => {
+    seenUrl = String(url);
+    seenHeaders = init?.headers ?? {};
+    seenPayload = JSON.parse(String(init?.body ?? "{}"));
+    return new Response(
+      mockStatus === 200 ? JSON.stringify(mockResponseJson) : JSON.stringify({ error: "rate limited" }),
+      {
+        status: mockStatus,
+        headers: {
+          "Content-Type": "application/json",
+          ...(mockStatus === 429 ? { "Retry-After": "9" } : {}),
+        },
+      },
+    );
+  };
+
+  await withServer(
+    {
+      handleVoltChat: createGeminiVoltHandler({
+        apiKey: "test-server-only-key",
+        fetchFn: fakeFetch,
+        now: () => new Date("2026-12-25T10:00:00.000Z"),
+      }),
+    },
+    async ({ baseUrl, store }) => {
+      store.voltProfiles.set("usr_google_1", { role: "student", language: "en", actionsUsedToday: 0 });
+      store.voltProfiles.set("usr_parent_1", { role: "parent", language: "en", actionsUsedToday: 0 });
+
+      // Parent attachment rejected with 403 even if client tries to spoof role: "student"
+      const parentAtt = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer parent_ok",
+        },
+        body: JSON.stringify({
+          message: "Read this",
+          role: "student",
+          attachmentName: "exam.txt",
+          attachmentText: "Secret notes",
+        }),
+      });
+      assert.equal(parentAtt.status, 403);
+
+      // Parent cannot receive create_task action even if model tries to propose one
+      const parentChat = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer parent_ok",
+        },
+        body: JSON.stringify({ message: "Add a task", role: "student" }),
+      });
+      assert.equal(parentChat.status, 200);
+      const parentBody = await parentChat.json();
+      assert.equal(parentBody.assistantMessage.action, null);
+
+      // Student receives proposed create_task using gemini-3.5-flash-lite with x-goog-api-key header (never in URL)
+      const stuChat = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer google_ok",
+        },
+        body: JSON.stringify({
+          message: "Add Math Review",
+          language: "en",
+          history: [{ role: "user", content: "Hi" }],
+          attachmentName: "notes.txt",
+          attachmentText: "Quadratic equations review",
+        }),
+      });
+      assert.equal(stuChat.status, 200);
+      const stuBody = await stuChat.json();
+      assert.equal(stuBody.model, DEFAULT_VOLT_GEMINI_MODEL);
+      assert.equal(DEFAULT_VOLT_GEMINI_MODEL, "gemini-3.5-flash-lite");
+      assert.equal(seenUrl, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent");
+      assert.equal(seenHeaders["x-goog-api-key"], "test-server-only-key");
+      assert.equal(seenUrl.includes("test-server-only-key"), false);
+      assert.equal(seenPayload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+      assert.equal("temperature" in seenPayload.generationConfig, false);
+      assert.equal("topK" in seenPayload.generationConfig, false);
+      assert.equal("topP" in seenPayload.generationConfig, false);
+      assert.equal(seenPayload.contents[seenPayload.contents.length - 1].role, "user");
+      assert.equal(stuBody.assistantMessage.action.actionType, "create_task");
+      assert.equal(stuBody.assistantMessage.action.paramsJson, "Math Review");
+      // Chat itself MUST NOT increment daily action usage (no double-counting!)
+      assert.equal(stuBody.actionQuota.used, 0);
+      assert.equal(store.voltUsage.size, 0);
+
+      // Confirming via /api/volt/consume-action consumes exactly 1 slot
+      const consume1 = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer google_ok",
+        },
+        body: JSON.stringify({ actionType: "create_task" }),
+      });
+      assert.equal(consume1.status, 200);
+      assert.equal((await consume1.json()).countUsed, 1);
+
+      // When quota hits 10/10, chat still answers 200 but drops proposed action
+      const todayKey = `usr_google_1:${new Date().toISOString().slice(0, 10)}`;
+      store.voltUsage.set(todayKey, 10);
+      const stuExhausted = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer google_ok",
+        },
+        body: JSON.stringify({ message: "Add another task" }),
+      });
+      assert.equal(stuExhausted.status, 200);
+      const exhaustedBody = await stuExhausted.json();
+      assert.equal(exhaustedBody.assistantMessage.action, null);
+      assert.equal(exhaustedBody.actionQuota.limitReached, true);
+
+      // Gemini 429 propagates cleanly with Retry-After header and safe message
+      mockStatus = 429;
+      const limited = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer google_ok",
+        },
+        body: JSON.stringify({ message: "Hi" }),
+      });
+      assert.equal(limited.status, 429);
+      assert.equal(limited.headers.get("retry-after"), "9");
+    },
+  );
 });
 

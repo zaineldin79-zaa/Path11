@@ -14,26 +14,32 @@ import {
   verifyPassword,
 } from "./crypto.ts";
 import { SlidingWindowRateLimiter } from "./rateLimit.ts";
-import { generateUid, type AuthBrokerStore } from "./types.ts";
+import { generateUid, utcDateString, type AuthBrokerStore, type UserVoltProfile } from "./types.ts";
+import { parseVoltChatRequestBody, type VoltChatHandler } from "./volt.ts";
 
 export interface BrokerDependencies {
   store: AuthBrokerStore;
   createCustomToken: (uid: string) => Promise<string>;
   verifyIdToken: (idToken: string) => Promise<{ uid: string; email?: string; signInProvider?: string }>;
   sendResetEmail?: (params: { to: string; username: string; resetUrl: string }) => Promise<boolean>;
+  handleVoltChat?: VoltChatHandler;
   allowedOrigins?: string[];
   resetUrlBase?: string;
 }
 
 const MAX_BODY_BYTES = 16 * 1024;
+const VOLT_CHAT_MAX_BODY_BYTES = 128 * 1024;
 
-function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes: number = MAX_BODY_BYTES,
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
     req.on("data", (chunk: Buffer) => {
       total += chunk.length;
-      if (total > MAX_BODY_BYTES) {
+      if (total > maxBytes) {
         reject(new Error("BODY_TOO_LARGE"));
         req.destroy();
         return;
@@ -86,6 +92,7 @@ function getClientKey(req: http.IncomingMessage): string {
 
 export function createBrokerServer(deps: BrokerDependencies): http.Server {
   const limiter = new SlidingWindowRateLimiter();
+  const voltInFlight = new Set<string>();
   const allowedOrigins = new Set(deps.allowedOrigins ?? []);
 
   return http.createServer(async (req, res) => {
@@ -471,6 +478,89 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           corsHeaders,
         );
         return;
+      }
+
+      // Server-side AI VOLT chat (reuses existing Firebase ID-token verification & read-only Firestore role/quota).
+      // Never deducts daily actions here; quota is enforced strictly once on POST /api/volt/consume-action.
+      if (req.method === "POST" && path === "/api/volt/chat") {
+        const rl = limiter.check("volt-chat", clientKey);
+        if (!rl.allowed) {
+          sendJson(res, 429, { error: "Too many requests. Try again later." }, {
+            ...corsHeaders,
+            "Retry-After": String(rl.retryAfterSeconds),
+          });
+          return;
+        }
+        const authHeader = req.headers.authorization;
+        const bearerMatch =
+          typeof authHeader === "string" ? /^Bearer ([^\s]+)$/.exec(authHeader.trim()) : null;
+        if (!bearerMatch) {
+          sendJson(res, 401, { error: "Sign in required." }, corsHeaders);
+          return;
+        }
+        let verified: { uid: string; email?: string; signInProvider?: string };
+        try {
+          verified = await deps.verifyIdToken(bearerMatch[1]);
+        } catch {
+          sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
+          return;
+        }
+        if (voltInFlight.has(verified.uid)) {
+          sendJson(
+            res,
+            429,
+            { error: "AI VOLT is still working on your previous request." },
+            { ...corsHeaders, "Retry-After": "3" },
+          );
+          return;
+        }
+        if (!deps.handleVoltChat) {
+          sendJson(
+            res,
+            503,
+            { error: "AI VOLT is temporarily unavailable because the server AI service is not configured yet." },
+            corsHeaders,
+          );
+          return;
+        }
+
+        const body = await readJsonBody(req, VOLT_CHAT_MAX_BODY_BYTES);
+        voltInFlight.add(verified.uid);
+        try {
+          const profile: UserVoltProfile = deps.store.getUserVoltProfile
+            ? await deps.store.getUserVoltProfile(verified.uid)
+            : { role: "student", language: "en", actionDate: utcDateString(), actionsUsedToday: 0 };
+          const parsed = parseVoltChatRequestBody(body, profile.language);
+          if (!parsed.ok) {
+            sendJson(res, 400, { error: parsed.error }, corsHeaders);
+            return;
+          }
+          const outcome = await deps.handleVoltChat({
+            uid: verified.uid,
+            profile,
+            request: parsed.value,
+          });
+          if (!outcome.ok) {
+            const extraHeaders: Record<string, string> = { ...corsHeaders };
+            if (outcome.status === 429 && outcome.retryAfterSeconds && outcome.retryAfterSeconds > 0) {
+              extraHeaders["Retry-After"] = String(Math.ceil(outcome.retryAfterSeconds));
+            }
+            sendJson(
+              res,
+              outcome.status,
+              {
+                error: outcome.error,
+                ...(outcome.retryAfterSeconds ? { retryAfterSeconds: outcome.retryAfterSeconds } : {}),
+              },
+              extraHeaders,
+            );
+            return;
+          }
+          sendJson(res, outcome.status, { ...outcome.body }, corsHeaders);
+          return;
+        } finally {
+          voltInFlight.delete(verified.uid);
+        }
       }
 
       // Trusted server-side scoring, first-submission bonus, leaderboard & parent alerts.

@@ -3,6 +3,7 @@ import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 import { createBrokerServer } from "./broker.js";
 import { FirestoreAuthBrokerStore } from "./store.js";
+import { createGeminiVoltHandler } from "./volt.js";
 
 const serviceAccountRaw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
 if (!serviceAccountRaw) {
@@ -62,6 +63,10 @@ const server = createBrokerServer({
   },
   sendResetEmail:
     process.env.RESEND_API_KEY && process.env.EMAIL_FROM ? sendResetEmailViaResend : undefined,
+  handleVoltChat: createGeminiVoltHandler({
+    apiKey: process.env.GEMINI_API_KEY,
+    model: process.env.VOLT_GEMINI_MODEL,
+  }),
   allowedOrigins,
   resetUrlBase: process.env.PASSWORD_RESET_URL_BASE?.trim() || undefined,
 });

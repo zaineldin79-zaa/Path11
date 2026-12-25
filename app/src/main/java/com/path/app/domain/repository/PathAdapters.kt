@@ -21,9 +21,36 @@ data class VoltAiRequest(
     val actionsUsedToday: Int = 0,
     val preferredModelId: String = MODEL_VOLT_PRIMARY,
 ) {
+    /** Returns a bounded recent conversation slice to keep token usage low. */
+    fun trimmedHistory(
+        maxMessages: Int = MAX_HISTORY_MESSAGES,
+        maxCharsPerMessage: Int = MAX_HISTORY_ITEM_CHARS,
+    ): List<VoltMessage> = conversationHistory
+        .filter { it.content.isNotBlank() }
+        .takeLast(maxMessages.coerceAtLeast(0))
+        .map { msg ->
+            if (msg.content.length <= maxCharsPerMessage) msg
+            else msg.copy(content = msg.content.take(maxCharsPerMessage))
+        }
+
     companion object {
-        const val MODEL_VOLT_PRIMARY = "gemini-4-hydrogen"
+        /**
+         * Official Gemini 2.5 Flash-Lite API ID. Not used with Firebase AI Logic
+         * because Firebase AI Logic designates gemini-3.5-flash-lite as its replacement.
+         */
+        const val MODEL_GEMINI_2_5_FLASH_LITE = "gemini-2.5-flash-lite"
+
+        /**
+         * Active Firebase AI Logic primary model for VOLT: ultra-fast, low-token,
+         * free-tier compatible Flash-Lite replacement supported by Firebase AI Logic.
+         */
+        const val MODEL_VOLT_PRIMARY = "gemini-3.5-flash-lite"
         const val MODEL_VOLT_FAST = "gemini-3.5-flash-lite"
+        const val MODEL_VOLT_FALLBACK = "gemini-4-hydrogen"
+
+        const val MAX_HISTORY_MESSAGES = 6
+        const val MAX_HISTORY_ITEM_CHARS = 350
+        const val MAX_ATTACHMENT_PROMPT_CHARS = 4_000
     }
 }
 
@@ -39,8 +66,13 @@ data class SmartMarkAiRequest(
     val submission: SmartMarkSubmission,
     val extractedSubmissionText: String,
     val language: AppLanguage = AppLanguage.EN,
-    val preferredModelId: String = VoltAiRequest.MODEL_VOLT_PRIMARY,
-)
+    val preferredModelId: String = MODEL_SMARTMARK_PRIMARY,
+) {
+    companion object {
+        const val MODEL_SMARTMARK_PRIMARY = "gemini-4-hydrogen"
+        const val MODEL_SMARTMARK_FAST = "gemini-3.5-flash-lite"
+    }
+}
 
 data class SmartMarkAiDraft(
     val questionResults: List<SmartMarkQuestionResult>,

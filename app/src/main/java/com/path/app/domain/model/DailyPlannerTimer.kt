@@ -34,12 +34,17 @@ data class DailyPlannerTimerState(
     val activeTaskId: String? = null,
     val lastUpdatedAtMs: Long = 0L,
     val dayDate: String = "",
+    val totalElapsedDaySeconds: Int = 0,
+    val totalFocusSeconds: Int = 0,
+    val totalBreakSeconds: Int = 0,
+    val lastElapsedRealtimeMs: Long = 0L,
 )
 
 data class TaskDrivenAdvanceResult(
     val state: DailyPlannerTimerState,
     val tasks: List<PlannerTask>,
     val focusSecondsEarned: Int,
+    val breakSecondsElapsed: Int = 0,
     val completedFocusBlocks: Int,
     val completedLongBreak: Boolean,
     val completedTaskIds: List<String>,
@@ -61,6 +66,8 @@ object DailyPlannerTimerEngine {
     const val SHORT_BREAK_DURATION_SECONDS = SHORT_BREAK_DURATION_MINUTES * 60
     const val LONG_BREAK_DURATION_SECONDS = LONG_BREAK_DURATION_MINUTES * 60
 
+    const val MAX_CATCHUP_SECONDS = 86_400
+
     fun durationSecondsFor(phase: DailyTimerPhase): Int = when (phase) {
         DailyTimerPhase.FOCUS -> FOCUS_DURATION_SECONDS
         DailyTimerPhase.SHORT_BREAK -> SHORT_BREAK_DURATION_SECONDS
@@ -77,7 +84,7 @@ object DailyPlannerTimerEngine {
     /** Number of 50-minute focus sessions required for this task (1h->1, 2h->2, 3h->3, 4h->4). */
     fun requiredFocusSessions(task: PlannerTask): Int = estimatedHours(task)
 
-    /** Total focus seconds required for this task (sessions * 50 * 60). Breaks never count. */
+    /** Total focus seconds required for this task (sessions * 50 * 60). Breaks never count toward task focus. */
     fun requiredFocusSeconds(task: PlannerTask): Int =
         requiredFocusSessions(task) * FOCUS_DURATION_SECONDS
 
@@ -110,9 +117,12 @@ object DailyPlannerTimerEngine {
         tasks: List<PlannerTask>,
         today: String,
         nowMs: Long,
+        elapsedRealtimeMs: Long? = null,
     ): DailyPlannerTimerState {
         val firstTask = nextIncompleteTaskForDay(tasks, today) ?: return current
+        val safeMono = elapsedRealtimeMs?.coerceAtLeast(0L) ?: 0L
         if (current.dayStarted) {
+            if (current.running) return current
             val active = current.activeTaskId
                 ?.let { id -> tasks.firstOrNull { it.id == id && !it.completed && it.scheduledDate == today } }
                 ?: firstTask
@@ -121,6 +131,7 @@ object DailyPlannerTimerEngine {
                 running = true,
                 activeTaskId = active.id,
                 lastUpdatedAtMs = nowMs,
+                lastElapsedRealtimeMs = safeMono,
                 dayDate = current.dayDate.ifBlank { today },
             )
         }
@@ -134,19 +145,33 @@ object DailyPlannerTimerEngine {
             running = true,
             activeTaskId = firstTask.id,
             lastUpdatedAtMs = nowMs,
+            lastElapsedRealtimeMs = safeMono,
             dayDate = today,
+            totalElapsedDaySeconds = 0,
+            totalFocusSeconds = 0,
+            totalBreakSeconds = 0,
         )
     }
 
-    fun pause(current: DailyPlannerTimerState, nowMs: Long): DailyPlannerTimerState =
-        current.copy(running = false, lastUpdatedAtMs = nowMs)
+    fun pause(
+        current: DailyPlannerTimerState,
+        nowMs: Long,
+        elapsedRealtimeMs: Long? = null,
+    ): DailyPlannerTimerState =
+        current.copy(
+            running = false,
+            lastUpdatedAtMs = nowMs,
+            lastElapsedRealtimeMs = elapsedRealtimeMs?.coerceAtLeast(0L) ?: 0L,
+        )
 
     fun resume(
         current: DailyPlannerTimerState,
         tasks: List<PlannerTask>,
         today: String,
         nowMs: Long,
+        elapsedRealtimeMs: Long? = null,
     ): DailyPlannerTimerState {
+        if (current.running) return current
         val active = current.activeTaskId
             ?.let { id -> tasks.firstOrNull { it.id == id && !it.completed && it.scheduledDate == today } }
             ?: nextIncompleteTaskForDay(tasks, today)
@@ -158,11 +183,12 @@ object DailyPlannerTimerEngine {
             running = true,
             activeTaskId = active?.id,
             lastUpdatedAtMs = nowMs,
+            lastElapsedRealtimeMs = elapsedRealtimeMs?.coerceAtLeast(0L) ?: 0L,
             dayDate = current.dayDate.ifBlank { today },
         )
     }
 
-    fun reset(today: String, nowMs: Long = 0L): DailyPlannerTimerState =
+    fun reset(today: String, nowMs: Long = 0L, elapsedRealtimeMs: Long? = null): DailyPlannerTimerState =
         DailyPlannerTimerState(
             dayStarted = false,
             phase = DailyTimerPhase.FOCUS,
@@ -173,18 +199,84 @@ object DailyPlannerTimerEngine {
             running = false,
             activeTaskId = null,
             lastUpdatedAtMs = nowMs,
+            lastElapsedRealtimeMs = elapsedRealtimeMs?.coerceAtLeast(0L) ?: 0L,
             dayDate = today,
+            totalElapsedDaySeconds = 0,
+            totalFocusSeconds = 0,
+            totalBreakSeconds = 0,
         )
+
+    data class ElapsedDeltaResult(
+        val elapsedSeconds: Int,
+        val usedMonotonicClock: Boolean,
+        val wasCapped: Boolean,
+        val needsReanchor: Boolean,
+    )
+
+    /**
+     * Safely computes whole elapsed seconds since the previous timer anchor.
+     * - Prefers monotonic `elapsedRealtimeMs` within the same device boot so NTP/wall-clock jumps
+     *   (forward or backward) never freeze, skip, or double-count a focus or break countdown.
+     * - Seamlessly falls back to wall-clock `nowMs` after a device reboot or in JVM tests.
+     * - Re-anchors safely if wall clock jumps backward instead of stalling the countdown.
+     */
+    fun computeElapsedDelta(
+        current: DailyPlannerTimerState,
+        nowMs: Long,
+        elapsedRealtimeMs: Long? = null,
+    ): ElapsedDeltaResult {
+        if (!current.running) {
+            return ElapsedDeltaResult(0, usedMonotonicClock = false, wasCapped = false, needsReanchor = false)
+        }
+        val validMono = elapsedRealtimeMs != null && elapsedRealtimeMs > 0L
+        val canUseMono = validMono &&
+            current.lastElapsedRealtimeMs > 0L &&
+            elapsedRealtimeMs!! >= current.lastElapsedRealtimeMs
+
+        if (canUseMono) {
+            val rawSec = (elapsedRealtimeMs!! - current.lastElapsedRealtimeMs) / 1000L
+            val wasCapped = rawSec > MAX_CATCHUP_SECONDS
+            return ElapsedDeltaResult(
+                elapsedSeconds = rawSec.coerceIn(0L, MAX_CATCHUP_SECONDS.toLong()).toInt(),
+                usedMonotonicClock = true,
+                wasCapped = wasCapped,
+                needsReanchor = false,
+            )
+        }
+
+        // First anchor (or reboot where elapsedRealtime reset below lastElapsedRealtimeMs).
+        if (current.lastUpdatedAtMs <= 0L) {
+            return ElapsedDeltaResult(0, usedMonotonicClock = false, wasCapped = false, needsReanchor = true)
+        }
+        // Backward wall-clock jump (e.g., transient NTP skew or stale sample): keep the existing anchor
+        // intact so returning to real wall time never double-counts focus or break seconds.
+        // Real Android devices stay immune to permanent wall-clock shifts via monotonic elapsedRealtimeMs.
+        if (nowMs < current.lastUpdatedAtMs) {
+            return ElapsedDeltaResult(0, usedMonotonicClock = false, wasCapped = false, needsReanchor = false)
+        }
+        val rawSec = (nowMs - current.lastUpdatedAtMs) / 1000L
+        val wasCapped = rawSec > MAX_CATCHUP_SECONDS
+        // If we just migrated from a rebooted monotonic clock with elapsed==0, refresh mono anchor.
+        val monoNeedsInit = validMono && current.lastElapsedRealtimeMs > 0L && elapsedRealtimeMs!! < current.lastElapsedRealtimeMs
+        return ElapsedDeltaResult(
+            elapsedSeconds = rawSec.coerceIn(0L, MAX_CATCHUP_SECONDS.toLong()).toInt(),
+            usedMonotonicClock = false,
+            wasCapped = wasCapped,
+            needsReanchor = monoNeedsInit && rawSec == 0L,
+        )
+    }
 
     /**
      * Advances the task-driven Pomodoro cycle by [elapsedSeconds] phase by phase so that:
-     * - Focus sessions credit ONLY the active task (and move to the next incomplete task on completion).
-     * - Short breaks (10m) follow focus sessions 1, 2, and 3 and credit ZERO focus time.
-     * - Long break (60m) follows focus session 4 and credits ZERO focus time.
+     * - Focus sessions credit ONLY the active task AND add to totalFocusSeconds + totalElapsedDaySeconds.
+     * - Short breaks (10m) follow focus sessions 1, 2, and 3; they add to totalBreakSeconds +
+     *   totalElapsedDaySeconds and credit ZERO focus time to any task.
+     * - Long break (60m) follows focus session 4; it adds to totalBreakSeconds +
+     *   totalElapsedDaySeconds and credits ZERO focus time to any task.
      * - After ANY break (including the 60m long break), the cycle AUTOMATICALLY continues
      *   with the next incomplete task for [today] until no incomplete tasks remain.
-     * - Advances `lastUpdatedAtMs` by exact whole seconds (`lastUpdatedAtMs + elapsedSeconds * 1000L`)
-     *   while running to eliminate drift and prevent double-counting on reopen.
+     * - Advances `lastUpdatedAtMs` (and `lastElapsedRealtimeMs` when monotonic clock is active)
+     *   by exact whole seconds to eliminate drift and prevent double-counting on reopen.
      */
     fun advanceWithTasks(
         current: DailyPlannerTimerState,
@@ -192,12 +284,17 @@ object DailyPlannerTimerEngine {
         elapsedSeconds: Int,
         today: String,
         nowMs: Long,
+        elapsedRealtimeMs: Long? = null,
+        usedMonotonicClock: Boolean = false,
+        wasCapped: Boolean = false,
     ): TaskDrivenAdvanceResult {
-        if (!current.running || elapsedSeconds <= 0) {
+        val stuckAtZero = current.running && current.remainingSeconds <= 0
+        if (!current.running || (elapsedSeconds <= 0 && !stuckAtZero)) {
             return TaskDrivenAdvanceResult(
                 state = current,
                 tasks = tasks,
                 focusSecondsEarned = 0,
+                breakSecondsElapsed = 0,
                 completedFocusBlocks = 0,
                 completedLongBreak = false,
                 completedTaskIds = emptyList(),
@@ -208,11 +305,20 @@ object DailyPlannerTimerEngine {
         var state = current
         val mutableTasks = tasks.toMutableList()
         val completedTaskIds = mutableListOf<String>()
-        var remaining = elapsedSeconds
+        var remaining = elapsedSeconds.coerceAtLeast(0)
         var totalFocusEarned = 0
+        var totalBreakElapsed = 0
         var completedFocusBlocks = 0
         var completedLongBreak = false
         var phaseChanged = false
+
+        // Guarantee an immediate transition if a restored running timer sat at remainingSeconds == 0.
+        if (remaining == 0 && state.remainingSeconds <= 0 && state.running) {
+            if (state.phase == DailyTimerPhase.FOCUS) completedFocusBlocks += 1
+            if (state.phase == DailyTimerPhase.LONG_BREAK) completedLongBreak = true
+            state = transitionAfterPhaseComplete(state, mutableTasks, today)
+            phaseChanged = true
+        }
 
         while (remaining > 0 && state.running) {
             val phaseLeft = state.remainingSeconds.coerceAtLeast(0)
@@ -237,7 +343,19 @@ object DailyPlannerTimerEngine {
                 )
                 totalFocusEarned += focusResult.creditedSeconds
                 completedTaskIds += focusResult.completedIds
-                state = state.copy(activeTaskId = focusResult.nextActiveTaskId)
+                state = state.copy(
+                    activeTaskId = focusResult.nextActiveTaskId,
+                    totalFocusSeconds = state.totalFocusSeconds + step,
+                    totalElapsedDaySeconds = state.totalElapsedDaySeconds + step,
+                )
+            } else {
+                // Short (10m) and Long (60m) breaks count toward total elapsed day time,
+                // never toward any task's required focus workload.
+                totalBreakElapsed += step
+                state = state.copy(
+                    totalBreakSeconds = state.totalBreakSeconds + step,
+                    totalElapsedDaySeconds = state.totalElapsedDaySeconds + step,
+                )
             }
 
             remaining -= step
@@ -255,16 +373,27 @@ object DailyPlannerTimerEngine {
             }
         }
 
-        val nextTimestamp = if (state.running && current.lastUpdatedAtMs > 0L) {
+        val nextWallTimestamp = if (state.running && !wasCapped && !usedMonotonicClock && current.lastUpdatedAtMs > 0L && elapsedSeconds > 0) {
             current.lastUpdatedAtMs + elapsedSeconds * 1000L
         } else {
             nowMs
         }
+        val safeMonoNow = elapsedRealtimeMs?.coerceAtLeast(0L) ?: 0L
+        val nextMonoTimestamp = when {
+            !state.running || wasCapped || elapsedRealtimeMs == null -> safeMonoNow
+            usedMonotonicClock && current.lastElapsedRealtimeMs > 0L && elapsedSeconds > 0 ->
+                current.lastElapsedRealtimeMs + elapsedSeconds * 1000L
+            else -> safeMonoNow
+        }
 
         return TaskDrivenAdvanceResult(
-            state = state.copy(lastUpdatedAtMs = nextTimestamp),
+            state = state.copy(
+                lastUpdatedAtMs = nextWallTimestamp,
+                lastElapsedRealtimeMs = nextMonoTimestamp,
+            ),
             tasks = mutableTasks,
             focusSecondsEarned = totalFocusEarned,
+            breakSecondsElapsed = totalBreakElapsed,
             completedFocusBlocks = completedFocusBlocks,
             completedLongBreak = completedLongBreak,
             completedTaskIds = completedTaskIds.distinct(),
@@ -419,6 +548,14 @@ object DailyPlannerTimerEngine {
         val mm = clamped / 60
         val ss = clamped % 60
         return "%02d:%02d".format(mm, ss)
+    }
+
+    fun formatElapsedTime(totalSeconds: Int): String {
+        val clamped = totalSeconds.coerceAtLeast(0)
+        val hh = clamped / 3600
+        val mm = (clamped % 3600) / 60
+        val ss = clamped % 60
+        return if (hh > 0) "%d:%02d:%02d".format(hh, mm, ss) else "%02d:%02d".format(mm, ss)
     }
 
     fun formatMinutes(seconds: Int): String {

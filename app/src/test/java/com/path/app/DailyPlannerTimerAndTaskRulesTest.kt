@@ -1074,4 +1074,185 @@ class DailyPlannerTimerAndTaskRulesTest {
         assertEquals(1, repo2.snapshot.value.focusSessions.size)
         assertEquals(0, repo2.snapshot.value.tasks.first { it.id == "b" }.focusedSeconds)
     }
+
+    @Test
+    fun elapsedDayTime_tracksFocusAndBothBreaksSeparately_andNeverAddsBreakToTaskWorkload() = runBlocking {
+        val dir = tempFolder.newFolder("elapsed_day_time")
+        val today = LocalDate.now().toString()
+        val repo = newRepo(dir)
+        repo.hydrate()
+
+        // 5 hours of tasks so Cycle 2 starts automatically after the 60m long break.
+        repo.upsertTask(task("t1", "Math 2h", 2, today, createdAt = 1_000L))
+        repo.upsertTask(task("t2", "Physics 3h", 3, today, createdAt = 2_000L))
+        var now = 10_000_000L
+        repo.startPlannerDay(nowMs = now)
+
+        // Focus 1 (50m): automatically enters 10m SHORT_BREAK without pressing Start.
+        now += 50 * 60 * 1000L
+        repo.tickPlannerTimer(nowMs = now, forcePersist = true)
+        var t = repo.snapshot.value.dailyPlannerTimer
+        assertEquals(DailyTimerPhase.SHORT_BREAK, t.phase)
+        assertTrue(t.running)
+        assertEquals(10 * 60, t.remainingSeconds)
+        assertEquals(50 * 60, t.totalFocusSeconds)
+        assertEquals(0, t.totalBreakSeconds)
+        assertEquals(50 * 60, t.totalElapsedDaySeconds)
+
+        // Tick 1 second into the 10-minute short break: 09:59 remaining, break +1s, day +1s, task unchanged.
+        now += 1_000L
+        repo.tickPlannerTimer(nowMs = now)
+        t = repo.snapshot.value.dailyPlannerTimer
+        assertEquals(DailyTimerPhase.SHORT_BREAK, t.phase)
+        assertEquals(9 * 60 + 59, t.remainingSeconds)
+        assertEquals("09:59", DailyPlannerTimerEngine.formatCountdown(t.remainingSeconds))
+        assertEquals(50 * 60, t.totalFocusSeconds)
+        assertEquals(1, t.totalBreakSeconds)
+        assertEquals(50 * 60 + 1, t.totalElapsedDaySeconds)
+        assertEquals(50 * 60, repo.snapshot.value.tasks.first { it.id == "t1" }.focusedSeconds)
+
+        // Tick remaining 9m59s of Short Break 1 -> automatically starts Focus 2 on t1.
+        now += (9 * 60 + 59) * 1000L
+        repo.tickPlannerTimer(nowMs = now, forcePersist = true)
+        t = repo.snapshot.value.dailyPlannerTimer
+        assertEquals(DailyTimerPhase.FOCUS, t.phase)
+        assertEquals(2, t.sessionNumber)
+        assertTrue(t.running)
+        assertEquals(50 * 60, t.totalFocusSeconds)
+        assertEquals(10 * 60, t.totalBreakSeconds)
+        assertEquals(60 * 60, t.totalElapsedDaySeconds)
+        assertEquals(50 * 60, repo.snapshot.value.tasks.first { it.id == "t1" }.focusedSeconds)
+
+        // Advance through Focus 2 (50m) + SB2 (10m) + Focus 3 (50m) + SB3 (10m) + Focus 4 (50m) = 170m.
+        now += 170 * 60 * 1000L
+        repo.tickPlannerTimer(nowMs = now, forcePersist = true)
+        t = repo.snapshot.value.dailyPlannerTimer
+        assertEquals(DailyTimerPhase.LONG_BREAK, t.phase)
+        assertTrue(t.running)
+        assertEquals(60 * 60, t.remainingSeconds)
+        assertEquals(200 * 60, t.totalFocusSeconds)
+        assertEquals(30 * 60, t.totalBreakSeconds)
+        assertEquals(230 * 60, t.totalElapsedDaySeconds)
+
+        // Close and reopen 25m into the 60m LONG_BREAK -> restores exact phase, 35m left, and elapsed day time.
+        val reopenAt = now + 25 * 60 * 1000L
+        val repoReopened = newRepo(dir)
+        repoReopened.hydrate()
+        repoReopened.tickPlannerTimer(nowMs = reopenAt, forcePersist = true)
+        t = repoReopened.snapshot.value.dailyPlannerTimer
+        assertEquals(DailyTimerPhase.LONG_BREAK, t.phase)
+        assertTrue(t.running)
+        assertEquals(35 * 60, t.remainingSeconds)
+        assertEquals(200 * 60, t.totalFocusSeconds)
+        assertEquals(55 * 60, t.totalBreakSeconds)
+        assertEquals(255 * 60, t.totalElapsedDaySeconds)
+        assertEquals(100 * 60, repoReopened.snapshot.value.tasks.first { it.id == "t2" }.focusedSeconds)
+
+        // Finish remaining 35m of LONG_BREAK -> Cycle 2 Focus 1 auto-starts; total = 290m (200m focus + 90m break).
+        repoReopened.tickPlannerTimer(nowMs = reopenAt + 35 * 60 * 1000L, forcePersist = true)
+        t = repoReopened.snapshot.value.dailyPlannerTimer
+        assertEquals(DailyTimerPhase.FOCUS, t.phase)
+        assertEquals(1, t.sessionNumber)
+        assertEquals(1, t.completedCycles)
+        assertTrue(t.running)
+        assertEquals(200 * 60, t.totalFocusSeconds)
+        assertEquals(90 * 60, t.totalBreakSeconds)
+        assertEquals(290 * 60, t.totalElapsedDaySeconds)
+        assertEquals("4:50:00", DailyPlannerTimerEngine.formatElapsedTime(t.totalElapsedDaySeconds))
+        assertEquals(100 * 60, repoReopened.snapshot.value.tasks.first { it.id == "t2" }.focusedSeconds)
+    }
+
+    @Test
+    fun clockSkewAndStuckZero_breakCountdownNeverFreezesSkipsOrDoubleCounts() = runBlocking {
+        val today = LocalDate.now().toString()
+
+        // 1. Monotonic clock protects a 10m SHORT_BREAK from BOTH backward and forward wall-clock jumps.
+        val dirMono = tempFolder.newFolder("clock_skew_mono")
+        var mono = 500_000L
+        val repoMono = DefaultPathRepository(
+            store = LocalPathStore(dirMono),
+            remote = RenderPathGateway("http://127.0.0.1:1"),
+            brokerClient = PathAuthBrokerClient(baseUrl = ""),
+            monotonicClockMs = { mono },
+        )
+        repoMono.hydrate()
+        repoMono.upsertTask(task("t1", "Chem 2h", 2, today))
+        var wall = 20_000_000L
+        repoMono.startPlannerDay(nowMs = wall)
+
+        // Enter Short Break 1 after 50m monotonic.
+        mono += 50 * 60 * 1000L
+        wall += 50 * 60 * 1000L
+        repoMono.tickPlannerTimer(nowMs = wall, forcePersist = true)
+        assertEquals(DailyTimerPhase.SHORT_BREAK, repoMono.snapshot.value.dailyPlannerTimer.phase)
+        assertEquals(600, repoMono.snapshot.value.dailyPlannerTimer.remainingSeconds)
+
+        // Wall clock jumps BACKWARD 5 minutes, while monotonic clock advances 10 seconds.
+        mono += 10_000L
+        wall -= 5 * 60 * 1000L
+        repoMono.tickPlannerTimer(nowMs = wall)
+        assertEquals(590, repoMono.snapshot.value.dailyPlannerTimer.remainingSeconds)
+        assertEquals(10, repoMono.snapshot.value.dailyPlannerTimer.totalBreakSeconds)
+
+        // Wall clock jumps FORWARD 20 minutes, while monotonic clock advances 5 seconds (must NOT skip break!).
+        mono += 5_000L
+        wall += 20 * 60 * 1000L
+        repoMono.tickPlannerTimer(nowMs = wall)
+        assertEquals(DailyTimerPhase.SHORT_BREAK, repoMono.snapshot.value.dailyPlannerTimer.phase)
+        assertEquals(585, repoMono.snapshot.value.dailyPlannerTimer.remainingSeconds)
+        assertEquals(15, repoMono.snapshot.value.dailyPlannerTimer.totalBreakSeconds)
+
+        // Simulate device reboot (monotonic resets to 10_000L < lastElapsedRealtimeMs); wall clock advances 30s.
+        mono = 10_000L
+        wall += 30_000L
+        repoMono.tickPlannerTimer(nowMs = wall)
+        assertEquals(555, repoMono.snapshot.value.dailyPlannerTimer.remainingSeconds)
+        assertEquals(45, repoMono.snapshot.value.dailyPlannerTimer.totalBreakSeconds)
+
+        // 2. Without monotonic clock (wall-clock fallback), transient backward skew does NOT double-count
+        // when real wall time resumes.
+        val dirWall = tempFolder.newFolder("clock_skew_wall")
+        val repoWall = newRepo(dirWall)
+        repoWall.hydrate()
+        repoWall.upsertTask(task("t1", "Bio 2h", 2, today))
+        var w = 30_000_000L
+        repoWall.startPlannerDay(nowMs = w)
+        w += 50 * 60 * 1000L
+        repoWall.tickPlannerTimer(nowMs = w, forcePersist = true)
+        assertEquals(DailyTimerPhase.SHORT_BREAK, repoWall.snapshot.value.dailyPlannerTimer.phase)
+
+        // Transient backward jump by 3 minutes -> must NOT subtract time or move anchor backward.
+        repoWall.tickPlannerTimer(nowMs = w - 3 * 60 * 1000L)
+        assertEquals(600, repoWall.snapshot.value.dailyPlannerTimer.remainingSeconds)
+        assertEquals(0, repoWall.snapshot.value.dailyPlannerTimer.totalBreakSeconds)
+        // Normal wall time resumes +2s past w -> advances EXACTLY 2s (no 3m double-count!).
+        repoWall.tickPlannerTimer(nowMs = w + 2_000L)
+        assertEquals(598, repoWall.snapshot.value.dailyPlannerTimer.remainingSeconds)
+        assertEquals(2, repoWall.snapshot.value.dailyPlannerTimer.totalBreakSeconds)
+
+        // 3. Running timer restored stuck at remainingSeconds == 0 transitions immediately instead of sitting at 00:00.
+        val stuck = DailyPlannerTimerState(
+            dayStarted = true,
+            phase = DailyTimerPhase.FOCUS,
+            sessionNumber = 1,
+            completedFocusSessions = 0,
+            remainingSeconds = 0,
+            running = true,
+            activeTaskId = "t1",
+            lastUpdatedAtMs = 50_000_000L,
+            dayDate = today,
+        )
+        val recovered = DailyPlannerTimerEngine.advanceWithTasks(
+            current = stuck,
+            tasks = listOf(task("t1", "Bio 2h", 2, today)),
+            elapsedSeconds = 0,
+            today = today,
+            nowMs = 50_000_000L,
+        )
+        assertEquals(DailyTimerPhase.SHORT_BREAK, recovered.state.phase)
+        assertEquals(DailyPlannerTimerEngine.SHORT_BREAK_DURATION_SECONDS, recovered.state.remainingSeconds)
+        assertTrue(recovered.state.running)
+        assertTrue(recovered.phaseChanged)
+        assertEquals(1, recovered.completedFocusBlocks)
+    }
 }
