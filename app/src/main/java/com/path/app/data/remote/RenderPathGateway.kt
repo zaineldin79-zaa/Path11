@@ -372,7 +372,11 @@ class RenderPathGateway(
         withContext(Dispatchers.IO) {
             if (sessionToken.isNullOrBlank()) {
                 return@withContext AiOutcome.Unavailable(
-                    "Sign in to PATH to use live AI VOLT replies."
+                    when (request.language) {
+                        AppLanguage.AR -> "سجّل الدخول إلى PATH لاستخدام ردود AI VOLT المباشرة."
+                        AppLanguage.FR -> "Connectez-vous à PATH pour utiliser les réponses en direct d'AI VOLT."
+                        AppLanguage.EN -> "Sign in to PATH to use live AI VOLT replies."
+                    }
                 )
             }
             val isAllowedVoltHost = voltBaseUrl.startsWith("https://") ||
@@ -397,6 +401,11 @@ class RenderPathGateway(
                                     put("content", msg.content)
                                 }
                             }
+                        }
+                    }
+                    request.contextJson?.takeIf { it.isNotBlank() }?.let { ctxStr ->
+                        runCatching { json.parseToJsonElement(ctxStr) }.getOrNull()?.let { parsedCtx ->
+                            put("context", parsedCtx)
                         }
                     }
                     request.attachment?.let { att ->
@@ -432,21 +441,38 @@ class RenderPathGateway(
                         ?: obj["reply"]?.jsonPrimitive?.contentOrNull
                         ?: obj["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
                         ?: obj["content"]?.jsonPrimitive?.contentOrNull
-                        ?: return@use AiOutcome.Error("Empty reply from VOLT backend.")
+                        ?: return@use AiOutcome.Error(
+                            when (request.language) {
+                                AppLanguage.AR -> "أعاد خادم AI VOLT رداً فارغاً."
+                                AppLanguage.FR -> "Le serveur AI VOLT a renvoyé une réponse vide."
+                                AppLanguage.EN -> "Empty reply from VOLT backend."
+                            }
+                        )
                     val pendingObj = assistantObj?.get("action")?.takeUnless { it is JsonNull }?.jsonObject
                         ?: obj["pendingAction"]?.takeUnless { it is JsonNull }?.jsonObject
                     val pending = pendingObj?.let { p ->
+                        val rawType = p["actionType"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        if (rawType.isEmpty()) return@let null
                         VoltPendingAction(
                             id = p["id"]?.jsonPrimitive?.contentOrNull ?: "vact_srv",
-                            actionType = p["actionType"]?.jsonPrimitive?.contentOrNull ?: "create_task",
+                            actionType = rawType,
                             summary = p["summary"]?.jsonPrimitive?.contentOrNull
                                 ?: p["title"]?.jsonPrimitive?.contentOrNull
-                                ?: "Apply suggested change",
+                                ?: when (request.language) {
+                                    AppLanguage.AR -> "تطبيق التغيير المقترح"
+                                    AppLanguage.FR -> "Appliquer la modification proposée"
+                                    AppLanguage.EN -> "Apply suggested change"
+                                },
                             paramsJson = p["paramsJson"]?.jsonPrimitive?.contentOrNull
                                 ?: p["title"]?.jsonPrimitive?.contentOrNull
                                 ?: "{}",
+                            sensitive = p["sensitive"]?.jsonPrimitive?.booleanOrNull ?: false,
+                            consumesQuota = p["consumesQuota"]?.jsonPrimitive?.booleanOrNull ?: true,
                         )
                     }
+                    val quotaObj = obj["actionQuota"]?.takeUnless { it is JsonNull }?.jsonObject
+                    val serverDate = quotaObj?.get("date")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                    val serverUsed = quotaObj?.get("used")?.jsonPrimitive?.intOrNull
                     val mood = parseVoltMood(
                         raw = assistantObj?.get("mood")?.jsonPrimitive?.contentOrNull,
                         hasPending = pending != null,
@@ -457,13 +483,21 @@ class RenderPathGateway(
                             mood = mood,
                             pendingAction = pending,
                             latencyMs = System.currentTimeMillis() - start,
+                            serverActionDate = serverDate,
+                            serverActionsUsedToday = serverUsed,
                         ),
                         modelId = obj["model"]?.jsonPrimitive?.contentOrNull ?: request.preferredModelId,
                         provider = "render",
                     )
                 }
             }.getOrElse { ex ->
-                AiOutcome.Unavailable("VOLT backend unreachable (${ex.message ?: "timeout"}). Please try again shortly.")
+                AiOutcome.Unavailable(
+                    when (request.language) {
+                        AppLanguage.AR -> "تعذر الاتصال بخادم AI VOLT حالياً. يرجى المحاولة مرة أخرى بعد قليل."
+                        AppLanguage.FR -> "Serveur AI VOLT inaccessible pour le moment. Veuillez réessayer."
+                        AppLanguage.EN -> "VOLT backend unreachable (${ex.message ?: "timeout"}). Please try again shortly."
+                    }
+                )
             }
         }
 

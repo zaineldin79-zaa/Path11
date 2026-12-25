@@ -464,6 +464,8 @@ data class VoltPendingAction(
     val summary: String,
     val paramsJson: String = "{}",
     val confirmed: Boolean = false,
+    val sensitive: Boolean = false,
+    val consumesQuota: Boolean = true,
 )
 
 @Serializable

@@ -20,6 +20,7 @@ data class VoltAiRequest(
     val language: AppLanguage = AppLanguage.EN,
     val actionsUsedToday: Int = 0,
     val preferredModelId: String = MODEL_VOLT_PRIMARY,
+    val contextJson: String? = null,
 ) {
     /** Returns a bounded recent conversation slice to keep token usage low. */
     fun trimmedHistory(
@@ -59,6 +60,8 @@ data class VoltAiReply(
     val mood: VoltMood = VoltMood.RESPONDING,
     val pendingAction: VoltPendingAction? = null,
     val latencyMs: Long = 0L,
+    val serverActionDate: String? = null,
+    val serverActionsUsedToday: Int? = null,
 )
 
 data class SmartMarkAiRequest(

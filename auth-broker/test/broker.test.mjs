@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBrokerServer } from "../src/broker.ts";
 import { createGeminiVoltHandler, DEFAULT_VOLT_GEMINI_MODEL } from "../src/volt.ts";
+import { VOLT_ACTION_CATALOG, localizedActionSummary } from "../src/voltActions.ts";
 
 function createMemoryStore() {
   const usernames = new Map(); // lower -> uid
@@ -679,7 +680,7 @@ test("VOLT /api/volt/chat verifies Firebase token, returns 503 when API key miss
       assert.equal("topP" in seenPayload.generationConfig, false);
       assert.equal(seenPayload.contents[seenPayload.contents.length - 1].role, "user");
       assert.equal(stuBody.assistantMessage.action.actionType, "create_task");
-      assert.equal(stuBody.assistantMessage.action.paramsJson, "Math Review");
+      assert.deepEqual(JSON.parse(stuBody.assistantMessage.action.paramsJson), { title: "Math Review" });
       // Chat itself MUST NOT increment daily action usage (no double-counting!)
       assert.equal(stuBody.actionQuota.used, 0);
       assert.equal(store.voltUsage.size, 0);
@@ -727,4 +728,278 @@ test("VOLT /api/volt/chat verifies Firebase token, returns 503 when API key miss
     },
   );
 });
+
+test("Full VOLT action catalog enforces role permissions, validates structured params, exposes read-only /api/volt/quota, and keeps free actions uncharged", async () => {
+  let nextGeminiObj = null;
+  let seenContextInPrompt = "";
+  const fakeFetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    seenContextInPrompt = String(body.contents?.[0]?.parts?.[0]?.text ?? "");
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(nextGeminiObj) }] } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  await withServer(
+    {
+      handleVoltChat: createGeminiVoltHandler({
+        apiKey: "test-server-only-key",
+        fetchFn: fakeFetch,
+      }),
+    },
+    async ({ baseUrl, store }) => {
+      store.voltProfiles.set("usr_google_1", { role: "student", language: "en", actionsUsedToday: 0 });
+      store.voltProfiles.set("usr_teacher_1", { role: "teacher", language: "en", actionsUsedToday: 0 });
+      store.voltProfiles.set("usr_parent_1", { role: "parent", language: "en", actionsUsedToday: 0 });
+
+      // 1) Read-only GET /api/volt/quota verifies token and never increments usage
+      assert.equal((await fetch(`${baseUrl}/api/volt/quota`)).status, 401);
+      const qInit = await fetch(`${baseUrl}/api/volt/quota`, {
+        headers: { Authorization: "Bearer google_ok" },
+      }).then((r) => r.json());
+      assert.equal(qInit.countUsed, 0);
+      assert.equal(qInit.limit, 10);
+      assert.equal(store.voltUsage.size, 0);
+
+      // 2) Student requests theme change -> structured set_theme LIGHT + context passed to Gemini
+      nextGeminiObj = {
+        reply: "Ready to switch to Light theme.",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "set_theme",
+        actionParamsJson: JSON.stringify({ themeMode: "white" }),
+      };
+      const themeResp = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Change theme from black to white", context: { settings: { themeMode: "DARK" } } }),
+      }).then((r) => r.json());
+      assert.equal(themeResp.assistantMessage.action.actionType, "set_theme");
+      assert.deepEqual(JSON.parse(themeResp.assistantMessage.action.paramsJson), { themeMode: "LIGHT" });
+      assert.equal(themeResp.assistantMessage.action.consumesQuota, true);
+      assert.ok(seenContextInPrompt.includes("\"themeMode\":\"DARK\""));
+
+      // 3) Student asking to deactivate PATH LOCK is forced to free guard-rail navigation action
+      nextGeminiObj = {
+        reply: "I can open the deactivation challenge for you.",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "deactivate_path_lock",
+        actionParamsJson: "{}",
+      };
+      const lockResp = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Turn off PATH LOCK" }),
+      }).then((r) => r.json());
+      assert.equal(lockResp.assistantMessage.action.actionType, "open_path_lock_deactivate");
+      assert.equal(lockResp.assistantMessage.action.consumesQuota, false);
+
+      // 4) Teacher can propose sensitive release_smartmark_submission
+      nextGeminiObj = {
+        reply: "Prepared to release Sara's SmartMark result.",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "release_smartmark_submission",
+        actionParamsJson: JSON.stringify({ assignmentId: "sma_1", submissionId: "sub_1" }),
+      };
+      const tResp = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer teacher_ok" },
+        body: JSON.stringify({ message: "Release Sara's grade" }),
+      }).then((r) => r.json());
+      assert.equal(tResp.assistantMessage.action.actionType, "release_smartmark_submission");
+      assert.equal(tResp.assistantMessage.action.sensitive, true);
+
+      // 5) Parent can propose set_theme & generate_weekly_parent_report, NEVER student academic mutations
+      nextGeminiObj = {
+        reply: "Prepared weekly report.",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "generate_weekly_parent_report",
+        actionParamsJson: JSON.stringify({ studentId: "usr_google_1" }),
+      };
+      const pRep = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer parent_ok" },
+        body: JSON.stringify({ message: "Generate weekly report" }),
+      }).then((r) => r.json());
+      assert.equal(pRep.assistantMessage.action.actionType, "generate_weekly_parent_report");
+
+      nextGeminiObj = {
+        reply: "Blocked",
+        mode: "action",
+        mood: "responding",
+        hasProposedAction: true,
+        actionType: "submit_homework",
+        actionParamsJson: JSON.stringify({ homeworkId: "hw_1" }),
+      };
+      const pBlocked = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer parent_ok" },
+        body: JSON.stringify({ message: "Submit homework for my child" }),
+      }).then((r) => r.json());
+      assert.equal(pBlocked.assistantMessage.action, null);
+
+      // 6) POST /api/volt/consume-action enforces unknown=400, role=403, free=consumed:false
+      const unknownAct = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionType: "hack_points" }),
+      });
+      assert.equal(unknownAct.status, 400);
+
+      const stuTeacherOnly = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionType: "release_smartmark_submission" }),
+      });
+      assert.equal(stuTeacherOnly.status, 403);
+
+      const parentTask = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer parent_ok" },
+        body: JSON.stringify({ actionType: "create_task" }),
+      });
+      assert.equal(parentTask.status, 403);
+
+      const teacherTask = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer teacher_ok" },
+        body: JSON.stringify({ actionType: "create_task" }),
+      });
+      assert.equal(teacherTask.status, 403);
+
+      const freeAct = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionType: "open_path_lock_deactivate" }),
+      }).then((r) => r.json());
+      assert.equal(freeAct.consumed, false);
+      assert.equal(freeAct.countUsed, 0);
+      assert.equal(store.voltUsage.size, 0);
+    },
+  );
+});
+
+test("Arabic & mixed-language VOLT audit: all 65 action summaries, theme/language normalization, Arabic errors, and Arabic attachment filename preservation", async () => {
+  assert.equal(VOLT_ACTION_CATALOG.length, 65);
+  for (const def of VOLT_ACTION_CATALOG) {
+    const ar = localizedActionSummary(def.actionType, {}, "ar");
+    const fr = localizedActionSummary(def.actionType, {}, "fr");
+    const en = localizedActionSummary(def.actionType, {}, "en");
+    assert.match(ar, /[\u0600-\u06FF]/, `Missing Arabic summary for ${def.actionType}: ${ar}`);
+    assert.equal(ar.includes("_"), false, `Raw snake_case leaked in Arabic summary for ${def.actionType}: ${ar}`);
+    assert.ok(fr.length > 0 && !fr.includes("_"), `Bad French summary for ${def.actionType}: ${fr}`);
+    assert.ok(en.length > 0 && !en.includes("_"), `Bad English summary for ${def.actionType}: ${en}`);
+  }
+
+  let seenPromptText = "";
+  let seenSystemText = "";
+  let geminiReply = null;
+  const fakeFetch = async (_url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}"));
+    seenSystemText = String(payload.systemInstruction?.parts?.[0]?.text ?? "");
+    seenPromptText = String(payload.contents?.[0]?.parts?.[0]?.text ?? "");
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(geminiReply) }] } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  await withServer(
+    {
+      handleVoltChat: createGeminiVoltHandler({ apiKey: "k_test", fetchFn: fakeFetch }),
+    },
+    async ({ baseUrl, store }) => {
+      store.voltProfiles.set("usr_google_1", {
+        role: "student",
+        language: "ar",
+        actionDate: new Date().toISOString().slice(0, 10),
+        actionsUsedToday: 0,
+      });
+
+      // Arabic/mixed theme command normalizes "أبيض" -> LIGHT and keeps Arabic summary
+      geminiReply = {
+        reply: "تم تجهيز تغيير المظهر إلى الفاتح.",
+        mode: "action",
+        mood: "excited",
+        hasProposedAction: true,
+        actionType: "set_theme",
+        actionParamsJson: JSON.stringify({ themeMode: "أبيض" }),
+      };
+      const arTheme = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({
+          message: "change الثيم to أبيض",
+          language: "ar",
+          attachmentName: "../../ملخص_الفيزياء.txt",
+          attachmentText: "قوانين نيوتن للحركة",
+        }),
+      }).then((r) => r.json());
+      assert.equal(arTheme.assistantMessage.action.actionType, "set_theme");
+      assert.deepEqual(JSON.parse(arTheme.assistantMessage.action.paramsJson), { themeMode: "LIGHT" });
+      assert.match(arTheme.assistantMessage.action.summary, /الفاتح/);
+      assert.match(arTheme.assistantMessage.action.title, /الفاتح/);
+      assert.match(seenSystemText, /Arabic/);
+      assert.match(seenPromptText, /ملخص_الفيزياء\.txt/);
+      assert.equal(seenPromptText.includes(".."), false);
+
+      // Arabic language normalization ("عربي" -> AR)
+      geminiReply = {
+        reply: "سأغيّر اللغة إلى العربية.",
+        mode: "action",
+        mood: "excited",
+        hasProposedAction: true,
+        actionType: "update_appearance",
+        actionParamsJson: JSON.stringify({ language: "عربي" }),
+      };
+      const arLang = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "حول اللغة للعربي", language: "ar" }),
+      }).then((r) => r.json());
+      assert.deepEqual(JSON.parse(arLang.assistantMessage.action.paramsJson), { language: "AR" });
+
+      // Localized Arabic errors on /api/volt/consume-action (400 unknown, 403 forbidden, 429 quota)
+      const arUnknown = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionType: "invalid_action" }),
+      });
+      assert.equal(arUnknown.status, 400);
+      assert.match((await arUnknown.json()).error, /[\u0600-\u06FF]/);
+
+      const arForbidden = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionType: "create_classroom" }),
+      });
+      assert.equal(arForbidden.status, 403);
+      assert.match((await arForbidden.json()).error, /[\u0600-\u06FF]/);
+
+      const todayKey = `usr_google_1:${new Date().toISOString().slice(0, 10)}`;
+      store.voltUsage.set(todayKey, 10);
+      const arLimit = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionType: "set_theme" }),
+      });
+      assert.equal(arLimit.status, 429);
+      assert.match((await arLimit.json()).error, /[\u0600-\u06FF]/);
+    },
+  );
+});
+
+
 

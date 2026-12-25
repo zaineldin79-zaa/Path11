@@ -65,7 +65,7 @@ fun VoltAssistantOverlay(
     var stagedText by remember { mutableStateOf<String?>(null) }
     var attachmentNote by remember { mutableStateOf<String?>(null) }
 
-    val today = LocalDate.now().toString()
+    val today = com.path.app.data.repository.VoltActionCatalog.utcToday()
     val usedToday = if (snapshot.voltActionDate == today) snapshot.voltActionsUsedToday else 0
 
     // Real DocumentTextExtractor (DOCX XML / TXT / PDF fallback, max 10 MB, 40k char cap)
@@ -114,7 +114,7 @@ fun VoltAssistantOverlay(
                 }
             }
             IconButton(onClick = { scope.launch { vm.repository.clearVoltHistory() } }) {
-                Icon(Icons.Default.DeleteSweep, contentDescription = "Clear history", tint = colors.textMuted)
+                Icon(Icons.Default.DeleteSweep, contentDescription = lang.tx("Clear history", "مسح السجل", "Effacer l'historique"), tint = colors.textMuted)
             }
         }
 
@@ -173,6 +173,17 @@ fun VoltAssistantOverlay(
                             if (act.confirmed) {
                                 PathBadge("✓ ${lang.tx("Action applied", "تم التنفيذ", "Action appliquée")}", tone = colors.success)
                             } else {
+                                if (act.sensitive) {
+                                    PathBadge(
+                                        lang.tx("⚠ Sensitive action — review carefully", "⚠ إجراء حساس — راجع بعناية", "⚠ Action sensible — vérifiez"),
+                                        tone = colors.errorText,
+                                    )
+                                } else if (!act.consumesQuota) {
+                                    PathBadge(
+                                        lang.tx("Free guidance (0 quota)", "إرشاد مجاني (بدون خصم)", "Gratuit (0 quota)"),
+                                        tone = PathPalette.Yellow,
+                                    )
+                                }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     PathSecondaryButton(lang.tx("Confirm", "تأكيد", "Confirmer"), modifier = Modifier.weight(1f), onClick = { vm.confirmVoltAction(m.id) }, testTag = "volt_confirm_action_button")
                                     PathSecondaryButton(lang.tx("Cancel", "إلغاء", "Annuler"), modifier = Modifier.weight(1f), onClick = { vm.cancelVoltAction(m.id) })
@@ -196,14 +207,14 @@ fun VoltAssistantOverlay(
                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
                     PathBadge("📎 ${att.fileName}${if (att.truncated) " (capped 40k)" else ""}", tone = PathPalette.Yellow)
                     IconButton(onClick = { stagedAttachment = null; stagedText = null; attachmentNote = null }) {
-                        Icon(Icons.Default.Close, contentDescription = "Remove attachment", tint = colors.textMuted)
+                        Icon(Icons.Default.Close, contentDescription = lang.tx("Remove attachment", "إزالة المرفق", "Retirer la pièce jointe"), tint = colors.textMuted)
                     }
                 }
                 attachmentNote?.let { Text(it, color = colors.textMuted, fontSize = 11.sp) }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 IconButton(onClick = { docPicker.launch(arrayOf("*/*")) }, modifier = Modifier.testTag("volt_attach_button")) {
-                    Icon(Icons.Default.AttachFile, contentDescription = "Attach file", tint = PathPalette.Yellow)
+                    Icon(Icons.Default.AttachFile, contentDescription = lang.tx("Attach file", "إرفاق ملف", "Joindre un fichier"), tint = PathPalette.Yellow)
                 }
                 Box(Modifier.weight(1f)) {
                     PathTextField(
@@ -224,7 +235,7 @@ fun VoltAssistantOverlay(
                     },
                     modifier = Modifier.testTag("volt_send_button"),
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = PathPalette.Yellow)
+                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = lang.tx("Send", "إرسال", "Envoyer"), tint = PathPalette.Yellow)
                 }
             }
         }

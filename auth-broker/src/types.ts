@@ -128,6 +128,7 @@ export interface VoltChatRequest {
   history: VoltChatHistoryItem[];
   attachmentName?: string;
   attachmentText?: string;
+  contextJson?: string;
 }
 
 export interface VoltChatPendingAction {
@@ -136,6 +137,8 @@ export interface VoltChatPendingAction {
   title: string;
   summary: string;
   paramsJson: string;
+  sensitive?: boolean;
+  consumesQuota?: boolean;
 }
 
 export interface VoltChatResponse {

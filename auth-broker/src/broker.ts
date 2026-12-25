@@ -14,8 +14,14 @@ import {
   verifyPassword,
 } from "./crypto.ts";
 import { SlidingWindowRateLimiter } from "./rateLimit.ts";
-import { generateUid, utcDateString, type AuthBrokerStore, type UserVoltProfile } from "./types.ts";
+import { generateUid, utcDateString, VOLT_DAILY_ACTION_LIMIT, type AuthBrokerStore, type UserVoltProfile } from "./types.ts";
 import { parseVoltChatRequestBody, type VoltChatHandler } from "./volt.ts";
+import {
+  canonicalizeActionType,
+  doesActionConsumeQuota,
+  getActionDefinition,
+  isActionAllowedForRole,
+} from "./voltActions.ts";
 
 export interface BrokerDependencies {
   store: AuthBrokerStore;
@@ -420,7 +426,42 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
         return;
       }
 
-      // Server-enforced VOLT daily action limit (10/day on server UTC date).
+      // Read-only UTC quota check for AI VOLT so clients can verify headroom BEFORE executing an action.
+      if (req.method === "GET" && path === "/api/volt/quota") {
+        const authHeader = req.headers.authorization;
+        if (typeof authHeader !== "string" || !authHeader.startsWith("Bearer ")) {
+          sendJson(res, 401, { error: "Sign in required." }, corsHeaders);
+          return;
+        }
+        let verified: { uid: string; email?: string; signInProvider?: string };
+        try {
+          verified = await deps.verifyIdToken(authHeader.slice(7).trim());
+        } catch {
+          sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
+          return;
+        }
+        const profile: UserVoltProfile = deps.store.getUserVoltProfile
+          ? await deps.store.getUserVoltProfile(verified.uid)
+          : { role: "student", language: "en", actionDate: utcDateString(), actionsUsedToday: 0 };
+        const used = Math.max(0, Math.min(VOLT_DAILY_ACTION_LIMIT, profile.actionsUsedToday));
+        const remaining = Math.max(0, VOLT_DAILY_ACTION_LIMIT - used);
+        sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            date: profile.actionDate || utcDateString(),
+            countUsed: used,
+            limit: VOLT_DAILY_ACTION_LIMIT,
+            remaining,
+            limitReached: used >= VOLT_DAILY_ACTION_LIMIT,
+          },
+          corsHeaders,
+        );
+        return;
+      }
+
+      // Server-enforced VOLT daily action limit (10/day on server UTC date) with role & action validation.
       if (req.method === "POST" && path === "/api/volt/consume-action") {
         const rl = limiter.check("volt-action", clientKey);
         if (!rl.allowed) {
@@ -442,12 +483,71 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
           return;
         }
+        const profile: UserVoltProfile = deps.store.getUserVoltProfile
+          ? await deps.store.getUserVoltProfile(verified.uid)
+          : { role: "student", language: "en", actionDate: utcDateString(), actionsUsedToday: 0 };
+        const tx = (en: string, ar: string, fr: string) =>
+          profile.language === "ar" ? ar : profile.language === "fr" ? fr : en;
         const body = await readJsonBody(req);
-        const actionType =
+        const rawActionType =
           typeof body.actionType === "string" && body.actionType.trim().length > 0
             ? body.actionType.trim().slice(0, 64)
-            : "planner_action";
-        const result = await deps.store.consumeVoltAction(verified.uid, actionType);
+            : "create_task";
+        const canonicalAction = canonicalizeActionType(rawActionType);
+        const def = getActionDefinition(canonicalAction);
+        if (!def) {
+          sendJson(
+            res,
+            400,
+            {
+              ok: false,
+              allowed: false,
+              error: tx(
+                "Unknown VOLT action type.",
+                "نوع إجراء VOLT غير معروف.",
+                "Type d'action VOLT inconnu.",
+              ),
+            },
+            corsHeaders,
+          );
+          return;
+        }
+        if (!isActionAllowedForRole(profile.role, canonicalAction)) {
+          sendJson(
+            res,
+            403,
+            {
+              ok: false,
+              allowed: false,
+              error: tx(
+                "You do not have permission to perform this action with your account role.",
+                "ليس لديك صلاحية لتنفيذ هذا الإجراء بنوع حسابك الحالي.",
+                "Vous n'avez pas l'autorisation d'exécuter cette action avec votre rôle.",
+              ),
+            },
+            corsHeaders,
+          );
+          return;
+        }
+        if (!doesActionConsumeQuota(canonicalAction)) {
+          const used = Math.max(0, Math.min(VOLT_DAILY_ACTION_LIMIT, profile.actionsUsedToday));
+          sendJson(
+            res,
+            200,
+            {
+              ok: true,
+              allowed: true,
+              consumed: false,
+              date: profile.actionDate || utcDateString(),
+              countUsed: used,
+              limit: VOLT_DAILY_ACTION_LIMIT,
+              eventId: null,
+            },
+            corsHeaders,
+          );
+          return;
+        }
+        const result = await deps.store.consumeVoltAction(verified.uid, canonicalAction);
         if (!result.allowed) {
           sendJson(
             res,
@@ -455,7 +555,11 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
             {
               ok: false,
               allowed: false,
-              error: `Daily VOLT action limit (${result.limit}/day) reached.`,
+              error: tx(
+                `Daily VOLT action limit (${result.limit}/day) reached.`,
+                `تم الوصول إلى الحد اليومي لإجراءات VOLT (${result.limit} يوميًا).`,
+                `Limite quotidienne d'actions VOLT (${result.limit}/jour) atteinte.`,
+              ),
               date: result.date,
               countUsed: result.countUsed,
               limit: result.limit,
@@ -470,6 +574,7 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           {
             ok: true,
             allowed: true,
+            consumed: true,
             date: result.date,
             countUsed: result.countUsed,
             limit: result.limit,

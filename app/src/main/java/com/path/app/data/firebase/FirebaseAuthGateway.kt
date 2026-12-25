@@ -477,6 +477,43 @@ class PathAuthBrokerClient(
         }
     }
 
+    suspend fun fetchVoltQuota(
+        firebaseIdToken: String,
+    ): PathResult<VoltActionConsumePayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext PathResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/volt/quota")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .get()
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    val used = json.intOpt("countUsed", 0)
+                    val limit = json.intOpt("limit", 10)
+                    PathResult.Success(
+                        VoltActionConsumePayload(
+                            allowed = used < limit,
+                            date = json.stringOpt("date"),
+                            countUsed = used,
+                            limit = limit,
+                        )
+                    )
+                } else {
+                    val msg = httpErrorMessage(resp.code, json, "Could not check VOLT quota.")
+                    PathResult.Error(msg, isOffline = resp.code >= 500 || resp.code == 404)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            PathResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
+        }
+    }
+
     suspend fun awardVerifiedPoints(
         firebaseIdToken: String,
         sourceType: String,

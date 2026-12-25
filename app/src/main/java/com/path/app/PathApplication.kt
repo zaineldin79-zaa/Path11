@@ -53,6 +53,10 @@ class PathApplication : Application() {
         val personalRestorer = PathFirestoreRestorer(applicationContext)
         val collabRestorer = PathFirestoreCollabRestorer(applicationContext)
         val outbox = PathSyncOutbox(applicationContext.filesDir)
+        screenTimeGateway = AndroidScreenTimeGateway(this)
+        soundEngine = PathSoundEngine(this)
+        lockMonitor = PathLockMonitor(this)
+        permissionHelper = PathLockPermissionHelper(this, screenTimeGateway)
         repository = DefaultPathRepository(
             store = store,
             remote = remote,
@@ -65,11 +69,8 @@ class PathApplication : Application() {
             collabRestorer = collabRestorer,
             outbox = outbox,
             sessionProvider = FirebaseSessionProvider { GoogleCredentialHelper.awaitRestoredFirebaseSession() },
+            pathLockPermissionCheck = { permissionHelper.readPermissionStatus() },
         )
-        screenTimeGateway = AndroidScreenTimeGateway(this)
-        soundEngine = PathSoundEngine(this)
-        lockMonitor = PathLockMonitor(this)
-        permissionHelper = PathLockPermissionHelper(this, screenTimeGateway)
         connectivityMonitor = NetworkConnectivityMonitor(applicationContext) {
             if (syncInFlight.compareAndSet(false, true)) {
                 syncScope.launch {

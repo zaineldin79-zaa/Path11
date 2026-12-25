@@ -22,6 +22,7 @@ import com.path.app.data.local.PathSyncOutbox
 import com.path.app.data.remote.MobileRefreshResponse
 import com.path.app.data.remote.RemoteAuthResponse
 import com.path.app.data.remote.RenderPathGateway
+import com.path.app.domain.i18n.tx
 import com.path.app.domain.model.*
 import com.path.app.domain.repository.*
 import com.path.app.domain.scoring.PathScoringEngine
@@ -63,7 +64,10 @@ class DefaultPathRepository(
     private val activeFirebaseUidProvider: () -> String? = {
         firestoreSync?.activeUid()
     },
+    private val pathLockPermissionCheck: (() -> com.path.app.domain.pathlock.PathLockPermissionStatus)? = null,
 ) : PathDataRepository {
+
+    private val voltExecutor = VoltActionExecutor(pathLockPermissionCheck = pathLockPermissionCheck)
 
     private val mutex = Mutex()
     private val refreshMutex = Mutex()
@@ -2078,10 +2082,11 @@ class DefaultPathRepository(
     override suspend fun sendVoltMessage(text: String, attachment: VoltAttachmentMeta?, extractedText: String?): PathResult<VoltMessage> {
         val clean = text.trim()
         if (clean.isEmpty() && attachment == null) return PathResult.Error("Write a message or attach a file.")
-        val today = LocalDate.now().toString()
+        val todayUtc = VoltActionCatalog.utcToday()
         val userMsg = VoltMessage("vm_${uid()}", "user", clean.ifBlank { "Attached ${attachment?.fileName}" }, attachment = attachment)
         val snap = _snapshot.value
-        val usedToday = if (snap.voltActionDate == today) snap.voltActionsUsedToday else 0
+        val usedToday = if (snap.voltActionDate == todayUtc) snap.voltActionsUsedToday else 0
+        val contextJson = VoltContextBuilder.buildContextJson(snap)
         val req = VoltAiRequest(
             userMessage = clean,
             conversationHistory = snap.voltMessages.takeLast(VoltAiRequest.MAX_HISTORY_MESSAGES),
@@ -2089,6 +2094,7 @@ class DefaultPathRepository(
             attachmentText = extractedText?.take(PathConstants.MAX_EXTRACTED_TEXT_CHARS),
             language = snap.settings.language,
             actionsUsedToday = usedToday,
+            contextJson = contextJson,
         )
         val token = currentAccessToken()
         val hasFb = hasFirebaseSession()
@@ -2106,8 +2112,12 @@ class DefaultPathRepository(
             }
         }
 
+        var effectiveDate = todayUtc
+        var effectiveUsed = usedToday
         val assistantMsg = when (liveOutcome) {
             is AiOutcome.Success -> {
+                liveOutcome.data.serverActionDate?.let { effectiveDate = it }
+                liveOutcome.data.serverActionsUsedToday?.let { effectiveUsed = it.coerceIn(0, PathConstants.VOLT_ACTION_DAILY_LIMIT) }
                 val usage = VoltUsageEventRecord("vue_${uid()}", snap.currentUser?.id ?: "local", liveOutcome.modelId, if (attachment != null) "multimodal" else "chat", clean.length + (extractedText?.length ?: 0), liveOutcome.data.text.length, liveOutcome.data.latencyMs)
                 mutate { it.copy(voltMessages = it.voltMessages + userMsg, voltUsageEvents = listOf(usage) + it.voltUsageEvents) }
                 VoltMessage("vm_${uid()}", "assistant", liveOutcome.data.text, liveOutcome.data.mood, pendingAction = liveOutcome.data.pendingAction)
@@ -2120,14 +2130,34 @@ class DefaultPathRepository(
                 return PathResult.Error(liveOutcome.message)
             }
             is AiOutcome.Unavailable -> {
-                // Only local deterministic action confirmation (no fake AI Q&A pretending to be Gemini)
-                val lower = clean.lowercase()
-                val proposesTask = lower.startsWith("add task") || lower.startsWith("create task") || lower.startsWith("أضف مهمة")
-                if (proposesTask && PathScoringEngine.canUseVoltAction(usedToday)) {
-                    val taskTitle = clean.replace(Regex("(?i)(add task|create task|أضف مهمة)\\s*:?\\s*"), "").trim().ifBlank { "Focused Study Block" }
-                    val pending = VoltPendingAction("vact_${uid()}", "create_task", "Add task \"$taskTitle\" to today's planner", taskTitle)
+                // Deterministic offline command parser (no fake AI Q&A pretending to be Gemini).
+                val offlineAction = VoltOfflineCommandParser.parse(clean, snap.settings.language)
+                val spec = offlineAction?.let { VoltActionCatalog.specFor(it.actionType) }
+                val allowedRole = spec != null && VoltActionCatalog.isAuthorized(spec, snap.currentUser?.role)
+                val hasQuota = offlineAction != null && (!offlineAction.consumesQuota || PathScoringEngine.canUseVoltAction(usedToday))
+                val lang = snap.settings.language
+                if (offlineAction != null && allowedRole && hasQuota) {
                     mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
-                    VoltMessage("vm_${uid()}", "assistant", "Offline command ready — confirm below to add \"$taskTitle\" (${usedToday}/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used today).", VoltMood.EXCITED, pendingAction = pending)
+                    val quotaNote = if (offlineAction.consumesQuota) {
+                        lang.tx(
+                            " ($usedToday/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used today).",
+                            " ($usedToday/${PathConstants.VOLT_ACTION_DAILY_LIMIT} إجراءات مستخدمة اليوم).",
+                            " ($usedToday/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions utilisées aujourd'hui).",
+                        )
+                    } else {
+                        lang.tx(" (free guidance, 0 quota).", " (إرشاد مجاني، بدون خصم من الرصيد).", " (gratuit, 0 quota).")
+                    }
+                    VoltMessage(
+                        "vm_${uid()}",
+                        "assistant",
+                        lang.tx(
+                            "Offline command ready — confirm below: ${offlineAction.summary}$quotaNote",
+                            "أمر دون اتصال جاهز — أكّد أدناه: ${offlineAction.summary}$quotaNote",
+                            "Commande hors ligne prête — confirmez ci-dessous : ${offlineAction.summary}$quotaNote",
+                        ),
+                        VoltMood.EXCITED,
+                        pendingAction = offlineAction,
+                    )
                 } else {
                     mutate { it.copy(voltMessages = it.voltMessages + userMsg) }
                     if (hasFirebaseSession()) {
@@ -2137,7 +2167,7 @@ class DefaultPathRepository(
                 }
             }
         }
-        mutate { it.copy(voltMessages = it.voltMessages + assistantMsg, voltActionDate = today, voltActionsUsedToday = usedToday) }
+        mutate { it.copy(voltMessages = it.voltMessages + assistantMsg, voltActionDate = effectiveDate, voltActionsUsedToday = effectiveUsed) }
         if (hasFirebaseSession()) {
             syncOrEnqueue("volt_message", userMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(userMsg) ?: PathResult.Success(Unit) }
             syncOrEnqueue("volt_message", assistantMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(assistantMsg) ?: PathResult.Success(Unit) }
@@ -2146,23 +2176,92 @@ class DefaultPathRepository(
     }
 
     override suspend fun confirmVoltPendingAction(messageId: String): PathResult<String> {
-        val today = LocalDate.now().toString()
+        val todayUtc = VoltActionCatalog.utcToday()
         val snap = _snapshot.value
-        val used = if (snap.voltActionDate == today) snap.voltActionsUsedToday else 0
-        if (!PathScoringEngine.canUseVoltAction(used)) return PathResult.Error("Daily VOLT action limit (${PathConstants.VOLT_ACTION_DAILY_LIMIT}/day) reached.")
-        val msg = snap.voltMessages.firstOrNull { it.id == messageId } ?: return PathResult.Error("Action not found.")
-        val action = msg.pendingAction ?: return PathResult.Error("No pending action.")
-        if (action.confirmed) return PathResult.Error("Action already applied.")
-        // Enforce server-side UTC daily quota via Auth Broker whenever configured & signed in.
-        var effectiveDate = today
-        var effectiveUsed = used + 1
-        if (hasFirebaseSession() && brokerClient.isConfigured) {
-            val idToken = GoogleCredentialHelper.currentIdToken()
-            if (!idToken.isNullOrBlank()) {
-                when (val qRes = brokerClient.consumeVoltAction(idToken, action.actionType)) {
+        val lang = snap.settings.language
+        val msg = snap.voltMessages.firstOrNull { it.id == messageId }
+            ?: return PathResult.Error(lang.tx("Action not found.", "تعذر العثور على الإجراء.", "Action introuvable."))
+        val action = msg.pendingAction
+            ?: return PathResult.Error(lang.tx("No pending action.", "لا يوجد إجراء معلق.", "Aucune action en attente."))
+        if (action.confirmed) {
+            return PathResult.Error(lang.tx("Action already applied.", "تم تنفيذ هذا الإجراء بالفعل.", "Action déjà appliquée."))
+        }
+
+        val canonicalType = VoltActionCatalog.canonicalize(action.actionType)
+        val spec = VoltActionCatalog.specFor(canonicalType)
+            ?: return PathResult.Error(
+                lang.tx(
+                    "Unsupported VOLT action: ${action.actionType}",
+                    "إجراء VOLT غير مدعوم: ${action.actionType}",
+                    "Action VOLT non prise en charge : ${action.actionType}",
+                ),
+            )
+        if (!VoltActionCatalog.isAuthorized(spec, snap.currentUser?.role)) {
+            return PathResult.Error(
+                lang.tx(
+                    "You do not have permission to perform this action with your account role.",
+                    "ليس لديك صلاحية لتنفيذ هذا الإجراء بنوع حسابك الحالي.",
+                    "Vous n'avez pas l'autorisation d'exécuter cette action avec votre rôle.",
+                ),
+            )
+        }
+
+        val consumesQuota = spec.consumesQuota && action.consumesQuota
+        var effectiveDate = todayUtc
+        var currentUsed = if (snap.voltActionDate == todayUtc) snap.voltActionsUsedToday else 0
+        if (consumesQuota && !PathScoringEngine.canUseVoltAction(currentUsed)) {
+            return PathResult.Error(
+                lang.tx(
+                    "Daily VOLT action limit (${PathConstants.VOLT_ACTION_DAILY_LIMIT}/day) reached.",
+                    "تم الوصول إلى الحد اليومي لإجراءات VOLT (${PathConstants.VOLT_ACTION_DAILY_LIMIT} يومياً).",
+                    "Limite quotidienne d'actions VOLT (${PathConstants.VOLT_ACTION_DAILY_LIMIT}/jour) atteinte.",
+                ),
+            )
+        }
+
+        // Pre-check authoritative server UTC quota BEFORE executing (read-only — never deducts on failure).
+        val idToken = if (hasFirebaseSession() && brokerClient.isConfigured) {
+            firebaseIdTokenProvider()?.takeIf { it.isNotBlank() }
+        } else null
+        if (consumesQuota && idToken != null) {
+            when (val precheck = brokerClient.fetchVoltQuota(idToken)) {
+                is PathResult.Success -> {
+                    if (precheck.value.date.isNotBlank()) effectiveDate = precheck.value.date
+                    currentUsed = precheck.value.countUsed
+                    if (!precheck.value.allowed || !PathScoringEngine.canUseVoltAction(currentUsed)) {
+                        mutate { it.copy(voltActionDate = effectiveDate, voltActionsUsedToday = currentUsed) }
+                        return PathResult.Error(
+                            lang.tx(
+                                "Daily VOLT action limit (${PathConstants.VOLT_ACTION_DAILY_LIMIT}/day) reached.",
+                                "تم الوصول إلى الحد اليومي لإجراءات VOLT (${PathConstants.VOLT_ACTION_DAILY_LIMIT} يومياً).",
+                                "Limite quotidienne d'actions VOLT (${PathConstants.VOLT_ACTION_DAILY_LIMIT}/jour) atteinte.",
+                            ),
+                        )
+                    }
+                }
+                is PathResult.Error -> {
+                    if (!precheck.isOffline) return PathResult.Error(precheck.message)
+                }
+            }
+        }
+
+        // Execute the validated, typed action FIRST. Failed executions NEVER deduct quota.
+        val execOutcome = voltExecutor.execute(action, snap, this, effectiveDate)
+        val execRes = when (execOutcome) {
+            is PathResult.Success -> execOutcome.value
+            is PathResult.Error -> return execOutcome
+        }
+
+        // Deduct quota strictly AFTER successful execution, and only for quota-consuming actions.
+        val chargeQuota = consumesQuota && execRes.consumesQuota
+        var finalUsed = currentUsed
+        if (chargeQuota) {
+            finalUsed = currentUsed + 1
+            if (idToken != null) {
+                when (val qRes = brokerClient.consumeVoltAction(idToken, spec.actionType)) {
                     is PathResult.Success -> {
-                        effectiveDate = qRes.value.date.ifBlank { today }
-                        effectiveUsed = qRes.value.countUsed
+                        if (qRes.value.date.isNotBlank()) effectiveDate = qRes.value.date
+                        finalUsed = qRes.value.countUsed
                     }
                     is PathResult.Error -> {
                         if (!qRes.isOffline) return PathResult.Error(qRes.message)
@@ -2170,24 +2269,32 @@ class DefaultPathRepository(
                 }
             }
         }
-        val title = action.paramsJson.ifBlank { "Focused Study Block" }
-        val newTask = PlannerTask("tsk_${uid()}", snap.currentUser?.id ?: "local", title, scheduledDate = effectiveDate, durationMinutes = 30, isRequired = true)
-        val usageRec = VoltActionUsageRecord("vau_${uid()}", snap.currentUser?.id ?: "local", effectiveDate, action.actionType, effectiveUsed)
+
         val updatedMsg = msg.copy(pendingAction = action.copy(confirmed = true), mood = VoltMood.CELEBRATING)
+        val usageRec = if (chargeQuota) {
+            VoltActionUsageRecord("vau_${uid()}", snap.currentUser?.id ?: "local", effectiveDate, spec.actionType, finalUsed)
+        } else null
         mutate { cur ->
             cur.copy(
-                tasks = cur.tasks + newTask,
-                voltActionDate = effectiveDate,
-                voltActionsUsedToday = effectiveUsed,
-                voltActionUsage = listOf(usageRec) + cur.voltActionUsage,
+                voltActionDate = if (chargeQuota) effectiveDate else cur.voltActionDate,
+                voltActionsUsedToday = if (chargeQuota) finalUsed else cur.voltActionsUsedToday,
+                voltActionUsage = if (usageRec != null) listOf(usageRec) + cur.voltActionUsage else cur.voltActionUsage,
                 voltMessages = cur.voltMessages.map { if (it.id == messageId) updatedMsg else it },
-            ).let(::recomputeHistoryAndAchievements)
+            )
         }
         if (hasFirebaseSession()) {
-            syncOrEnqueue("task", newTask.id, "upsert") { firestoreSync?.upsertTask(newTask) ?: PathResult.Success(Unit) }
             syncOrEnqueue("volt_message", updatedMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(updatedMsg) ?: PathResult.Success(Unit) }
         }
-        return PathResult.Success("Added \"$title\" to today's planner ($effectiveUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used).")
+        val quotaSuffix = if (chargeQuota) {
+            lang.tx(
+                " ($finalUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used).",
+                " ($finalUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} إجراءات مستخدمة).",
+                " ($finalUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions utilisées).",
+            )
+        } else {
+            lang.tx(" (0 quota used).", " (بدون خصم من الرصيد).", " (0 quota utilisé).")
+        }
+        return PathResult.Success("${execRes.message}$quotaSuffix")
     }
 
     override suspend fun cancelVoltPendingAction(messageId: String) {

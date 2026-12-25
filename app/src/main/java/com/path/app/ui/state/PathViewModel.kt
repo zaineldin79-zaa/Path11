@@ -7,6 +7,7 @@ import com.path.app.data.android.PathLockAccessibilityService
 import com.path.app.data.android.PathLockMonitor
 import com.path.app.data.android.PathLockPermissionHelper
 import com.path.app.data.android.PathSoundEngine
+import com.path.app.data.repository.VoltActionCatalog
 import com.path.app.domain.model.*
 import com.path.app.domain.pathlock.PathLockHealth
 import com.path.app.domain.pathlock.PathLockPermissionStatus
@@ -561,10 +562,19 @@ class PathViewModel(
 
     fun confirmVoltAction(messageId: String) {
         viewModelScope.launch {
+            val pendingType = repository.snapshot.value.voltMessages
+                .firstOrNull { it.id == messageId }
+                ?.pendingAction
+                ?.actionType
+                ?.let { VoltActionCatalog.canonicalize(it) }
             when (val r = repository.confirmVoltPendingAction(messageId)) {
                 is PathResult.Success -> {
-                    _ui.value = _ui.value.copy(voltMood = VoltMood.CELEBRATING, feedbackInfo = r.value)
+                    _ui.value = _ui.value.copy(voltMood = VoltMood.CELEBRATING, feedbackInfo = r.value, feedbackError = null)
                     soundEngine?.playTaskSpark(repository.snapshot.value.settings)
+                    when (pendingType) {
+                        "open_path_lock_deactivate" -> openOverlay(SubOverlay.LOCK_DEACTIVATE)
+                        "open_path_lock_permissions" -> openPathLockAccessibilitySettings()
+                    }
                 }
                 is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
             }
