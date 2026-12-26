@@ -46,6 +46,7 @@ import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.util.concurrent.TimeUnit
 
@@ -77,6 +78,65 @@ data class VoltActionConsumePayload(
     val date: String,
     val countUsed: Int,
     val limit: Int,
+)
+
+sealed interface VoltBrokerResult<out T> {
+    data class Success<T>(val value: T) : VoltBrokerResult<T>
+    data class Error(
+        val message: String,
+        val statusCode: Int? = null,
+        val errorCode: String? = null,
+        val actionStatus: String? = null,
+        val date: String? = null,
+        val countUsed: Int? = null,
+        val isOffline: Boolean = false,
+    ) : VoltBrokerResult<Nothing>
+}
+
+data class VoltActionClaimPayload(
+    val actionId: String,
+    val actionType: String,
+    val paramsJson: String,
+    val payloadHash: String,
+    val consumesQuota: Boolean,
+    val sensitive: Boolean,
+    val status: String,
+    val executionToken: String,
+    val quotaDate: String,
+    val executionLeaseExpiresAtMs: Long,
+    val expiresAtMs: Long,
+)
+
+data class VoltActionCompletePayload(
+    val actionId: String,
+    val status: String,
+    val alreadyCompleted: Boolean,
+    val quotaConsumed: Boolean,
+    val date: String,
+    val countUsed: Int,
+    val limit: Int,
+    val quotaEventId: String? = null,
+)
+
+data class VoltActionCancelPayload(
+    val actionId: String,
+    val status: String,
+    val alreadyCancelled: Boolean,
+    val quotaConsumed: Boolean,
+)
+
+data class VoltActionStatusPayload(
+    val actionId: String,
+    val actionType: String,
+    val status: String,
+    val payloadHash: String,
+    val consumesQuota: Boolean,
+    val sensitive: Boolean,
+    val expiresAtMs: Long,
+    val quotaConsumed: Boolean,
+    val quotaDate: String? = null,
+    val countUsedAfter: Int? = null,
+    val failureReason: String? = null,
 )
 
 sealed interface FirebaseSessionState {
@@ -514,6 +574,226 @@ class PathAuthBrokerClient(
         }
     }
 
+    suspend fun confirmVoltAction(
+        firebaseIdToken: String,
+        actionId: String,
+        payloadHash: String,
+        paramsJson: String,
+    ): VoltBrokerResult<VoltActionClaimPayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext VoltBrokerResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val body = buildJsonObject {
+            put("actionId", actionId)
+            put("payloadHash", payloadHash)
+            put("paramsJson", paramsJson)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/api/volt/actions/confirm")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    val token = json.stringOpt("executionToken")
+                    val canonicalType = json.stringOpt("actionType")
+                    val canonicalParams = json.stringOpt("paramsJson")
+                    if (token.isBlank() || canonicalType.isBlank() || canonicalParams.isBlank()) {
+                        return@use VoltBrokerResult.Error(
+                            "Invalid confirmation response from server.",
+                            statusCode = resp.code,
+                            errorCode = "INVALID_RESPONSE",
+                        )
+                    }
+                    VoltBrokerResult.Success(
+                        VoltActionClaimPayload(
+                            actionId = json.stringOpt("actionId").ifBlank { actionId },
+                            actionType = canonicalType,
+                            paramsJson = canonicalParams,
+                            payloadHash = json.stringOpt("payloadHash").ifBlank { payloadHash },
+                            consumesQuota = json.boolOpt("consumesQuota", true),
+                            sensitive = json.boolOpt("sensitive", false),
+                            status = json.stringOpt("status").ifBlank { "executing" },
+                            executionToken = token,
+                            quotaDate = json.stringOpt("quotaDate"),
+                            executionLeaseExpiresAtMs = json.longOpt("executionLeaseExpiresAtMs", 0L),
+                            expiresAtMs = json.longOpt("expiresAtMs", 0L),
+                        )
+                    )
+                } else {
+                    VoltBrokerResult.Error(
+                        message = httpErrorMessage(resp.code, json, "Action confirmation rejected."),
+                        statusCode = resp.code,
+                        errorCode = json.stringOpt("errorCode").takeIf { it.isNotBlank() },
+                        actionStatus = json.stringOpt("actionStatus").takeIf { it.isNotBlank() },
+                        date = json.stringOpt("date").takeIf { it.isNotBlank() },
+                        countUsed = (json["countUsed"] as? JsonPrimitive)?.intOrNull,
+                        isOffline = resp.code >= 500,
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            VoltBrokerResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
+        }
+    }
+
+    suspend fun completeVoltAction(
+        firebaseIdToken: String,
+        actionId: String,
+        executionToken: String,
+        outcome: String,
+        failureReason: String? = null,
+    ): VoltBrokerResult<VoltActionCompletePayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext VoltBrokerResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val body = buildJsonObject {
+            put("actionId", actionId)
+            put("executionToken", executionToken)
+            put("outcome", outcome)
+            if (!failureReason.isNullOrBlank()) put("failureReason", failureReason.take(240))
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/api/volt/actions/complete")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    VoltBrokerResult.Success(
+                        VoltActionCompletePayload(
+                            actionId = json.stringOpt("actionId").ifBlank { actionId },
+                            status = json.stringOpt("status").ifBlank { outcome },
+                            alreadyCompleted = json.boolOpt("alreadyCompleted", false),
+                            quotaConsumed = json.boolOpt("quotaConsumed", false),
+                            date = json.stringOpt("date"),
+                            countUsed = json.intOpt("countUsed", 0),
+                            limit = json.intOpt("limit", 10),
+                            quotaEventId = json.stringOpt("quotaEventId").takeIf { it.isNotBlank() },
+                        )
+                    )
+                } else {
+                    VoltBrokerResult.Error(
+                        message = httpErrorMessage(resp.code, json, "Could not finalize action on server."),
+                        statusCode = resp.code,
+                        errorCode = json.stringOpt("errorCode").takeIf { it.isNotBlank() },
+                        actionStatus = json.stringOpt("actionStatus").takeIf { it.isNotBlank() },
+                        date = json.stringOpt("date").takeIf { it.isNotBlank() },
+                        countUsed = (json["countUsed"] as? JsonPrimitive)?.intOrNull,
+                        isOffline = resp.code >= 500,
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            VoltBrokerResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
+        }
+    }
+
+    suspend fun cancelVoltAction(
+        firebaseIdToken: String,
+        actionId: String,
+    ): VoltBrokerResult<VoltActionCancelPayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext VoltBrokerResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val body = buildJsonObject {
+            put("actionId", actionId)
+        }.toString().toRequestBody(JSON_MEDIA_TYPE)
+        val req = Request.Builder()
+            .url("$baseUrl/api/volt/actions/cancel")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .post(body)
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    VoltBrokerResult.Success(
+                        VoltActionCancelPayload(
+                            actionId = json.stringOpt("actionId").ifBlank { actionId },
+                            status = json.stringOpt("status").ifBlank { "cancelled" },
+                            alreadyCancelled = json.boolOpt("alreadyCancelled", false),
+                            quotaConsumed = json.boolOpt("quotaConsumed", false),
+                        )
+                    )
+                } else {
+                    VoltBrokerResult.Error(
+                        message = httpErrorMessage(resp.code, json, "Could not cancel action on server."),
+                        statusCode = resp.code,
+                        errorCode = json.stringOpt("errorCode").takeIf { it.isNotBlank() },
+                        actionStatus = json.stringOpt("actionStatus").takeIf { it.isNotBlank() },
+                        isOffline = resp.code >= 500,
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            VoltBrokerResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
+        }
+    }
+
+    suspend fun fetchVoltActionStatus(
+        firebaseIdToken: String,
+        actionId: String,
+    ): VoltBrokerResult<VoltActionStatusPayload> = withContext(Dispatchers.IO) {
+        if (!isConfigured) {
+            return@withContext VoltBrokerResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/api/volt/actions/$actionId")
+            .addHeader("Authorization", "Bearer $firebaseIdToken")
+            .get()
+            .build()
+        try {
+            client.newCall(req).execute().use { resp ->
+                val json = parseJson(resp.body?.string().orEmpty())
+                if (resp.isSuccessful) {
+                    val actionObj = runCatching { json["action"]?.jsonObject }.getOrNull()
+                        ?: return@use VoltBrokerResult.Error(
+                            "Invalid action status response from server.",
+                            statusCode = resp.code,
+                            errorCode = "INVALID_RESPONSE",
+                        )
+                    VoltBrokerResult.Success(
+                        VoltActionStatusPayload(
+                            actionId = actionObj.stringOpt("actionId").ifBlank { actionId },
+                            actionType = actionObj.stringOpt("actionType"),
+                            status = actionObj.stringOpt("status").ifBlank { "reconciliation_required" },
+                            payloadHash = actionObj.stringOpt("payloadHash"),
+                            consumesQuota = actionObj.boolOpt("consumesQuota", true),
+                            sensitive = actionObj.boolOpt("sensitive", false),
+                            expiresAtMs = actionObj.longOpt("expiresAtMs", 0L),
+                            quotaConsumed = actionObj.boolOpt("quotaConsumed", false),
+                            quotaDate = actionObj.stringOpt("quotaDate").takeIf { it.isNotBlank() },
+                            countUsedAfter = (actionObj["countUsedAfter"] as? JsonPrimitive)?.intOrNull,
+                            failureReason = actionObj.stringOpt("failureReason").takeIf { it.isNotBlank() },
+                        )
+                    )
+                } else {
+                    VoltBrokerResult.Error(
+                        message = httpErrorMessage(resp.code, json, "Could not fetch action status."),
+                        statusCode = resp.code,
+                        errorCode = json.stringOpt("errorCode").takeIf { it.isNotBlank() },
+                        isOffline = resp.code >= 500,
+                    )
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            VoltBrokerResult.Error(CONNECTION_ERROR_MESSAGE, isOffline = true)
+        }
+    }
+
     suspend fun awardVerifiedPoints(
         firebaseIdToken: String,
         sourceType: String,
@@ -680,6 +960,9 @@ class PathAuthBrokerClient(
 
     private fun JsonObject.doubleOpt(key: String, default: Double): Double =
         (this[key] as? JsonPrimitive)?.doubleOrNull ?: default
+
+    private fun JsonObject.longOpt(key: String, default: Long): Long =
+        (this[key] as? JsonPrimitive)?.longOrNull ?: default
 
     companion object {
         private val JSON_PARSER = Json { ignoreUnknownKeys = true }

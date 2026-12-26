@@ -7,7 +7,7 @@ import com.path.app.data.android.PathLockAccessibilityService
 import com.path.app.data.android.PathLockMonitor
 import com.path.app.data.android.PathLockPermissionHelper
 import com.path.app.data.android.PathSoundEngine
-import com.path.app.data.repository.VoltActionCatalog
+import com.path.app.data.repository.VoltNavigationTargets
 import com.path.app.domain.model.*
 import com.path.app.domain.pathlock.PathLockHealth
 import com.path.app.domain.pathlock.PathLockPermissionStatus
@@ -79,6 +79,7 @@ data class PathUiState(
     val pathLockHealth: PathLockHealth = PathLockHealth.SETUP_REQUIRED,
     val pathLockLastBlocked: String? = null,
     val pathLockOpenedSettings: Boolean = false,
+    val inFlightVoltActionIds: Set<String> = emptySet(),
 )
 
 class PathViewModel(
@@ -303,13 +304,40 @@ class PathViewModel(
         viewModelScope.launch {
             val perms = permissionHelper?.readPermissionStatus() ?: PathLockPermissionStatus()
             val attempt = PathLockStateController.attemptActivation(perms)
-            repository.setPathLockStatus(attempt.newStatus, attempt.message)
-            val health = PathLockStateController.evaluateHealth(attempt.newStatus, perms)
+            if (!attempt.allowed) {
+                repository.setPathLockStatus(LockSessionStatus.PERMISSION_REQUIRED, attempt.message)
+                val health = PathLockStateController.evaluateHealth(LockSessionStatus.PERMISSION_REQUIRED, perms)
+                _ui.value = _ui.value.copy(
+                    pathLockPermissions = perms,
+                    pathLockHealth = health,
+                    feedbackError = attempt.message,
+                    feedbackInfo = null,
+                )
+                return@launch
+            }
+            // Re-verify live permissions immediately before committing ACTIVE state.
+            val livePerms = permissionHelper?.readPermissionStatus() ?: PathLockPermissionStatus()
+            val verifiedAttempt = PathLockStateController.attemptActivation(livePerms)
+            if (!verifiedAttempt.allowed) {
+                repository.setPathLockStatus(LockSessionStatus.PERMISSION_REQUIRED, verifiedAttempt.message)
+                val health = PathLockStateController.evaluateHealth(LockSessionStatus.PERMISSION_REQUIRED, livePerms)
+                _ui.value = _ui.value.copy(
+                    pathLockPermissions = livePerms,
+                    pathLockHealth = health,
+                    feedbackError = verifiedAttempt.message,
+                    feedbackInfo = null,
+                )
+                return@launch
+            }
+            repository.setPathLockStatus(LockSessionStatus.ACTIVE, verifiedAttempt.message)
+            val persistedStatus = repository.snapshot.value.pathLock.status
+            val confirmedActive = persistedStatus == LockSessionStatus.ACTIVE
+            val finalHealth = PathLockStateController.evaluateHealth(persistedStatus, livePerms)
             _ui.value = _ui.value.copy(
-                pathLockPermissions = perms,
-                pathLockHealth = health,
-                feedbackError = if (!attempt.allowed) attempt.message else null,
-                feedbackInfo = if (attempt.allowed) attempt.message else null,
+                pathLockPermissions = livePerms,
+                pathLockHealth = finalHealth,
+                feedbackError = if (confirmedActive) null else "PATH LOCK could not be activated. Please try again.",
+                feedbackInfo = if (confirmedActive) verifiedAttempt.message else null,
             )
         }
     }
@@ -561,28 +589,62 @@ class PathViewModel(
     }
 
     fun confirmVoltAction(messageId: String) {
+        if (messageId in _ui.value.inFlightVoltActionIds) return
+        _ui.value = _ui.value.copy(
+            inFlightVoltActionIds = _ui.value.inFlightVoltActionIds + messageId,
+            feedbackError = null,
+        )
         viewModelScope.launch {
-            val pendingType = repository.snapshot.value.voltMessages
-                .firstOrNull { it.id == messageId }
-                ?.pendingAction
-                ?.actionType
-                ?.let { VoltActionCatalog.canonicalize(it) }
-            when (val r = repository.confirmVoltPendingAction(messageId)) {
-                is PathResult.Success -> {
-                    _ui.value = _ui.value.copy(voltMood = VoltMood.CELEBRATING, feedbackInfo = r.value, feedbackError = null)
-                    soundEngine?.playTaskSpark(repository.snapshot.value.settings)
-                    when (pendingType) {
-                        "open_path_lock_deactivate" -> openOverlay(SubOverlay.LOCK_DEACTIVATE)
-                        "open_path_lock_permissions" -> openPathLockAccessibilitySettings()
+            try {
+                when (val r = repository.confirmVoltPendingActionWithOutcome(messageId)) {
+                    is PathResult.Success -> {
+                        _ui.value = _ui.value.copy(
+                            voltMood = VoltMood.CELEBRATING,
+                            feedbackInfo = r.value.message,
+                            feedbackError = null,
+                        )
+                        soundEngine?.playTaskSpark(repository.snapshot.value.settings)
+                        when (r.value.navigationTarget) {
+                            VoltNavigationTargets.LOCK_DEACTIVATE_OVERLAY -> openOverlay(SubOverlay.LOCK_DEACTIVATE)
+                            VoltNavigationTargets.LOCK_ACCESSIBILITY_SETTINGS -> openPathLockAccessibilitySettings()
+                        }
                     }
+                    is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
                 }
-                is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+            } finally {
+                _ui.value = _ui.value.copy(
+                    inFlightVoltActionIds = _ui.value.inFlightVoltActionIds - messageId,
+                )
             }
         }
     }
 
     fun cancelVoltAction(messageId: String) {
+        if (messageId in _ui.value.inFlightVoltActionIds) return
         viewModelScope.launch { repository.cancelVoltPendingAction(messageId) }
+    }
+
+    fun reconcileVoltAction(messageId: String) {
+        if (messageId in _ui.value.inFlightVoltActionIds) return
+        _ui.value = _ui.value.copy(
+            inFlightVoltActionIds = _ui.value.inFlightVoltActionIds + messageId,
+            feedbackError = null,
+        )
+        viewModelScope.launch {
+            try {
+                when (val r = repository.reconcileVoltAction(messageId)) {
+                    is PathResult.Success -> _ui.value = _ui.value.copy(
+                        feedbackInfo = r.value.message,
+                        feedbackError = null,
+                    )
+                    is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
+                }
+            } finally {
+                _ui.value = _ui.value.copy(
+                    inFlightVoltActionIds = _ui.value.inFlightVoltActionIds - messageId,
+                )
+            }
+        }
     }
 
     fun createBackup() = launchBusy {

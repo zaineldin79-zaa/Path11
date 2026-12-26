@@ -4,6 +4,7 @@ import { FieldValue } from "firebase-admin/firestore";
 import {
   calculateAutoPoints,
   LOW_MARK_THRESHOLD_PERCENT,
+  parseStrictVoltRole,
   utcDateString,
   VOLT_DAILY_ACTION_LIMIT,
   type AuthBrokerStore,
@@ -20,6 +21,24 @@ import {
   type VoltRole,
   type WeeklyReportResult,
 } from "./types.js";
+import { isActionAllowedForRole } from "./voltActions.js";
+import {
+  canonicalizeParamsJson,
+  computeVoltActionPayloadHash,
+  constantTimeHashEquals,
+  constantTimeTokenEquals,
+  generateExecutionToken,
+  generateServerActionId,
+  VOLT_EXECUTION_LEASE_MS,
+  VOLT_PENDING_ACTION_TTL_MS,
+  type CancelLedgerOutcome,
+  type CompleteLedgerOutcome,
+  type ConfirmLedgerOutcome,
+  type CreateLedgerActionInput,
+  type GetLedgerActionOutcome,
+  type VoltPendingActionLedgerRecord,
+  type VoltPendingActionStatus,
+} from "./voltLedger.js";
 
 export type {
   AuthBrokerStore,
@@ -303,9 +322,7 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
       this.db.collection("users").doc(uid).collection("voltActionUsage").doc(serverDate).get(),
     ]);
 
-    const rawRole = String(userSnap.data()?.role ?? "").trim().toUpperCase();
-    const role: VoltRole =
-      rawRole === "TEACHER" ? "teacher" : rawRole === "PARENT" ? "parent" : "student";
+    const parsedRole = parseStrictVoltRole(userSnap.data()?.role);
 
     const rawLang = String(userSnap.data()?.language ?? "").trim().toUpperCase();
     const language: AppLanguageCode =
@@ -316,23 +333,43 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
       ? Math.max(0, Math.min(VOLT_DAILY_ACTION_LIMIT, Math.floor(rawCount)))
       : 0;
 
-    return { role, language, actionDate: serverDate, actionsUsedToday };
+    return {
+      role: parsedRole.role,
+      roleStatus: parsedRole.status,
+      language,
+      actionDate: serverDate,
+      actionsUsedToday,
+    };
   }
 
   async awardVerifiedPoints(input: AwardPointsRequest): Promise<AwardPointsOutcome> {
     const classroomRef = this.db.collection("classrooms").doc(input.classroomId);
-    const clsSnap = await classroomRef.get();
+    const [clsSnap, callerSnap] = await Promise.all([
+      classroomRef.get(),
+      this.db.collection("users").doc(input.callerUid).get(),
+    ]);
     if (!clsSnap.exists) {
       return { ok: false, status: 404, error: "Classroom not found." };
+    }
+    const callerRole = parseStrictVoltRole(callerSnap.data()?.role);
+    if (callerRole.role === null) {
+      return { ok: false, status: 403, error: "Authenticated account role is missing or invalid." };
     }
     const clsData = clsSnap.data() ?? {};
     const teacherId = String(clsData.teacherId ?? "");
     const classroomName = String(clsData.name ?? "Classroom");
-    const isTeacher = input.callerUid === teacherId;
+    const isTeacher = callerRole.role === "teacher" && input.callerUid === teacherId;
     const targetStudentId = input.studentId?.trim() || input.callerUid;
 
     if (!isTeacher && targetStudentId !== input.callerUid) {
       return { ok: false, status: 403, error: "Only the classroom teacher may award points for another student." };
+    }
+    if (!isTeacher && callerRole.role !== "student") {
+      return { ok: false, status: 403, error: "Your account role cannot earn or award classroom points." };
+    }
+    const targetMemberSnap = await classroomRef.collection("members").doc(targetStudentId).get();
+    if (!targetMemberSnap.exists) {
+      return { ok: false, status: 403, error: "Target student is not a member of this classroom." };
     }
 
     // Verify source record & compute authoritative marks server-side (never trust client-supplied points/bonus).
@@ -427,6 +464,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
       const smData = smSnap.data() ?? {};
       if (smData.teacherId !== input.callerUid) {
         return { ok: false, status: 403, error: "Only the assignment teacher may award points." };
+      }
+      if (String(smData.classroomId ?? "") !== input.classroomId) {
+        return { ok: false, status: 403, error: "SmartMark assignment does not belong to this classroom." };
       }
       const subQuery = await smRef
         .collection("submissions")
@@ -757,5 +797,712 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
         summaryText,
       },
     };
+  }
+
+  async createVoltPendingAction(input: CreateLedgerActionInput): Promise<VoltPendingActionLedgerRecord> {
+    const parsedRole = parseStrictVoltRole(input.role);
+    if (parsedRole.role === null) {
+      throw new Error(parsedRole.status === "invalid" ? "ROLE_INVALID" : "ROLE_REQUIRED");
+    }
+    const nowMs = input.nowMs ?? Date.now();
+    const ttlMs = input.ttlMs ?? VOLT_PENDING_ACTION_TTL_MS;
+    const canonicalParams = canonicalizeParamsJson(input.paramsJson);
+    if (canonicalParams === null) {
+      throw new Error("INVALID_CANONICAL_PARAMS");
+    }
+    const actionId = generateServerActionId();
+    const payloadHash = computeVoltActionPayloadHash({
+      uid: input.uid,
+      role: parsedRole.role,
+      actionType: input.actionType,
+      paramsJson: canonicalParams,
+      consumesQuota: input.consumesQuota,
+      sensitive: input.sensitive,
+    });
+    const record: VoltPendingActionLedgerRecord = {
+      actionId,
+      uid: input.uid,
+      role: input.role,
+      actionType: input.actionType,
+      title: input.title,
+      summary: input.summary,
+      paramsJson: canonicalParams,
+      payloadHash,
+      consumesQuota: input.consumesQuota,
+      sensitive: input.sensitive,
+      status: "pending",
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + ttlMs,
+      updatedAtMs: nowMs,
+    };
+    const ref = this.db
+      .collection("users")
+      .doc(input.uid)
+      .collection("voltPendingActions")
+      .doc(actionId);
+    await ref.set({
+      ...record,
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    return record;
+  }
+
+  async confirmVoltPendingAction(input: {
+    uid: string;
+    actionId: string;
+    payloadHash?: string;
+    paramsJson?: string;
+    nowMs?: number;
+  }): Promise<ConfirmLedgerOutcome> {
+    const nowMs = input.nowMs ?? Date.now();
+    const serverDate = utcDateString(new Date(nowMs));
+    const userRef = this.db.collection("users").doc(input.uid);
+    const pendingCol = userRef.collection("voltPendingActions");
+    const actionRef = pendingCol.doc(input.actionId);
+    const usageRef = userRef.collection("voltActionUsage").doc(serverDate);
+    const activeExecutingQuery = pendingCol.where("status", "==", "executing");
+
+    return this.db.runTransaction(async (tx) => {
+      const [actionSnap, userSnap, usageSnap, executingSnap] = await Promise.all([
+        tx.get(actionRef),
+        tx.get(userRef),
+        tx.get(usageRef),
+        tx.get(activeExecutingQuery),
+      ]);
+
+      if (!actionSnap.exists) {
+        return {
+          ok: false,
+          status: 404,
+          errorCode: "ACTION_NOT_FOUND",
+          error: "Pending action not found.",
+        };
+      }
+
+      const data = actionSnap.data() as VoltPendingActionLedgerRecord;
+      if (data.uid !== input.uid) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "OWNER_MISMATCH",
+          error: "You do not own this pending action.",
+        };
+      }
+
+      const parsedRole = parseStrictVoltRole(userSnap.data()?.role);
+      if (parsedRole.role === null) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: parsedRole.status === "invalid" ? "ROLE_INVALID" : "ROLE_REQUIRED",
+          error:
+            parsedRole.status === "invalid"
+              ? "Your account role is invalid."
+              : "Your account role is missing.",
+        };
+      }
+      const authoritativeRole = parsedRole.role;
+      if (data.role !== authoritativeRole) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "ROLE_MISMATCH",
+          error: "Account role no longer matches this pending action.",
+        };
+      }
+
+      if (!isActionAllowedForRole(authoritativeRole, data.actionType)) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "ROLE_FORBIDDEN",
+          error: "You do not have permission to perform this action with your account role.",
+        };
+      }
+
+      // Verify stored record integrity via canonical SHA-256 recomputation.
+      const storedCanonicalParams = canonicalizeParamsJson(data.paramsJson);
+      if (storedCanonicalParams === null) {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "PAYLOAD_MISMATCH",
+          actionStatus: data.status,
+          error: "Stored action parameters are invalid.",
+        };
+      }
+      const recomputedHash = computeVoltActionPayloadHash({
+        uid: data.uid,
+        role: data.role,
+        actionType: data.actionType,
+        paramsJson: storedCanonicalParams,
+        consumesQuota: Boolean(data.consumesQuota),
+        sensitive: Boolean(data.sensitive),
+      });
+      if (!constantTimeHashEquals(recomputedHash, data.payloadHash)) {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "PAYLOAD_MISMATCH",
+          actionStatus: data.status,
+          error: "Action payload integrity check failed.",
+        };
+      }
+      if (input.payloadHash !== undefined && !constantTimeHashEquals(input.payloadHash, data.payloadHash)) {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "PAYLOAD_MISMATCH",
+          actionStatus: data.status,
+          error: "Action payload hash does not match the server record.",
+        };
+      }
+      if (input.paramsJson !== undefined) {
+        const clientCanonicalParams = canonicalizeParamsJson(input.paramsJson);
+        if (clientCanonicalParams === null || clientCanonicalParams !== storedCanonicalParams) {
+          return {
+            ok: false,
+            status: 409,
+            errorCode: "PAYLOAD_MISMATCH",
+            actionStatus: data.status,
+            error: "Action parameters do not match the server record.",
+          };
+        }
+      }
+
+      // Enforce state transitions cleanly.
+      if (data.status === "expired") {
+        return {
+          ok: false,
+          status: 410,
+          errorCode: "ACTION_EXPIRED",
+          actionStatus: "expired",
+          error: "This pending action has expired.",
+        };
+      }
+      if (data.status === "cancelled") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "ACTION_CANCELLED",
+          actionStatus: "cancelled",
+          error: "This action was cancelled.",
+        };
+      }
+      if (data.status === "succeeded" || data.status === "failed") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "ACTION_ALREADY_USED",
+          actionStatus: data.status,
+          error: "This action has already been processed.",
+        };
+      }
+      if (data.status === "reconciliation_required") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "RECONCILIATION_REQUIRED",
+          actionStatus: "reconciliation_required",
+          error: "This action requires status verification before retrying.",
+        };
+      }
+      if (data.status === "executing") {
+        const leaseExpired =
+          typeof data.executionLeaseExpiresAtMs === "number" && nowMs >= data.executionLeaseExpiresAtMs;
+        if (leaseExpired) {
+          tx.update(actionRef, {
+            status: "reconciliation_required",
+            failureReason: "execution_lease_expired",
+            updatedAtMs: nowMs,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+          return {
+            ok: false,
+            status: 409,
+            errorCode: "RECONCILIATION_REQUIRED",
+            actionStatus: "reconciliation_required",
+            error: "Previous execution timed out and requires reconciliation.",
+          };
+        }
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "ACTION_IN_PROGRESS",
+          actionStatus: "executing",
+          error: "This action is already executing on another request or device.",
+        };
+      }
+
+      if (nowMs >= data.expiresAtMs) {
+        tx.update(actionRef, {
+          status: "expired",
+          updatedAtMs: nowMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        return {
+          ok: false,
+          status: 410,
+          errorCode: "ACTION_EXPIRED",
+          actionStatus: "expired",
+          error: "This pending action has expired.",
+        };
+      }
+
+      // Check quota + active in-flight reservations atomically for paid actions.
+      const currentUsed = usageSnap.exists ? Number(usageSnap.data()?.countUsed ?? 0) : 0;
+      if (data.consumesQuota) {
+        const activeReservations = executingSnap.docs.reduce((acc, doc) => {
+          if (doc.id === input.actionId) return acc;
+          const d = doc.data() as Partial<VoltPendingActionLedgerRecord>;
+          if (
+            d.consumesQuota === true &&
+            d.quotaDate === serverDate &&
+            typeof d.executionLeaseExpiresAtMs === "number" &&
+            d.executionLeaseExpiresAtMs > nowMs
+          ) {
+            return acc + 1;
+          }
+          return acc;
+        }, 0);
+        if (currentUsed + activeReservations >= VOLT_DAILY_ACTION_LIMIT) {
+          return {
+            ok: false,
+            status: 429,
+            errorCode: "QUOTA_EXHAUSTED",
+            actionStatus: "pending",
+            date: serverDate,
+            countUsed: currentUsed,
+            limit: VOLT_DAILY_ACTION_LIMIT,
+            error: `Daily VOLT action limit (${VOLT_DAILY_ACTION_LIMIT}/day) reached.`,
+          };
+        }
+      }
+
+      const executionToken = generateExecutionToken();
+      const executionLeaseExpiresAtMs = nowMs + VOLT_EXECUTION_LEASE_MS;
+      tx.update(actionRef, {
+        status: "executing",
+        executionToken,
+        quotaDate: serverDate,
+        claimedAtMs: nowMs,
+        executionLeaseExpiresAtMs,
+        updatedAtMs: nowMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+
+      return {
+        ok: true,
+        actionId: data.actionId,
+        actionType: data.actionType,
+        paramsJson: storedCanonicalParams,
+        payloadHash: data.payloadHash,
+        consumesQuota: Boolean(data.consumesQuota),
+        sensitive: Boolean(data.sensitive),
+        status: "executing",
+        executionToken,
+        quotaDate: serverDate,
+        executionLeaseExpiresAtMs,
+        expiresAtMs: data.expiresAtMs,
+      };
+    });
+  }
+
+  async completeVoltPendingAction(input: {
+    uid: string;
+    actionId: string;
+    executionToken: string;
+    outcome: "succeeded" | "failed" | "reconciliation_required";
+    failureReason?: string;
+    nowMs?: number;
+  }): Promise<CompleteLedgerOutcome> {
+    const nowMs = input.nowMs ?? Date.now();
+    const userRef = this.db.collection("users").doc(input.uid);
+    const actionRef = userRef.collection("voltPendingActions").doc(input.actionId);
+
+    return this.db.runTransaction(async (tx) => {
+      const actionSnap = await tx.get(actionRef);
+      if (!actionSnap.exists) {
+        return {
+          ok: false,
+          status: 404,
+          errorCode: "ACTION_NOT_FOUND",
+          error: "Pending action not found.",
+        };
+      }
+      const data = actionSnap.data() as VoltPendingActionLedgerRecord;
+      if (data.uid !== input.uid) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "OWNER_MISMATCH",
+          error: "You do not own this pending action.",
+        };
+      }
+      if (!constantTimeTokenEquals(data.executionToken, input.executionToken)) {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "INVALID_EXECUTION_TOKEN",
+          actionStatus: data.status,
+          error: "Invalid execution token for this action.",
+        };
+      }
+
+      const quotaDate = data.quotaDate || utcDateString(new Date(nowMs));
+      const usageRef = userRef.collection("voltActionUsage").doc(quotaDate);
+      const eventRef = userRef.collection("voltUsageEvents").doc(input.actionId);
+      const [usageSnap, eventSnap] = await Promise.all([tx.get(usageRef), tx.get(eventRef)]);
+      const currentUsed = usageSnap.exists ? Number(usageSnap.data()?.countUsed ?? 0) : 0;
+
+      // Idempotent retry on already-finalized record with matching token & outcome.
+      if (
+        (data.status === "succeeded" ||
+          data.status === "failed" ||
+          data.status === "reconciliation_required") &&
+        data.status === input.outcome
+      ) {
+        return {
+          ok: true,
+          alreadyCompleted: true,
+          actionId: data.actionId,
+          status: data.status,
+          quotaConsumed: Boolean(data.quotaConsumed),
+          date: quotaDate,
+          countUsed: typeof data.countUsedAfter === "number" ? data.countUsedAfter : currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          quotaEventId: data.quotaEventId ?? null,
+        };
+      }
+
+      if (data.status !== "executing") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode:
+            data.status === "reconciliation_required" ? "RECONCILIATION_REQUIRED" : "INVALID_STATE",
+          actionStatus: data.status,
+          date: quotaDate,
+          countUsed: currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          error: "Action is not in an executing state.",
+        };
+      }
+
+      const safeReason =
+        typeof input.failureReason === "string" ? input.failureReason.trim().slice(0, 240) : undefined;
+      const nowTs = FieldValue.serverTimestamp();
+
+      if (input.outcome === "failed" || input.outcome === "reconciliation_required") {
+        tx.update(actionRef, {
+          status: input.outcome,
+          quotaConsumed: false,
+          countUsedAfter: currentUsed,
+          ...(safeReason ? { failureReason: safeReason } : {}),
+          updatedAtMs: nowMs,
+          updatedAt: nowTs,
+        });
+        return {
+          ok: true,
+          alreadyCompleted: false,
+          actionId: data.actionId,
+          status: input.outcome,
+          quotaConsumed: false,
+          date: quotaDate,
+          countUsed: currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          quotaEventId: null,
+        };
+      }
+
+      // Free / read-only action: mark succeeded without debiting quota.
+      if (!data.consumesQuota) {
+        tx.update(actionRef, {
+          status: "succeeded",
+          quotaConsumed: false,
+          countUsedAfter: currentUsed,
+          updatedAtMs: nowMs,
+          updatedAt: nowTs,
+        });
+        return {
+          ok: true,
+          alreadyCompleted: false,
+          actionId: data.actionId,
+          status: "succeeded",
+          quotaConsumed: false,
+          date: quotaDate,
+          countUsed: currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          quotaEventId: null,
+        };
+      }
+
+      // Idempotency guard: if receipt event keyed by actionId already exists, never debit twice.
+      if (eventSnap.exists) {
+        tx.update(actionRef, {
+          status: "succeeded",
+          quotaConsumed: true,
+          quotaEventId: input.actionId,
+          countUsedAfter: currentUsed,
+          updatedAtMs: nowMs,
+          updatedAt: nowTs,
+        });
+        return {
+          ok: true,
+          alreadyCompleted: true,
+          actionId: data.actionId,
+          status: "succeeded",
+          quotaConsumed: true,
+          date: quotaDate,
+          countUsed: currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          quotaEventId: input.actionId,
+        };
+      }
+
+      if (currentUsed >= VOLT_DAILY_ACTION_LIMIT) {
+        tx.update(actionRef, {
+          status: "reconciliation_required",
+          quotaConsumed: false,
+          failureReason: "quota_exhausted_at_commit",
+          updatedAtMs: nowMs,
+          updatedAt: nowTs,
+        });
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "QUOTA_EXHAUSTED",
+          actionStatus: "reconciliation_required",
+          date: quotaDate,
+          countUsed: currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          error: `Daily VOLT action limit (${VOLT_DAILY_ACTION_LIMIT}/day) reached.`,
+        };
+      }
+
+      const nextCount = currentUsed + 1;
+      tx.set(
+        usageRef,
+        {
+          userId: input.uid,
+          date: quotaDate,
+          countUsed: nextCount,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          updatedAt: nowTs,
+        },
+        { merge: true },
+      );
+      tx.set(eventRef, {
+        userId: input.uid,
+        date: quotaDate,
+        actionId: data.actionId,
+        actionType: data.actionType,
+        payloadHash: data.payloadHash,
+        countAfter: nextCount,
+        createdAt: nowTs,
+      });
+      tx.update(actionRef, {
+        status: "succeeded",
+        quotaConsumed: true,
+        quotaEventId: data.actionId,
+        countUsedAfter: nextCount,
+        updatedAtMs: nowMs,
+        updatedAt: nowTs,
+      });
+
+      return {
+        ok: true,
+        alreadyCompleted: false,
+        actionId: data.actionId,
+        status: "succeeded",
+        quotaConsumed: true,
+        date: quotaDate,
+        countUsed: nextCount,
+        limit: VOLT_DAILY_ACTION_LIMIT,
+        quotaEventId: data.actionId,
+      };
+    });
+  }
+
+  async cancelVoltPendingAction(input: {
+    uid: string;
+    actionId: string;
+    nowMs?: number;
+  }): Promise<CancelLedgerOutcome> {
+    const nowMs = input.nowMs ?? Date.now();
+    const actionRef = this.db
+      .collection("users")
+      .doc(input.uid)
+      .collection("voltPendingActions")
+      .doc(input.actionId);
+
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(actionRef);
+      if (!snap.exists) {
+        return {
+          ok: false,
+          status: 404,
+          errorCode: "ACTION_NOT_FOUND",
+          error: "Pending action not found.",
+        };
+      }
+      const data = snap.data() as VoltPendingActionLedgerRecord;
+      if (data.uid !== input.uid) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "OWNER_MISMATCH",
+          error: "You do not own this pending action.",
+        };
+      }
+      if (data.status === "cancelled") {
+        return {
+          ok: true,
+          alreadyCancelled: true,
+          actionId: data.actionId,
+          status: "cancelled",
+          quotaConsumed: false,
+        };
+      }
+      if (data.status === "expired" || (data.status === "pending" && nowMs >= data.expiresAtMs)) {
+        if (data.status === "pending") {
+          tx.update(actionRef, {
+            status: "expired",
+            updatedAtMs: nowMs,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+        }
+        return {
+          ok: false,
+          status: 410,
+          errorCode: "ACTION_EXPIRED",
+          actionStatus: "expired",
+          error: "This pending action has already expired.",
+        };
+      }
+      if (data.status === "executing") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "ACTION_IN_PROGRESS",
+          actionStatus: "executing",
+          error: "Cannot cancel an action that is already executing.",
+        };
+      }
+      if (data.status === "reconciliation_required") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "RECONCILIATION_REQUIRED",
+          actionStatus: "reconciliation_required",
+          error: "Action execution state is uncertain and cannot be cancelled.",
+        };
+      }
+      if (data.status !== "pending") {
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "ACTION_ALREADY_USED",
+          actionStatus: data.status,
+          error: "This action has already been processed.",
+        };
+      }
+
+      tx.update(actionRef, {
+        status: "cancelled",
+        quotaConsumed: false,
+        updatedAtMs: nowMs,
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      return {
+        ok: true,
+        alreadyCancelled: false,
+        actionId: data.actionId,
+        status: "cancelled",
+        quotaConsumed: false,
+      };
+    });
+  }
+
+  async getVoltPendingAction(input: {
+    uid: string;
+    actionId: string;
+    nowMs?: number;
+  }): Promise<GetLedgerActionOutcome> {
+    const nowMs = input.nowMs ?? Date.now();
+    const actionRef = this.db
+      .collection("users")
+      .doc(input.uid)
+      .collection("voltPendingActions")
+      .doc(input.actionId);
+
+    return this.db.runTransaction(async (tx) => {
+      const snap = await tx.get(actionRef);
+      if (!snap.exists) {
+        return {
+          ok: false,
+          status: 404,
+          errorCode: "ACTION_NOT_FOUND",
+          error: "Pending action not found.",
+        };
+      }
+      const data = snap.data() as VoltPendingActionLedgerRecord;
+      if (data.uid !== input.uid) {
+        return {
+          ok: false,
+          status: 403,
+          errorCode: "OWNER_MISMATCH",
+          error: "You do not own this pending action.",
+        };
+      }
+
+      let status: VoltPendingActionStatus = data.status;
+      let failureReason: string | null = data.failureReason ?? null;
+      let updatedAtMs = data.updatedAtMs;
+
+      if (status === "pending" && nowMs >= data.expiresAtMs) {
+        status = "expired";
+        updatedAtMs = nowMs;
+        tx.update(actionRef, {
+          status,
+          updatedAtMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      } else if (
+        status === "executing" &&
+        typeof data.executionLeaseExpiresAtMs === "number" &&
+        nowMs >= data.executionLeaseExpiresAtMs
+      ) {
+        status = "reconciliation_required";
+        failureReason = failureReason ?? "execution_lease_expired";
+        updatedAtMs = nowMs;
+        tx.update(actionRef, {
+          status,
+          failureReason,
+          updatedAtMs,
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+
+      return {
+        ok: true,
+        action: {
+          actionId: data.actionId,
+          actionType: data.actionType,
+          status,
+          payloadHash: data.payloadHash,
+          consumesQuota: Boolean(data.consumesQuota),
+          sensitive: Boolean(data.sensitive),
+          expiresAtMs: data.expiresAtMs,
+          createdAtMs: data.createdAtMs,
+          updatedAtMs,
+          quotaConsumed: Boolean(data.quotaConsumed),
+          quotaDate: data.quotaDate ?? null,
+          countUsedAfter: typeof data.countUsedAfter === "number" ? data.countUsedAfter : null,
+          failureReason,
+        },
+      };
+    });
   }
 }

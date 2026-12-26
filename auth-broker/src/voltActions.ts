@@ -589,7 +589,8 @@ export function getAllowedActionsForRole(role: VoltRole): VoltActionDefinition[]
   return VOLT_ACTION_CATALOG.filter((def) => def.roles.includes(role));
 }
 
-export function isActionAllowedForRole(role: VoltRole, rawActionType: string): boolean {
+export function isActionAllowedForRole(role: VoltRole | null | undefined, rawActionType: string): boolean {
+  if (role !== "student" && role !== "teacher" && role !== "parent") return false;
   const def = getActionDefinition(rawActionType);
   if (!def) return false;
   return def.roles.includes(role);
@@ -630,6 +631,23 @@ function cleanNum(val: unknown, min: number, max: number): number | undefined {
 function cleanInt(val: unknown, min: number, max: number): number | undefined {
   const n = cleanNum(val, min, max);
   return n === undefined ? undefined : Math.round(n);
+}
+
+const ALLOWED_TASK_DURATION_MINUTES = new Set([60, 120, 180, 240]);
+
+function cleanStrictIntInRange(val: unknown, min: number, max: number): number | null {
+  if (typeof val === "boolean" || val === null || val === undefined) return null;
+  if (typeof val === "string" && !val.trim()) return null;
+  const num = typeof val === "number" ? val : typeof val === "string" ? Number(val.trim()) : NaN;
+  if (!Number.isFinite(num) || !Number.isInteger(num)) return null;
+  if (num < min || num > max) return null;
+  return num;
+}
+
+function cleanStrictTaskDuration(val: unknown): number | null {
+  const num = cleanStrictIntInRange(val, 60, 240);
+  if (num === null) return null;
+  return ALLOWED_TASK_DURATION_MINUTES.has(num) ? num : null;
 }
 
 function normalizeThemeMode(val: unknown): "DARK" | "LIGHT" | "SYSTEM" | undefined {
@@ -839,8 +857,11 @@ function sanitizeNormalizedParams(
       if (scheduledDate && DATE_RE.test(scheduledDate)) out.scheduledDate = scheduledDate;
       const startTime = cleanStr(raw.startTime, 8);
       if (startTime && TIME_RE.test(startTime)) out.startTime = startTime;
-      const durationMinutes = cleanInt(raw.durationMinutes, 30, 240);
-      if (durationMinutes !== undefined) out.durationMinutes = durationMinutes;
+      if (raw.durationMinutes !== undefined && raw.durationMinutes !== null) {
+        const durationMinutes = cleanStrictTaskDuration(raw.durationMinutes);
+        if (durationMinutes === null) return null;
+        out.durationMinutes = durationMinutes;
+      }
       const isRequired = cleanBool(raw.isRequired);
       if (isRequired !== undefined) out.isRequired = isRequired;
       const notes = cleanStr(raw.notes, 500);
@@ -860,8 +881,11 @@ function sanitizeNormalizedParams(
       if (scheduledDate && DATE_RE.test(scheduledDate)) out.scheduledDate = scheduledDate;
       const startTime = cleanStr(raw.startTime, 8);
       if (startTime && TIME_RE.test(startTime)) out.startTime = startTime;
-      const durationMinutes = cleanInt(raw.durationMinutes, 30, 240);
-      if (durationMinutes !== undefined) out.durationMinutes = durationMinutes;
+      if (raw.durationMinutes !== undefined && raw.durationMinutes !== null) {
+        const durationMinutes = cleanStrictTaskDuration(raw.durationMinutes);
+        if (durationMinutes === null) return null;
+        out.durationMinutes = durationMinutes;
+      }
       const isRequired = cleanBool(raw.isRequired);
       if (isRequired !== undefined) out.isRequired = isRequired;
       if (typeof raw.notes === "string") out.notes = raw.notes.replace(CONTROL_CHAR_RE, " ").trim().slice(0, 500);
@@ -1133,7 +1157,13 @@ function sanitizeNormalizedParams(
       out.title = title;
       const dueDate = cleanStr(raw.dueDate, 16);
       if (dueDate && DATE_RE.test(dueDate)) out.dueDate = dueDate;
-      out.durationMinutes = cleanInt(raw.durationMinutes, 5, 300) ?? 45;
+      if (raw.durationMinutes !== undefined && raw.durationMinutes !== null) {
+        const duration = cleanStrictIntInRange(raw.durationMinutes, 5, 300);
+        if (duration === null) return null;
+        out.durationMinutes = duration;
+      } else {
+        out.durationMinutes = 45;
+      }
       if (Array.isArray(raw.questions)) {
         const qs = raw.questions.slice(0, 30).map((q, idx) => {
           const rec = (q && typeof q === "object" ? q : {}) as Record<string, unknown>;
@@ -1162,9 +1192,9 @@ function sanitizeNormalizedParams(
     }
     case "create_smartmark_assignment": {
       const title = cleanStr(raw.title, 120);
-      if (!title) return null;
       const classroomId = cleanStr(raw.classroomId, 128);
       const classroomName = cleanStr(raw.classroomName, 120);
+      if (!title || (!classroomId && !classroomName)) return null;
       if (classroomId) out.classroomId = classroomId;
       if (classroomName) out.classroomName = classroomName;
       out.title = title;
@@ -1386,75 +1416,148 @@ export function localizedActionSummary(
   lang: AppLanguageCode,
 ): string {
   const tx = (en: string, ar: string, fr: string) => (lang === "ar" ? ar : lang === "fr" ? fr : en);
+  const s = (k: string) => (typeof params[k] === "string" ? String(params[k]).trim() : "");
   switch (actionType) {
     case "set_theme": {
       const mode = String(params.themeMode ?? "SYSTEM");
       const label = localizedThemeLabel(mode, lang);
       return tx(`Switch theme to ${label}`, `تغيير المظهر إلى ${label}`, `Passer le thème en ${label}`);
     }
+    case "update_appearance":
+    case "update_settings": {
+      const changed = Object.keys(params);
+      if (changed.length > 0) {
+        return tx(
+          `Update settings (${changed.join(", ")})`,
+          `تحديث الإعدادات (${changed.join("، ")})`,
+          `Mettre à jour les paramètres (${changed.join(", ")})`,
+        );
+      }
+      break;
+    }
     case "create_task":
       return tx(
-        `Add task "${String(params.title ?? "Study Block")}"`,
-        `إضافة مهمة "${String(params.title ?? "جلسة دراسة")}"`,
-        `Ajouter la tâche « ${String(params.title ?? "Révision")} »`,
+        `Add task "${s("title") || "Study Block"}"`,
+        `إضافة مهمة "${s("title") || "جلسة دراسة"}"`,
+        `Ajouter la tâche « ${s("title") || "Révision"} »`,
       );
     case "update_task":
       return tx(
-        `Update task "${String(params.title ?? params.matchTitle ?? params.taskId ?? "")}"`,
-        `تعديل مهمة "${String(params.title ?? params.matchTitle ?? params.taskId ?? "")}"`,
-        `Modifier la tâche « ${String(params.title ?? params.matchTitle ?? params.taskId ?? "")} »`,
+        `Update task "${s("title") || s("matchTitle") || s("taskId")}"`,
+        `تعديل مهمة "${s("title") || s("matchTitle") || s("taskId")}"`,
+        `Modifier la tâche « ${s("title") || s("matchTitle") || s("taskId")} »`,
       );
     case "complete_task":
       return tx(
-        `Complete task "${String(params.matchTitle ?? params.taskId ?? "")}"`,
-        `إكمال مهمة "${String(params.matchTitle ?? params.taskId ?? "")}"`,
-        `Terminer la tâche « ${String(params.matchTitle ?? params.taskId ?? "")} »`,
+        `Complete task "${s("matchTitle") || s("taskId")}"`,
+        `إكمال مهمة "${s("matchTitle") || s("taskId")}"`,
+        `Terminer la tâche « ${s("matchTitle") || s("taskId")} »`,
       );
     case "uncomplete_task":
       return tx(
-        `Reopen task "${String(params.matchTitle ?? params.taskId ?? "")}"`,
-        `إعادة فتح مهمة "${String(params.matchTitle ?? params.taskId ?? "")}"`,
-        `Rouvrir la tâche « ${String(params.matchTitle ?? params.taskId ?? "")} »`,
+        `Reopen task "${s("matchTitle") || s("taskId")}"`,
+        `إعادة فتح مهمة "${s("matchTitle") || s("taskId")}"`,
+        `Rouvrir la tâche « ${s("matchTitle") || s("taskId")} »`,
       );
     case "delete_task":
       return tx(
-        `Delete task "${String(params.matchTitle ?? params.taskId ?? "")}"`,
-        `حذف مهمة "${String(params.matchTitle ?? params.taskId ?? "")}"`,
-        `Supprimer la tâche « ${String(params.matchTitle ?? params.taskId ?? "")} »`,
+        `Delete task "${s("matchTitle") || s("taskId")}"`,
+        `حذف مهمة "${s("matchTitle") || s("taskId")}"`,
+        `Supprimer la tâche « ${s("matchTitle") || s("taskId")} »`,
       );
-    default: {
-      const labels = ACTION_LABELS_BY_TYPE[actionType];
-      if (labels) {
-        return tx(labels[0], labels[1], labels[2]);
-      }
-      return tx("Execute requested action", "تنفيذ الإجراء المطلوب", "Exécuter l'action demandée");
-    }
+    case "create_classroom":
+      if (s("name")) return tx(`Create classroom "${s("name")}"`, `إنشاء فصل "${s("name")}"`, `Créer la classe « ${s("name")} »`);
+      break;
+    case "create_group":
+      if (s("name")) return tx(`Create study group "${s("name")}"`, `إنشاء مجموعة "${s("name")}"`, `Créer le groupe « ${s("name")} »`);
+      break;
+    case "create_homework":
+      if (s("title")) return tx(`Create homework "${s("title")}"`, `إنشاء واجب "${s("title")}"`, `Créer le devoir « ${s("title")} »`);
+      break;
+    case "create_exam":
+      if (s("title")) return tx(`Create exam "${s("title")}"`, `إنشاء امتحان "${s("title")}"`, `Créer l'examen « ${s("title")} »`);
+      break;
+    case "create_challenge":
+      if (s("title")) return tx(`Create challenge "${s("title")}"`, `إنشاء تحدٍ "${s("title")}"`, `Créer le défi « ${s("title")} »`);
+      break;
+    case "add_friend":
+      if (s("username")) return tx(`Send friend request to @${s("username")}`, `إرسال طلب صداقة إلى @${s("username")}`, `Demande d'ami à @${s("username")}`);
+      break;
+    case "block_user":
+      if (s("username") || s("userId")) return tx(`Block ${s("username") ? `@${s("username")}` : s("userId")}`, `حظر ${s("username") ? `@${s("username")}` : s("userId")}`, `Bloquer ${s("username") ? `@${s("username")}` : s("userId")}`);
+      break;
+    case "unblock_user":
+      if (s("username") || s("userId")) return tx(`Unblock ${s("username") ? `@${s("username")}` : s("userId")}`, `إلغاء حظر ${s("username") ? `@${s("username")}` : s("userId")}`, `Débloquer ${s("username") ? `@${s("username")}` : s("userId")}`);
+      break;
+    case "join_classroom_by_code":
+      if (s("code")) return tx(`Join classroom with code ${s("code")}`, `الانضمام إلى فصل بالرمز ${s("code")}`, `Rejoindre la classe (${s("code")})`);
+      break;
+    case "join_group_by_code":
+      if (s("code")) return tx(`Join study group with code ${s("code")}`, `الانضمام لمجموعة بالرمز ${s("code")}`, `Rejoindre le groupe (${s("code")})`);
+      break;
+    case "create_parent_invite":
+      if (s("studentUsername")) return tx(`Generate parent invite for @${s("studentUsername")}`, `إنشاء رمز ربط لولي الأمر للطالب @${s("studentUsername")}`, `Générer un code parent pour @${s("studentUsername")}`);
+      break;
+    default:
+      break;
   }
+  const labels = ACTION_LABELS_BY_TYPE[actionType];
+  if (labels) {
+    return tx(labels[0], labels[1], labels[2]);
+  }
+  return tx("Execute requested action", "تنفيذ الإجراء المطلوب", "Exécuter l'action demandée");
 }
 
-export function buildValidatedPendingAction(params: {
+export type VoltActionValidationResult =
+  | { ok: true; action: VoltChatPendingAction }
+  | {
+      ok: false;
+      reason: "not_proposed" | "unknown_action" | "role_forbidden" | "quota_reached" | "invalid_params";
+      canonicalType: string;
+      missingHint?: string;
+    };
+
+export function buildValidatedPendingActionWithReason(params: {
   parsed: Record<string, unknown>;
   role: VoltRole;
   remainingActions: number;
   language: AppLanguageCode;
-}): VoltChatPendingAction | null {
-  if (params.parsed.hasProposedAction !== true) return null;
+}): VoltActionValidationResult {
+  if (params.parsed.hasProposedAction !== true) {
+    return { ok: false, reason: "not_proposed", canonicalType: "" };
+  }
   const rawType = typeof params.parsed.actionType === "string" ? params.parsed.actionType : "";
   const canonicalType = canonicalizeActionType(rawType);
+  if (!canonicalType) {
+    return { ok: false, reason: "unknown_action", canonicalType: "" };
+  }
   const def = getActionDefinition(canonicalType);
-  if (!def || !def.roles.includes(params.role)) return null;
+  if (!def) {
+    return { ok: false, reason: "unknown_action", canonicalType };
+  }
+  if (!def.roles.includes(params.role)) {
+    return { ok: false, reason: "role_forbidden", canonicalType };
+  }
 
   // Enforce daily quota strictly on quota-consuming actions; free navigation/sync actions still work.
-  if (def.consumesQuota && params.remainingActions <= 0) return null;
+  if (def.consumesQuota && params.remainingActions <= 0) {
+    return { ok: false, reason: "quota_reached", canonicalType };
+  }
 
   const rawParams = parseRawParamsObject(
     params.parsed.actionParamsJson,
     params.parsed.actionTaskTitle,
   );
   const sanitized = sanitizeNormalizedParams(canonicalType, rawParams);
-  if (!sanitized) return null;
+  if (!sanitized) {
+    return {
+      ok: false,
+      reason: "invalid_params",
+      canonicalType,
+      missingHint: def.paramHint && def.paramHint !== "{}" ? def.paramHint : undefined,
+    };
+  }
 
-  const rawSummary = cleanStr(params.parsed.actionSummary, 180);
   const fallbackLabels = ACTION_LABELS_BY_TYPE[canonicalType];
   const fallbackTitle = fallbackLabels
     ? (params.language === "ar" ? fallbackLabels[1] : params.language === "fr" ? fallbackLabels[2] : fallbackLabels[0])
@@ -1473,15 +1576,30 @@ export function buildValidatedPendingAction(params: {
     ) ??
     cleanStr(params.parsed.actionTaskTitle, 120) ??
     fallbackTitle;
-  const summary = rawSummary ?? localizedActionSummary(canonicalType, sanitized, params.language);
+  // Always derive summary deterministically from the canonical action + sanitized params
+  // so confirmation previews never display mismatched free-form LLM prose.
+  const summary = localizedActionSummary(canonicalType, sanitized, params.language);
 
   return {
-    id: `vact_${crypto.randomBytes(6).toString("hex")}`,
-    actionType: canonicalType,
-    title,
-    summary,
-    paramsJson: JSON.stringify(sanitized),
-    sensitive: def.sensitive === "sensitive",
-    consumesQuota: def.consumesQuota,
+    ok: true,
+    action: {
+      id: `vact_${crypto.randomBytes(6).toString("hex")}`,
+      actionType: canonicalType,
+      title,
+      summary,
+      paramsJson: JSON.stringify(sanitized),
+      sensitive: def.sensitive === "sensitive",
+      consumesQuota: def.consumesQuota,
+    },
   };
+}
+
+export function buildValidatedPendingAction(params: {
+  parsed: Record<string, unknown>;
+  role: VoltRole;
+  remainingActions: number;
+  language: AppLanguageCode;
+}): VoltChatPendingAction | null {
+  const res = buildValidatedPendingActionWithReason(params);
+  return res.ok ? res.action : null;
 }

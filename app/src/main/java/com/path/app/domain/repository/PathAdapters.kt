@@ -3,13 +3,45 @@ package com.path.app.domain.repository
 import com.path.app.domain.model.*
 
 /**
+ * Structured error categories for VOLT requests so UI and logs distinguish
+ * auth, quota, in-flight, timeout, malformed output, and provider outages cleanly.
+ */
+enum class VoltErrorKind {
+    AUTH_REQUIRED,
+    FORBIDDEN,
+    NOT_FOUND,
+    RATE_LIMITED,
+    REQUEST_IN_FLIGHT,
+    TIMEOUT,
+    NETWORK,
+    MISSING_CONFIG,
+    PROVIDER_AUTH_ERROR,
+    MODEL_NOT_FOUND,
+    PROVIDER_BAD_REQUEST,
+    SAFETY_BLOCKED,
+    EMPTY_RESPONSE,
+    MALFORMED_OUTPUT,
+    PROVIDER_UNAVAILABLE,
+    UNKNOWN,
+}
+
+/**
  * Outcome for live AI invocations (VOLT & SmartMark).
  * Never synthesizes fake grading drafts or pretends offline templates are Gemini output.
  */
 sealed interface AiOutcome<out T> {
     data class Success<T>(val data: T, val modelId: String, val provider: String) : AiOutcome<T>
-    data class Unavailable(val reason: String, val requiresSparkOrBackend: Boolean = true) : AiOutcome<Nothing>
-    data class Error(val message: String) : AiOutcome<Nothing>
+    data class Unavailable(
+        val reason: String,
+        val requiresSparkOrBackend: Boolean = true,
+        val errorKind: VoltErrorKind? = null,
+        val requestId: String? = null,
+    ) : AiOutcome<Nothing>
+    data class Error(
+        val message: String,
+        val errorKind: VoltErrorKind? = null,
+        val requestId: String? = null,
+    ) : AiOutcome<Nothing>
 }
 
 data class VoltAiRequest(
@@ -22,7 +54,7 @@ data class VoltAiRequest(
     val preferredModelId: String = MODEL_VOLT_PRIMARY,
     val contextJson: String? = null,
 ) {
-    /** Returns a bounded recent conversation slice to keep token usage low. */
+    /** Returns a bounded recent conversation slice (current conversation only) to keep token usage low. */
     fun trimmedHistory(
         maxMessages: Int = MAX_HISTORY_MESSAGES,
         maxCharsPerMessage: Int = MAX_HISTORY_ITEM_CHARS,
@@ -42,14 +74,14 @@ data class VoltAiRequest(
         const val MODEL_GEMINI_2_5_FLASH_LITE = "gemini-2.5-flash-lite"
 
         /**
-         * Active Firebase AI Logic primary model for VOLT: ultra-fast, low-token,
-         * free-tier compatible Flash-Lite replacement supported by Firebase AI Logic.
+         * Verified active Flash-Lite primary model for VOLT:
+         * `POST /v1beta/models/gemini-3.5-flash-lite:generateContent`
          */
         const val MODEL_VOLT_PRIMARY = "gemini-3.5-flash-lite"
         const val MODEL_VOLT_FAST = "gemini-3.5-flash-lite"
         const val MODEL_VOLT_FALLBACK = "gemini-4-hydrogen"
 
-        const val MAX_HISTORY_MESSAGES = 20
+        const val MAX_HISTORY_MESSAGES = 12
         const val MAX_HISTORY_ITEM_CHARS = 1_200
         const val MAX_ATTACHMENT_PROMPT_CHARS = 12_000
     }

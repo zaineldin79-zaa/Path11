@@ -22,6 +22,7 @@ import {
   getActionDefinition,
   isActionAllowedForRole,
 } from "./voltActions.ts";
+import { isValidActionId } from "./voltLedger.ts";
 
 export interface BrokerDependencies {
   store: AuthBrokerStore;
@@ -440,9 +441,30 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
           return;
         }
-        const profile: UserVoltProfile = deps.store.getUserVoltProfile
-          ? await deps.store.getUserVoltProfile(verified.uid)
-          : { role: "student", language: "en", actionDate: utcDateString(), actionsUsedToday: 0 };
+        if (!deps.store.getUserVoltProfile) {
+          sendJson(res, 503, { error: "Account role verification is unavailable.", errorCode: "ROLE_REQUIRED" }, corsHeaders);
+          return;
+        }
+        const profile: UserVoltProfile = await deps.store.getUserVoltProfile(verified.uid);
+        if (profile.role !== "student" && profile.role !== "teacher" && profile.role !== "parent") {
+          const roleCode = profile.roleStatus === "invalid" ? "ROLE_INVALID" : "ROLE_REQUIRED";
+          sendJson(
+            res,
+            403,
+            {
+              ok: false,
+              errorCode: roleCode,
+              error:
+                profile.language === "ar"
+                  ? "نوع حسابك غير محدد أو غير صالح."
+                  : profile.language === "fr"
+                    ? "Votre rôle de compte est manquant ou invalide."
+                    : "Your account role is missing or invalid.",
+            },
+            corsHeaders,
+          );
+          return;
+        }
         const used = Math.max(0, Math.min(VOLT_DAILY_ACTION_LIMIT, profile.actionsUsedToday));
         const remaining = Math.max(0, VOLT_DAILY_ACTION_LIMIT - used);
         sendJson(
@@ -483,11 +505,38 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
           return;
         }
-        const profile: UserVoltProfile = deps.store.getUserVoltProfile
-          ? await deps.store.getUserVoltProfile(verified.uid)
-          : { role: "student", language: "en", actionDate: utcDateString(), actionsUsedToday: 0 };
+        if (!deps.store.getUserVoltProfile) {
+          sendJson(res, 503, { ok: false, allowed: false, errorCode: "ROLE_REQUIRED", error: "Account role verification is unavailable." }, corsHeaders);
+          return;
+        }
+        const profile: UserVoltProfile = await deps.store.getUserVoltProfile(verified.uid);
         const tx = (en: string, ar: string, fr: string) =>
           profile.language === "ar" ? ar : profile.language === "fr" ? fr : en;
+        if (profile.role !== "student" && profile.role !== "teacher" && profile.role !== "parent") {
+          const roleCode = profile.roleStatus === "invalid" ? "ROLE_INVALID" : "ROLE_REQUIRED";
+          sendJson(
+            res,
+            403,
+            {
+              ok: false,
+              allowed: false,
+              errorCode: roleCode,
+              error: tx(
+                roleCode === "ROLE_INVALID"
+                  ? "Your account role is invalid."
+                  : "Your account role is missing.",
+                roleCode === "ROLE_INVALID"
+                  ? "نوع حسابك غير صالح."
+                  : "نوع حسابك غير محدد.",
+                roleCode === "ROLE_INVALID"
+                  ? "Votre rôle de compte est invalide."
+                  : "Votre rôle de compte est manquant.",
+              ),
+            },
+            corsHeaders,
+          );
+          return;
+        }
         const body = await readJsonBody(req);
         const rawActionType =
           typeof body.actionType === "string" && body.actionType.trim().length > 0
@@ -614,7 +663,10 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           sendJson(
             res,
             429,
-            { error: "AI VOLT is still working on your previous request." },
+            {
+              error: "AI VOLT is still working on your previous request. Please wait a moment.",
+              errorCode: "REQUEST_IN_FLIGHT",
+            },
             { ...corsHeaders, "Retry-After": "3" },
           );
           return;
@@ -623,7 +675,10 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
           sendJson(
             res,
             503,
-            { error: "AI VOLT is temporarily unavailable because the server AI service is not configured yet." },
+            {
+              error: "AI VOLT is temporarily unavailable because the server AI service is not configured yet.",
+              errorCode: "MISSING_API_KEY",
+            },
             corsHeaders,
           );
           return;
@@ -632,12 +687,38 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
         const body = await readJsonBody(req, VOLT_CHAT_MAX_BODY_BYTES);
         voltInFlight.add(verified.uid);
         try {
-          const profile: UserVoltProfile = deps.store.getUserVoltProfile
-            ? await deps.store.getUserVoltProfile(verified.uid)
-            : { role: "student", language: "en", actionDate: utcDateString(), actionsUsedToday: 0 };
+          if (!deps.store.getUserVoltProfile) {
+            sendJson(res, 503, { error: "Account role verification is unavailable.", errorCode: "ROLE_REQUIRED" }, corsHeaders);
+            return;
+          }
+          const profile: UserVoltProfile = await deps.store.getUserVoltProfile(verified.uid);
+          if (profile.role !== "student" && profile.role !== "teacher" && profile.role !== "parent") {
+            const roleCode = profile.roleStatus === "invalid" ? "ROLE_INVALID" : "ROLE_REQUIRED";
+            sendJson(
+              res,
+              403,
+              {
+                errorCode: roleCode,
+                error:
+                  profile.language === "ar"
+                    ? roleCode === "ROLE_INVALID"
+                      ? "نوع حسابك غير صالح. يرجى تحديث بيانات الحساب."
+                      : "نوع حسابك غير محدد. يرجى إكمال إعداد حسابك."
+                    : profile.language === "fr"
+                      ? roleCode === "ROLE_INVALID"
+                        ? "Votre rôle de compte est invalide."
+                        : "Votre rôle de compte est manquant."
+                      : roleCode === "ROLE_INVALID"
+                        ? "Your account role is invalid. Please update your account profile."
+                        : "Your account role is missing. Please complete your account setup.",
+              },
+              corsHeaders,
+            );
+            return;
+          }
           const parsed = parseVoltChatRequestBody(body, profile.language);
           if (!parsed.ok) {
-            sendJson(res, 400, { error: parsed.error }, corsHeaders);
+            sendJson(res, 400, { error: parsed.error, errorCode: "VALIDATION_ERROR" }, corsHeaders);
             return;
           }
           const outcome = await deps.handleVoltChat({
@@ -655,17 +736,322 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
               outcome.status,
               {
                 error: outcome.error,
+                ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
+                ...(outcome.requestId ? { requestId: outcome.requestId } : {}),
                 ...(outcome.retryAfterSeconds ? { retryAfterSeconds: outcome.retryAfterSeconds } : {}),
               },
               extraHeaders,
             );
             return;
           }
+          const proposed = outcome.body.assistantMessage.action;
+          if (proposed && deps.store.createVoltPendingAction) {
+            try {
+              const ledgerRec = await deps.store.createVoltPendingAction({
+                uid: verified.uid,
+                role: profile.role!,
+                actionType: proposed.actionType,
+                title: proposed.title,
+                summary: proposed.summary,
+                paramsJson: proposed.paramsJson,
+                consumesQuota: Boolean(proposed.consumesQuota),
+                sensitive: Boolean(proposed.sensitive),
+              });
+              outcome.body.assistantMessage.action = {
+                id: ledgerRec.actionId,
+                actionType: ledgerRec.actionType,
+                title: ledgerRec.title,
+                summary: ledgerRec.summary,
+                paramsJson: ledgerRec.paramsJson,
+                sensitive: ledgerRec.sensitive,
+                consumesQuota: ledgerRec.consumesQuota,
+                payloadHash: ledgerRec.payloadHash,
+                expiresAtMs: ledgerRec.expiresAtMs,
+                status: ledgerRec.status,
+              };
+            } catch {
+              sendJson(
+                res,
+                503,
+                {
+                  error:
+                    profile.language === "ar"
+                      ? "تعذر حفظ الإجراء على الخادم للتحقق الآمن. يرجى المحاولة مجدداً."
+                      : profile.language === "fr"
+                        ? "Impossible d'enregistrer l'action sur le serveur pour vérification. Réessayez."
+                        : "Could not persist the pending action on the server for verification. Please try again.",
+                  errorCode: "LEDGER_UNAVAILABLE",
+                },
+                corsHeaders,
+              );
+              return;
+            }
+          }
           sendJson(res, outcome.status, { ...outcome.body }, corsHeaders);
           return;
         } finally {
           voltInFlight.delete(verified.uid);
         }
+      }
+
+      // Stage 2B: Atomically claim a server-issued pending action (pending -> executing).
+      // Ignores any client-supplied uid or role; verifies ownership, role, expiry, hash, params, and quota.
+      if (req.method === "POST" && path === "/api/volt/actions/confirm") {
+        const rl = limiter.check("volt-action", clientKey);
+        if (!rl.allowed) {
+          sendJson(res, 429, { error: "Too many requests. Try again later." }, {
+            ...corsHeaders,
+            "Retry-After": String(rl.retryAfterSeconds),
+          });
+          return;
+        }
+        const authHeader = req.headers.authorization;
+        const bearerMatch =
+          typeof authHeader === "string" ? /^Bearer ([^\s]+)$/.exec(authHeader.trim()) : null;
+        if (!bearerMatch) {
+          sendJson(res, 401, { error: "Sign in required." }, corsHeaders);
+          return;
+        }
+        let verified: { uid: string; email?: string; signInProvider?: string };
+        try {
+          verified = await deps.verifyIdToken(bearerMatch[1]);
+        } catch {
+          sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
+          return;
+        }
+        if (!deps.store.confirmVoltPendingAction) {
+          sendJson(res, 503, { error: "Pending-action ledger is not configured." }, corsHeaders);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const actionId = body.actionId;
+        if (!isValidActionId(actionId)) {
+          sendJson(
+            res,
+            400,
+            { ok: false, errorCode: "INVALID_ACTION_ID", error: "Invalid action ID." },
+            corsHeaders,
+          );
+          return;
+        }
+        const payloadHash =
+          typeof body.payloadHash === "string" && body.payloadHash.trim().length > 0
+            ? body.payloadHash.trim().toLowerCase()
+            : undefined;
+        const paramsJson =
+          typeof body.paramsJson === "string" ? body.paramsJson : undefined;
+
+        const outcome = await deps.store.confirmVoltPendingAction({
+          uid: verified.uid,
+          actionId,
+          payloadHash,
+          paramsJson,
+        });
+        if (!outcome.ok) {
+          sendJson(
+            res,
+            outcome.status,
+            {
+              ok: false,
+              errorCode: outcome.errorCode,
+              ...(outcome.actionStatus ? { actionStatus: outcome.actionStatus } : {}),
+              ...(outcome.date ? { date: outcome.date } : {}),
+              ...(outcome.countUsed !== undefined ? { countUsed: outcome.countUsed } : {}),
+              ...(outcome.limit !== undefined ? { limit: outcome.limit } : {}),
+              error: outcome.error,
+            },
+            corsHeaders,
+          );
+          return;
+        }
+        sendJson(res, 200, { ...outcome }, corsHeaders);
+        return;
+      }
+
+      // Stage 2B: Finalize an executing pending action (succeeded | failed | reconciliation_required).
+      // Debits quota atomically strictly once inside Firestore transaction on succeeded + consumesQuota.
+      if (req.method === "POST" && path === "/api/volt/actions/complete") {
+        const rl = limiter.check("volt-action", clientKey);
+        if (!rl.allowed) {
+          sendJson(res, 429, { error: "Too many requests. Try again later." }, {
+            ...corsHeaders,
+            "Retry-After": String(rl.retryAfterSeconds),
+          });
+          return;
+        }
+        const authHeader = req.headers.authorization;
+        const bearerMatch =
+          typeof authHeader === "string" ? /^Bearer ([^\s]+)$/.exec(authHeader.trim()) : null;
+        if (!bearerMatch) {
+          sendJson(res, 401, { error: "Sign in required." }, corsHeaders);
+          return;
+        }
+        let verified: { uid: string; email?: string; signInProvider?: string };
+        try {
+          verified = await deps.verifyIdToken(bearerMatch[1]);
+        } catch {
+          sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
+          return;
+        }
+        if (!deps.store.completeVoltPendingAction) {
+          sendJson(res, 503, { error: "Pending-action ledger is not configured." }, corsHeaders);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const actionId = body.actionId;
+        const executionToken = typeof body.executionToken === "string" ? body.executionToken.trim() : "";
+        const rawOutcome = body.outcome;
+        if (
+          !isValidActionId(actionId) ||
+          !executionToken ||
+          (rawOutcome !== "succeeded" &&
+            rawOutcome !== "failed" &&
+            rawOutcome !== "reconciliation_required")
+        ) {
+          sendJson(
+            res,
+            400,
+            { ok: false, errorCode: "INVALID_REQUEST", error: "Invalid completion payload." },
+            corsHeaders,
+          );
+          return;
+        }
+        const failureReason =
+          typeof body.failureReason === "string" ? body.failureReason.trim().slice(0, 240) : undefined;
+        const outcome = await deps.store.completeVoltPendingAction({
+          uid: verified.uid,
+          actionId,
+          executionToken,
+          outcome: rawOutcome,
+          failureReason,
+        });
+        if (!outcome.ok) {
+          sendJson(
+            res,
+            outcome.status,
+            {
+              ok: false,
+              errorCode: outcome.errorCode,
+              ...(outcome.actionStatus ? { actionStatus: outcome.actionStatus } : {}),
+              ...(outcome.date ? { date: outcome.date } : {}),
+              ...(outcome.countUsed !== undefined ? { countUsed: outcome.countUsed } : {}),
+              ...(outcome.limit !== undefined ? { limit: outcome.limit } : {}),
+              error: outcome.error,
+            },
+            corsHeaders,
+          );
+          return;
+        }
+        sendJson(res, 200, { ...outcome }, corsHeaders);
+        return;
+      }
+
+      // Stage 2B: Cancel a pending action atomically (pending -> cancelled, 0 quota).
+      if (req.method === "POST" && path === "/api/volt/actions/cancel") {
+        const rl = limiter.check("volt-action", clientKey);
+        if (!rl.allowed) {
+          sendJson(res, 429, { error: "Too many requests. Try again later." }, {
+            ...corsHeaders,
+            "Retry-After": String(rl.retryAfterSeconds),
+          });
+          return;
+        }
+        const authHeader = req.headers.authorization;
+        const bearerMatch =
+          typeof authHeader === "string" ? /^Bearer ([^\s]+)$/.exec(authHeader.trim()) : null;
+        if (!bearerMatch) {
+          sendJson(res, 401, { error: "Sign in required." }, corsHeaders);
+          return;
+        }
+        let verified: { uid: string; email?: string; signInProvider?: string };
+        try {
+          verified = await deps.verifyIdToken(bearerMatch[1]);
+        } catch {
+          sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
+          return;
+        }
+        if (!deps.store.cancelVoltPendingAction) {
+          sendJson(res, 503, { error: "Pending-action ledger is not configured." }, corsHeaders);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const actionId = body.actionId;
+        if (!isValidActionId(actionId)) {
+          sendJson(
+            res,
+            400,
+            { ok: false, errorCode: "INVALID_ACTION_ID", error: "Invalid action ID." },
+            corsHeaders,
+          );
+          return;
+        }
+        const outcome = await deps.store.cancelVoltPendingAction({
+          uid: verified.uid,
+          actionId,
+        });
+        if (!outcome.ok) {
+          sendJson(
+            res,
+            outcome.status,
+            {
+              ok: false,
+              errorCode: outcome.errorCode,
+              ...(outcome.actionStatus ? { actionStatus: outcome.actionStatus } : {}),
+              error: outcome.error,
+            },
+            corsHeaders,
+          );
+          return;
+        }
+        sendJson(res, 200, { ...outcome }, corsHeaders);
+        return;
+      }
+
+      // Stage 2B: Read authoritative status of a server-issued pending action for recovery/reconciliation.
+      if (req.method === "GET" && path.startsWith("/api/volt/actions/")) {
+        const authHeader = req.headers.authorization;
+        const bearerMatch =
+          typeof authHeader === "string" ? /^Bearer ([^\s]+)$/.exec(authHeader.trim()) : null;
+        if (!bearerMatch) {
+          sendJson(res, 401, { error: "Sign in required." }, corsHeaders);
+          return;
+        }
+        let verified: { uid: string; email?: string; signInProvider?: string };
+        try {
+          verified = await deps.verifyIdToken(bearerMatch[1]);
+        } catch {
+          sendJson(res, 401, { error: "Invalid or expired authentication token." }, corsHeaders);
+          return;
+        }
+        if (!deps.store.getVoltPendingAction) {
+          sendJson(res, 503, { error: "Pending-action ledger is not configured." }, corsHeaders);
+          return;
+        }
+        const actionId = decodeURIComponent(path.slice("/api/volt/actions/".length)).trim();
+        if (!isValidActionId(actionId)) {
+          sendJson(
+            res,
+            400,
+            { ok: false, errorCode: "INVALID_ACTION_ID", error: "Invalid action ID." },
+            corsHeaders,
+          );
+          return;
+        }
+        const outcome = await deps.store.getVoltPendingAction({
+          uid: verified.uid,
+          actionId,
+        });
+        if (!outcome.ok) {
+          sendJson(
+            res,
+            outcome.status,
+            { ok: false, errorCode: outcome.errorCode, error: outcome.error },
+            corsHeaders,
+          );
+          return;
+        }
+        sendJson(res, 200, { ...outcome }, corsHeaders);
+        return;
       }
 
       // Trusted server-side scoring, first-submission bonus, leaderboard & parent alerts.

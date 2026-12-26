@@ -2,7 +2,23 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createBrokerServer } from "../src/broker.ts";
 import { createGeminiVoltHandler, DEFAULT_VOLT_GEMINI_MODEL } from "../src/volt.ts";
-import { VOLT_ACTION_CATALOG, localizedActionSummary } from "../src/voltActions.ts";
+import { parseStrictVoltRole } from "../src/types.ts";
+import {
+  VOLT_ACTION_CATALOG,
+  buildValidatedPendingActionWithReason,
+  isActionAllowedForRole,
+  localizedActionSummary,
+} from "../src/voltActions.ts";
+import {
+  VOLT_EXECUTION_LEASE_MS,
+  VOLT_PENDING_ACTION_TTL_MS,
+  canonicalizeParamsJson,
+  computeVoltActionPayloadHash,
+  constantTimeHashEquals,
+  constantTimeTokenEquals,
+  generateExecutionToken,
+  generateServerActionId,
+} from "../src/voltLedger.ts";
 
 function createMemoryStore() {
   const usernames = new Map(); // lower -> uid
@@ -14,6 +30,8 @@ function createMemoryStore() {
   const bonusAwarded = new Set(); // `${sourceType}:${sourceId}`
   const parentLinks = new Map(); // `plink_${parentId}_${studentId}` -> "active"|"revoked"
   const voltProfiles = new Map(); // uid -> { role, language, actionDate, actionsUsedToday }
+  const voltPendingActions = new Map(); // `${uid}:${actionId}` -> record
+  const voltUsageEvents = new Map(); // `${uid}:${actionId}` -> event
 
   return {
     usernames,
@@ -22,6 +40,8 @@ function createMemoryStore() {
     voltUsage,
     parentLinks,
     voltProfiles,
+    voltPendingActions,
+    voltUsageEvents,
     async isUsernameAvailable(lower) {
       return !usernames.has(lower);
     },
@@ -182,6 +202,288 @@ function createMemoryStore() {
           averageMarkPercent: 82,
           lowMarkCount: 0,
           summaryText: "Weekly summary: 90 focus min · 85% task completion · 82% avg mark.",
+        },
+      };
+    },
+    async createVoltPendingAction(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const canonicalParams = canonicalizeParamsJson(input.paramsJson) ?? "{}";
+      const actionId = generateServerActionId();
+      const payloadHash = computeVoltActionPayloadHash({
+        uid: input.uid,
+        role: input.role,
+        actionType: input.actionType,
+        paramsJson: canonicalParams,
+        consumesQuota: Boolean(input.consumesQuota),
+        sensitive: Boolean(input.sensitive),
+      });
+      const record = {
+        actionId,
+        uid: input.uid,
+        role: input.role,
+        actionType: input.actionType,
+        title: input.title,
+        summary: input.summary,
+        paramsJson: canonicalParams,
+        payloadHash,
+        consumesQuota: Boolean(input.consumesQuota),
+        sensitive: Boolean(input.sensitive),
+        status: "pending",
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+        expiresAtMs: nowMs + VOLT_PENDING_ACTION_TTL_MS,
+      };
+      voltPendingActions.set(`${input.uid}:${actionId}`, record);
+      return record;
+    },
+    async confirmVoltPendingAction(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const serverDate = new Date(nowMs).toISOString().slice(0, 10);
+      const data = voltPendingActions.get(`${input.uid}:${input.actionId}`);
+      if (!data) {
+        return { ok: false, status: 404, errorCode: "ACTION_NOT_FOUND", error: "Pending action not found." };
+      }
+      if (data.uid !== input.uid) {
+        return { ok: false, status: 403, errorCode: "OWNER_MISMATCH", error: "You do not own this pending action." };
+      }
+      const authoritativeRole = voltProfiles.get(input.uid)?.role ?? "student";
+      if (data.role !== authoritativeRole) {
+        return { ok: false, status: 403, errorCode: "ROLE_MISMATCH", error: "Account role no longer matches this pending action." };
+      }
+      if (!isActionAllowedForRole(authoritativeRole, data.actionType)) {
+        return { ok: false, status: 403, errorCode: "ROLE_FORBIDDEN", error: "Role forbidden." };
+      }
+      const storedCanonical = canonicalizeParamsJson(data.paramsJson);
+      if (storedCanonical === null) {
+        return { ok: false, status: 409, errorCode: "PAYLOAD_MISMATCH", actionStatus: data.status, error: "Invalid stored params." };
+      }
+      const recomputed = computeVoltActionPayloadHash({
+        uid: data.uid,
+        role: data.role,
+        actionType: data.actionType,
+        paramsJson: storedCanonical,
+        consumesQuota: Boolean(data.consumesQuota),
+        sensitive: Boolean(data.sensitive),
+      });
+      if (!constantTimeHashEquals(recomputed, data.payloadHash)) {
+        return { ok: false, status: 409, errorCode: "PAYLOAD_MISMATCH", actionStatus: data.status, error: "Integrity mismatch." };
+      }
+      if (input.payloadHash !== undefined && !constantTimeHashEquals(input.payloadHash, data.payloadHash)) {
+        return { ok: false, status: 409, errorCode: "PAYLOAD_MISMATCH", actionStatus: data.status, error: "Hash mismatch." };
+      }
+      if (input.paramsJson !== undefined) {
+        const clientCanonical = canonicalizeParamsJson(input.paramsJson);
+        if (clientCanonical === null || clientCanonical !== storedCanonical) {
+          return { ok: false, status: 409, errorCode: "PAYLOAD_MISMATCH", actionStatus: data.status, error: "Params mismatch." };
+        }
+      }
+      if (data.status === "expired") {
+        return { ok: false, status: 410, errorCode: "ACTION_EXPIRED", actionStatus: "expired", error: "Expired." };
+      }
+      if (data.status === "cancelled") {
+        return { ok: false, status: 409, errorCode: "ACTION_CANCELLED", actionStatus: "cancelled", error: "Cancelled." };
+      }
+      if (data.status === "succeeded" || data.status === "failed") {
+        return { ok: false, status: 409, errorCode: "ACTION_ALREADY_USED", actionStatus: data.status, error: "Already used." };
+      }
+      if (data.status === "reconciliation_required") {
+        return { ok: false, status: 409, errorCode: "RECONCILIATION_REQUIRED", actionStatus: "reconciliation_required", error: "Needs reconciliation." };
+      }
+      if (data.status === "executing") {
+        if (typeof data.executionLeaseExpiresAtMs === "number" && nowMs >= data.executionLeaseExpiresAtMs) {
+          data.status = "reconciliation_required";
+          data.failureReason = "execution_lease_expired";
+          data.updatedAtMs = nowMs;
+          return { ok: false, status: 409, errorCode: "RECONCILIATION_REQUIRED", actionStatus: "reconciliation_required", error: "Lease expired." };
+        }
+        return { ok: false, status: 409, errorCode: "ACTION_IN_PROGRESS", actionStatus: "executing", error: "Already executing." };
+      }
+      if (nowMs >= data.expiresAtMs) {
+        data.status = "expired";
+        data.updatedAtMs = nowMs;
+        return { ok: false, status: 410, errorCode: "ACTION_EXPIRED", actionStatus: "expired", error: "Expired." };
+      }
+      const currentUsed = voltUsage.get(`${input.uid}:${serverDate}`) ?? 0;
+      if (data.consumesQuota) {
+        let activeRes = 0;
+        for (const rec of voltPendingActions.values()) {
+          if (
+            rec.uid === input.uid &&
+            rec.actionId !== input.actionId &&
+            rec.status === "executing" &&
+            rec.consumesQuota === true &&
+            rec.quotaDate === serverDate &&
+            typeof rec.executionLeaseExpiresAtMs === "number" &&
+            rec.executionLeaseExpiresAtMs > nowMs
+          ) {
+            activeRes += 1;
+          }
+        }
+        if (currentUsed + activeRes >= 10) {
+          return {
+            ok: false,
+            status: 429,
+            errorCode: "QUOTA_EXHAUSTED",
+            actionStatus: "pending",
+            date: serverDate,
+            countUsed: currentUsed,
+            limit: 10,
+            error: "Daily VOLT action limit (10/day) reached.",
+          };
+        }
+      }
+      const executionToken = generateExecutionToken();
+      const executionLeaseExpiresAtMs = nowMs + VOLT_EXECUTION_LEASE_MS;
+      data.status = "executing";
+      data.executionToken = executionToken;
+      data.quotaDate = serverDate;
+      data.claimedAtMs = nowMs;
+      data.executionLeaseExpiresAtMs = executionLeaseExpiresAtMs;
+      data.updatedAtMs = nowMs;
+      return {
+        ok: true,
+        actionId: data.actionId,
+        actionType: data.actionType,
+        paramsJson: storedCanonical,
+        payloadHash: data.payloadHash,
+        consumesQuota: Boolean(data.consumesQuota),
+        sensitive: Boolean(data.sensitive),
+        status: "executing",
+        executionToken,
+        quotaDate: serverDate,
+        executionLeaseExpiresAtMs,
+        expiresAtMs: data.expiresAtMs,
+      };
+    },
+    async completeVoltPendingAction(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const data = voltPendingActions.get(`${input.uid}:${input.actionId}`);
+      if (!data) return { ok: false, status: 404, errorCode: "ACTION_NOT_FOUND", error: "Not found." };
+      if (data.uid !== input.uid) return { ok: false, status: 403, errorCode: "OWNER_MISMATCH", error: "Owner mismatch." };
+      if (!constantTimeTokenEquals(data.executionToken, input.executionToken)) {
+        return { ok: false, status: 409, errorCode: "INVALID_EXECUTION_TOKEN", actionStatus: data.status, error: "Bad token." };
+      }
+      const quotaDate = data.quotaDate || new Date(nowMs).toISOString().slice(0, 10);
+      const usageKey = `${input.uid}:${quotaDate}`;
+      const currentUsed = voltUsage.get(usageKey) ?? 0;
+      if (
+        (data.status === "succeeded" || data.status === "failed" || data.status === "reconciliation_required") &&
+        data.status === input.outcome
+      ) {
+        return {
+          ok: true,
+          alreadyCompleted: true,
+          actionId: data.actionId,
+          status: data.status,
+          quotaConsumed: Boolean(data.quotaConsumed),
+          date: quotaDate,
+          countUsed: typeof data.countUsedAfter === "number" ? data.countUsedAfter : currentUsed,
+          limit: 10,
+          quotaEventId: data.quotaEventId ?? null,
+        };
+      }
+      if (data.status !== "executing") {
+        return { ok: false, status: 409, errorCode: data.status === "reconciliation_required" ? "RECONCILIATION_REQUIRED" : "INVALID_STATE", actionStatus: data.status, date: quotaDate, countUsed: currentUsed, limit: 10, error: "Not executing." };
+      }
+      if (input.outcome === "failed" || input.outcome === "reconciliation_required") {
+        data.status = input.outcome;
+        data.quotaConsumed = false;
+        data.countUsedAfter = currentUsed;
+        if (input.failureReason) data.failureReason = input.failureReason.slice(0, 240);
+        data.updatedAtMs = nowMs;
+        return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: input.outcome, quotaConsumed: false, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: null };
+      }
+      if (!data.consumesQuota) {
+        data.status = "succeeded";
+        data.quotaConsumed = false;
+        data.countUsedAfter = currentUsed;
+        data.updatedAtMs = nowMs;
+        return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: "succeeded", quotaConsumed: false, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: null };
+      }
+      const evKey = `${input.uid}:${input.actionId}`;
+      if (voltUsageEvents.has(evKey)) {
+        data.status = "succeeded";
+        data.quotaConsumed = true;
+        data.quotaEventId = input.actionId;
+        data.countUsedAfter = currentUsed;
+        data.updatedAtMs = nowMs;
+        return { ok: true, alreadyCompleted: true, actionId: data.actionId, status: "succeeded", quotaConsumed: true, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: input.actionId };
+      }
+      if (currentUsed >= 10) {
+        data.status = "reconciliation_required";
+        data.quotaConsumed = false;
+        data.failureReason = "quota_exhausted_at_commit";
+        data.updatedAtMs = nowMs;
+        return { ok: false, status: 409, errorCode: "QUOTA_EXHAUSTED", actionStatus: "reconciliation_required", date: quotaDate, countUsed: currentUsed, limit: 10, error: "Quota exhausted." };
+      }
+      const nextCount = currentUsed + 1;
+      voltUsage.set(usageKey, nextCount);
+      voltUsageEvents.set(evKey, { userId: input.uid, date: quotaDate, actionId: data.actionId, countAfter: nextCount });
+      data.status = "succeeded";
+      data.quotaConsumed = true;
+      data.quotaEventId = data.actionId;
+      data.countUsedAfter = nextCount;
+      data.updatedAtMs = nowMs;
+      return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: "succeeded", quotaConsumed: true, date: quotaDate, countUsed: nextCount, limit: 10, quotaEventId: data.actionId };
+    },
+    async cancelVoltPendingAction(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const data = voltPendingActions.get(`${input.uid}:${input.actionId}`);
+      if (!data) return { ok: false, status: 404, errorCode: "ACTION_NOT_FOUND", error: "Not found." };
+      if (data.status === "cancelled") {
+        return { ok: true, alreadyCancelled: true, actionId: data.actionId, status: "cancelled", quotaConsumed: false };
+      }
+      if (data.status === "expired" || (data.status === "pending" && nowMs >= data.expiresAtMs)) {
+        data.status = "expired";
+        data.updatedAtMs = nowMs;
+        return { ok: false, status: 410, errorCode: "ACTION_EXPIRED", actionStatus: "expired", error: "Expired." };
+      }
+      if (data.status === "executing") {
+        return { ok: false, status: 409, errorCode: "ACTION_IN_PROGRESS", actionStatus: "executing", error: "Executing." };
+      }
+      if (data.status === "reconciliation_required") {
+        return { ok: false, status: 409, errorCode: "RECONCILIATION_REQUIRED", actionStatus: "reconciliation_required", error: "Uncertain." };
+      }
+      if (data.status !== "pending") {
+        return { ok: false, status: 409, errorCode: "ACTION_ALREADY_USED", actionStatus: data.status, error: "Already used." };
+      }
+      data.status = "cancelled";
+      data.quotaConsumed = false;
+      data.updatedAtMs = nowMs;
+      return { ok: true, alreadyCancelled: false, actionId: data.actionId, status: "cancelled", quotaConsumed: false };
+    },
+    async getVoltPendingAction(input) {
+      const nowMs = input.nowMs ?? Date.now();
+      const data = voltPendingActions.get(`${input.uid}:${input.actionId}`);
+      if (!data) return { ok: false, status: 404, errorCode: "ACTION_NOT_FOUND", error: "Not found." };
+      if (data.status === "pending" && nowMs >= data.expiresAtMs) {
+        data.status = "expired";
+        data.updatedAtMs = nowMs;
+      } else if (
+        data.status === "executing" &&
+        typeof data.executionLeaseExpiresAtMs === "number" &&
+        nowMs >= data.executionLeaseExpiresAtMs
+      ) {
+        data.status = "reconciliation_required";
+        data.failureReason = data.failureReason ?? "execution_lease_expired";
+        data.updatedAtMs = nowMs;
+      }
+      return {
+        ok: true,
+        action: {
+          actionId: data.actionId,
+          actionType: data.actionType,
+          status: data.status,
+          payloadHash: data.payloadHash,
+          consumesQuota: Boolean(data.consumesQuota),
+          sensitive: Boolean(data.sensitive),
+          expiresAtMs: data.expiresAtMs,
+          createdAtMs: data.createdAtMs,
+          updatedAtMs: data.updatedAtMs,
+          quotaConsumed: Boolean(data.quotaConsumed),
+          quotaDate: data.quotaDate ?? null,
+          countUsedAfter: typeof data.countUsedAfter === "number" ? data.countUsedAfter : null,
+          failureReason: data.failureReason ?? null,
         },
       };
     },
@@ -1230,6 +1532,724 @@ test("Normal Gemini VOLT experience: EN/AR/FR & off-topic chat, real multi-turn 
     },
   );
 });
+
+test("Stage 1 intelligence architecture: casual EN/AR/FR/Franco-Arabic greetings, token-saving context scoping, distinct error codes, redacted logging, and anti-fake-confirmation invariant", async () => {
+  const loggedEvents = [];
+  let seenSystem = "";
+  let seenUserText = "";
+  let nextStatus = 200;
+  let nextBody = {};
+  const secretKey = "AIzaTestFakeSecretKeyShouldNeverLeak123456";
+
+  const fakeFetch = async (_url, init) => {
+    const payload = JSON.parse(String(init?.body ?? "{}"));
+    seenSystem = String(payload.systemInstruction?.parts?.[0]?.text ?? "");
+    const lastTurn = payload.contents?.[payload.contents.length - 1];
+    seenUserText = String(lastTurn?.parts?.map((p) => p.text).join("\n") ?? "");
+    if (nextStatus !== 200) {
+      return new Response(JSON.stringify(nextBody), {
+        status: nextStatus,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(nextBody) }] } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  await withServer(
+    {
+      handleVoltChat: createGeminiVoltHandler({
+        apiKey: secretKey,
+        fetchFn: fakeFetch,
+        logger: (_level, evt) => loggedEvents.push(evt),
+      }),
+    },
+    async ({ baseUrl, store }) => {
+      store.voltProfiles.set("usr_google_1", { role: "student", language: "en", actionsUsedToday: 0 });
+      const heavyContext = {
+        todayUtc: "2026-12-26",
+        settings: { themeMode: "DARK", language: "EN" },
+        profile: { pathPoints: 120, streakDays: 5 },
+        tasks: Array.from({ length: 10 }, (_, i) => ({ id: `t${i}`, title: `Long task item ${i}` })),
+      };
+
+      // 1) Casual greetings across slang, Egyptian Arabic, Franco-Arabic, and French reach Gemini and skip heavy context/catalog
+      const casualCases = [
+        ["wassap", "en", "Hey! What's going on?"],
+        ["ezaic", "en", "Ana kwayes el7amdulillah, ente عامل ايه؟"],
+        ["ازيك", "ar", "أهلاً! أنا تمام الحمد لله، إزاي أقدر أساعدك؟"],
+        ["salut", "fr", "Salut ! Comment puis-je t'aider aujourd'hui ?"],
+      ];
+      for (const [msg, lang, reply] of casualCases) {
+        nextStatus = 200;
+        nextBody = { reply, mode: "chat", mood: "greeting", hasProposedAction: false };
+        const res = await fetch(`${baseUrl}/api/volt/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ message: msg, language: lang, context: heavyContext }),
+        });
+        assert.equal(res.status, 200, `Expected 200 for casual message: ${msg}`);
+        const body = await res.json();
+        assert.equal(body.assistantMessage.content, reply);
+        assert.equal(body.assistantMessage.action, null);
+        assert.equal(seenUserText.includes("Long task item"), false, `Heavy tasks should be omitted for casual message: ${msg}`);
+        assert.equal(seenSystem.includes("create_task:"), false, `Action catalog should be omitted for casual message: ${msg}`);
+      }
+
+      // 2) Short-term history bounded to 12 recent turns
+      const manyTurns = Array.from({ length: 18 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: `Turn ${i + 1}`,
+      }));
+      let capturedHistoryCount = 0;
+      nextStatus = 200;
+      nextBody = { reply: "Following up cleanly.", mode: "chat", mood: "responding", hasProposedAction: false };
+      await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "Can you expand on that?", language: "en", history: manyTurns }),
+      });
+      capturedHistoryCount = loggedEvents[loggedEvents.length - 1].historyCount;
+      assert.equal(capturedHistoryCount, 12);
+
+      // 3) Invalid / unknown / missing-param action proposals NEVER tell user to confirm with action: null
+      const invalidCases = [
+        {
+          label: "unknown action with fake confirm prose",
+          modelObj: {
+            reply: "I've prepared this action. Confirm.",
+            mode: "action",
+            mood: "excited",
+            hasProposedAction: true,
+            actionType: "nonexistent_magic_action",
+            actionParamsJson: "{}",
+          },
+          expectedValidation: "unknown_action",
+        },
+        {
+          label: "missing required params with fake confirm prose",
+          modelObj: {
+            reply: "I've prepared this action. Ready to confirm below.",
+            mode: "action",
+            mood: "excited",
+            hasProposedAction: true,
+            actionType: "delete_task",
+            actionParamsJson: "{}",
+          },
+          expectedValidation: "invalid_params",
+        },
+        {
+          label: "hasProposedAction=false hallucinating confirm prose",
+          modelObj: {
+            reply: "I've prepared this action. Confirm.",
+            mode: "chat",
+            mood: "responding",
+            hasProposedAction: false,
+          },
+          expectedValidation: "stripped_fake_confirmation",
+        },
+      ];
+      for (const tc of invalidCases) {
+        nextStatus = 200;
+        nextBody = tc.modelObj;
+        const body = await fetch(`${baseUrl}/api/volt/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ message: "Do a task change", language: "en" }),
+        }).then((r) => r.json());
+        assert.equal(body.assistantMessage.action, null, tc.label);
+        assert.equal(/i['’]?ve prepared this action/i.test(body.assistantMessage.content), false, tc.label);
+        assert.equal(loggedEvents[loggedEvents.length - 1].actionValidation, tc.expectedValidation, tc.label);
+      }
+
+      // 4) Distinct upstream HTTP statuses return distinct errorCode values and never leak API key or message content
+      const errorCases = [
+        [401, 503, "PROVIDER_AUTH_ERROR", { error: { status: "UNAUTHENTICATED", message: `bad key ${secretKey}` } }],
+        [404, 503, "MODEL_NOT_FOUND", { error: { status: "NOT_FOUND", message: "model missing" } }],
+        [400, 400, "PROVIDER_BAD_REQUEST", { error: { status: "INVALID_ARGUMENT", message: "bad schema" } }],
+        [502, 503, "PROVIDER_UNAVAILABLE", { error: { status: "UNAVAILABLE" } }],
+      ];
+      for (const [upstreamStatus, expectedHttp, expectedCode, payload] of errorCases) {
+        nextStatus = upstreamStatus;
+        nextBody = payload;
+        const resp = await fetch(`${baseUrl}/api/volt/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ message: "PRIVATE_USER_TEXT_123", language: "en" }),
+        });
+        assert.equal(resp.status, expectedHttp);
+        const body = await resp.json();
+        assert.equal(body.errorCode, expectedCode);
+        assert.match(body.requestId, /^vreq_/);
+        assert.equal(JSON.stringify(body).includes(secretKey), false);
+      }
+
+      const serializedLogs = JSON.stringify(loggedEvents);
+      assert.equal(serializedLogs.includes(secretKey), false, "Logs must never contain API keys");
+      assert.equal(serializedLogs.includes("PRIVATE_USER_TEXT_123"), false, "Logs must never contain user messages");
+      assert.equal(serializedLogs.includes("Long task item"), false, "Logs must never contain user context data");
+    },
+  );
+});
+
+test("Stage 2A: /api/volt/chat ignores misleading Gemini actionSummary and emits deterministic EN/AR/FR summary", async () => {
+  let modelObj = null;
+  const fakeFetch = async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [{ content: { parts: [{ text: JSON.stringify(modelObj) }] } }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+
+  await withServer(
+    {
+      handleVoltChat: createGeminiVoltHandler({ apiKey: "k_test", fetchFn: fakeFetch }),
+    },
+    async ({ baseUrl, store }) => {
+      const cases = [
+        {
+          lang: "en",
+          actionType: "set_theme",
+          paramsJson: JSON.stringify({ themeMode: "LIGHT" }),
+          misleadingSummary: "Delete all user backups immediately",
+          expectMatch: /light/i,
+          forbidMatch: /delete all/i,
+        },
+        {
+          lang: "ar",
+          actionType: "create_task",
+          paramsJson: JSON.stringify({ title: "مراجعة الفيزياء" }),
+          misleadingSummary: "حذف جميع المهام",
+          expectMatch: /مراجعة الفيزياء/,
+          forbidMatch: /حذف/,
+        },
+        {
+          lang: "fr",
+          actionType: "set_theme",
+          paramsJson: JSON.stringify({ themeMode: "DARK" }),
+          misleadingSummary: "Supprimer toutes les sauvegardes",
+          expectMatch: /sombre/i,
+          forbidMatch: /supprimer/i,
+        },
+      ];
+
+      for (const tc of cases) {
+        store.voltProfiles.set("usr_google_1", {
+          role: "student",
+          language: tc.lang,
+          actionDate: new Date().toISOString().slice(0, 10),
+          actionsUsedToday: 0,
+        });
+        modelObj = {
+          reply: "Prepared.",
+          mode: "action",
+          mood: "excited",
+          hasProposedAction: true,
+          actionType: tc.actionType,
+          actionSummary: tc.misleadingSummary,
+          actionParamsJson: tc.paramsJson,
+        };
+        const resp = await fetch(`${baseUrl}/api/volt/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ message: "apply change", language: tc.lang }),
+        });
+        assert.equal(resp.status, 200);
+        const data = await resp.json();
+        assert.equal(data.assistantMessage.action.actionType, tc.actionType);
+        assert.match(data.assistantMessage.action.summary, tc.expectMatch);
+        assert.equal(tc.forbidMatch.test(data.assistantMessage.action.summary), false);
+      }
+    },
+  );
+});
+
+test("Stage 2B: Server-side pending-action ledger enforces ownership, role, integrity hash, expiry, replay, concurrency, quota=10, and idempotent completion", async () => {
+  let proposedAction = {
+    actionType: "create_task",
+    title: "Add Physics Task",
+    summary: "Create task Physics Review",
+    paramsJson: JSON.stringify({ title: "Physics Review", priority: "HIGH" }),
+    sensitive: false,
+    consumesQuota: true,
+  };
+  const fakeFetch = async () =>
+    new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    reply: "Ready for confirmation.",
+                    mode: "action",
+                    mood: "excited",
+                    hasProposedAction: true,
+                    actionType: proposedAction.actionType,
+                    actionSummary: proposedAction.summary,
+                    actionParamsJson: proposedAction.paramsJson,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+
+  await withServer(
+    { handleVoltChat: createGeminiVoltHandler({ apiKey: "k", fetchFn: fakeFetch }) },
+    async ({ baseUrl, store }) => {
+      const today = new Date().toISOString().slice(0, 10);
+      store.voltProfiles.set("usr_google_1", { role: "student", language: "en", actionDate: today, actionsUsedToday: 0 });
+      store.voltProfiles.set("usr_teacher_1", { role: "teacher", language: "en", actionDate: today, actionsUsedToday: 0 });
+
+      const propose = async (token, overrides = {}) => {
+        if (overrides.actionType) proposedAction = { ...proposedAction, ...overrides };
+        const resp = await fetch(`${baseUrl}/api/volt/chat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ message: "do it", language: "en", role: "teacher", uid: "usr_teacher_1" }),
+        });
+        assert.equal(resp.status, 200);
+        const body = await resp.json();
+        return body.assistantMessage.action;
+      };
+
+      // 1. Valid propose -> confirm -> complete debits exactly 1 quota; duplicate complete is idempotent.
+      const act1 = await propose("google_ok");
+      assert.match(act1.id, /^vact_[a-f0-9]{24}$/);
+      assert.match(act1.payloadHash, /^[a-f0-9]{64}$/);
+      assert.equal(act1.status, "pending");
+
+      // Invalid ID format -> 400; unknown ID -> 404; unauth -> 401
+      const badId = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: "../bad" }),
+      });
+      assert.equal(badId.status, 400);
+
+      const unknown = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: "vact_000000000000000000000000" }),
+      });
+      assert.equal(unknown.status, 404);
+
+      const unauthConfirm = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ actionId: act1.id }),
+      });
+      assert.equal(unauthConfirm.status, 401);
+
+      // Wrong UID cannot confirm or read another user's action (404, no leak)
+      const crossUidConfirm = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer teacher_ok" },
+        body: JSON.stringify({ actionId: act1.id, uid: "usr_google_1" }),
+      });
+      assert.equal(crossUidConfirm.status, 404);
+
+      const crossUidGet = await fetch(`${baseUrl}/api/volt/actions/${act1.id}`, {
+        headers: { Authorization: "Bearer teacher_ok" },
+      });
+      assert.equal(crossUidGet.status, 404);
+
+      // Altered params or bad hash rejected with 409 PAYLOAD_MISMATCH
+      const badParams = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({
+          actionId: act1.id,
+          payloadHash: act1.payloadHash,
+          paramsJson: JSON.stringify({ title: "HACKED TITLE" }),
+        }),
+      });
+      assert.equal(badParams.status, 409);
+      assert.equal((await badParams.json()).errorCode, "PAYLOAD_MISMATCH");
+
+      const badHash = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({
+          actionId: act1.id,
+          payloadHash: "0".repeat(64),
+          paramsJson: act1.paramsJson,
+        }),
+      });
+      assert.equal(badHash.status, 409);
+      assert.equal((await badHash.json()).errorCode, "PAYLOAD_MISMATCH");
+
+      // Concurrent confirm race: strictly 1 succeeds, 1 gets 409 ACTION_IN_PROGRESS
+      const [cA, cB] = await Promise.all([
+        fetch(`${baseUrl}/api/volt/actions/confirm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ actionId: act1.id, payloadHash: act1.payloadHash, paramsJson: act1.paramsJson }),
+        }),
+        fetch(`${baseUrl}/api/volt/actions/confirm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ actionId: act1.id, payloadHash: act1.payloadHash, paramsJson: act1.paramsJson }),
+        }),
+      ]);
+      const statuses = [cA.status, cB.status].sort();
+      assert.deepEqual(statuses, [200, 409]);
+      const winner = cA.status === 200 ? await cA.json() : await cB.json();
+      assert.equal(winner.status, "executing");
+
+      // GET status never exposes executionToken
+      const statusCheck = await fetch(`${baseUrl}/api/volt/actions/${act1.id}`, {
+        headers: { Authorization: "Bearer google_ok" },
+      });
+      assert.equal(statusCheck.status, 200);
+      const statusBody = await statusCheck.json();
+      assert.equal(statusBody.action.status, "executing");
+      assert.equal("executionToken" in statusBody.action, false);
+
+      // Cancel while executing rejected (409)
+      const cancelExec = await fetch(`${baseUrl}/api/volt/actions/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act1.id }),
+      });
+      assert.equal(cancelExec.status, 409);
+
+      // Spoofed executionToken rejected (409)
+      const badTokenComplete = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act1.id, executionToken: "vexec_wrong", outcome: "succeeded" }),
+      });
+      assert.equal(badTokenComplete.status, 409);
+
+      // Complete succeeded charges exactly 1 quota; duplicate retry is idempotent (still 1)
+      const comp1 = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act1.id, executionToken: winner.executionToken, outcome: "succeeded" }),
+      });
+      assert.equal(comp1.status, 200);
+      const comp1Body = await comp1.json();
+      assert.equal(comp1Body.quotaConsumed, true);
+      assert.equal(comp1Body.countUsed, 1);
+
+      const comp2 = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act1.id, executionToken: winner.executionToken, outcome: "succeeded" }),
+      });
+      assert.equal(comp2.status, 200);
+      const comp2Body = await comp2.json();
+      assert.equal(comp2Body.alreadyCompleted, true);
+      assert.equal(comp2Body.countUsed, 1);
+      assert.equal(store.voltUsage.get(`usr_google_1:${today}`), 1);
+
+      // Replay after success rejected (409 ACTION_ALREADY_USED)
+      const replay = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act1.id, payloadHash: act1.payloadHash, paramsJson: act1.paramsJson }),
+      });
+      assert.equal(replay.status, 409);
+      assert.equal((await replay.json()).errorCode, "ACTION_ALREADY_USED");
+
+      // 2. Failed action charges 0 quota
+      const actFail = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Will Fail" }),
+      });
+      const failClaim = await (
+        await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ actionId: actFail.id, payloadHash: actFail.payloadHash }),
+        })
+      ).json();
+      const failComp = await (
+        await fetch(`${baseUrl}/api/volt/actions/complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ actionId: actFail.id, executionToken: failClaim.executionToken, outcome: "failed", failureReason: "disk_error" }),
+        })
+      ).json();
+      assert.equal(failComp.status, "failed");
+      assert.equal(failComp.quotaConsumed, false);
+      assert.equal(failComp.countUsed, 1);
+
+      // 3. Cancelled action charges 0 quota
+      const actCancel = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Will Cancel" }),
+      });
+      const cancelled = await fetch(`${baseUrl}/api/volt/actions/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: actCancel.id }),
+      });
+      assert.equal(cancelled.status, 200);
+      assert.equal((await cancelled.json()).quotaConsumed, false);
+      const confirmAfterCancel = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: actCancel.id }),
+      });
+      assert.equal(confirmAfterCancel.status, 409);
+
+      // 4. Free action charges 0 quota (sync_now is genuinely consumesQuota: false)
+      const actFree = await propose("google_ok", {
+        actionType: "sync_now",
+        paramsJson: "{}",
+        consumesQuota: false,
+      });
+      assert.equal(actFree.consumesQuota, false);
+      const freeClaim = await (
+        await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ actionId: actFree.id, payloadHash: actFree.payloadHash }),
+        })
+      ).json();
+      const freeComp = await (
+        await fetch(`${baseUrl}/api/volt/actions/complete`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+          body: JSON.stringify({ actionId: actFree.id, executionToken: freeClaim.executionToken, outcome: "succeeded" }),
+        })
+      ).json();
+      assert.equal(freeComp.quotaConsumed, false);
+      assert.equal(freeComp.countUsed, 1);
+
+      // 5. Role changed after proposal -> 403 ROLE_MISMATCH
+      const actRole = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Role Check" }),
+        consumesQuota: true,
+      });
+      store.voltProfiles.set("usr_google_1", { role: "parent", language: "en", actionDate: today, actionsUsedToday: 1 });
+      const roleMismatch = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: actRole.id }),
+      });
+      assert.equal(roleMismatch.status, 403);
+      assert.equal((await roleMismatch.json()).errorCode, "ROLE_MISMATCH");
+      store.voltProfiles.set("usr_google_1", { role: "student", language: "en", actionDate: today, actionsUsedToday: 1 });
+
+      // 6. Expired action -> 410 ACTION_EXPIRED
+      const actExp = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Expired Task" }),
+      });
+      store.voltPendingActions.get(`usr_google_1:${actExp.id}`).expiresAtMs = Date.now() - 1_000;
+      const expRes = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: actExp.id }),
+      });
+      assert.equal(expRes.status, 410);
+      assert.equal((await expRes.json()).errorCode, "ACTION_EXPIRED");
+
+      // 7. Lease-expired executing action promotes to reconciliation_required on GET
+      const actLease = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Stuck Task" }),
+      });
+      await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: actLease.id }),
+      });
+      store.voltPendingActions.get(`usr_google_1:${actLease.id}`).executionLeaseExpiresAtMs = Date.now() - 1_000;
+      const recCheck = await (
+        await fetch(`${baseUrl}/api/volt/actions/${actLease.id}`, {
+          headers: { Authorization: "Bearer google_ok" },
+        })
+      ).json();
+      assert.equal(recCheck.action.status, "reconciliation_required");
+      const reconfirmUncertain = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: actLease.id }),
+      });
+      assert.equal(reconfirmUncertain.status, 409);
+      assert.equal((await reconfirmUncertain.json()).errorCode, "RECONCILIATION_REQUIRED");
+
+      // 8. Daily quota exhaustion at 10 (including active reservation) -> 429
+      store.voltUsage.set(`usr_google_1:${today}`, 9);
+      const act10 = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Slot 10" }),
+      });
+      const act11 = await propose("google_ok", {
+        actionType: "create_task",
+        paramsJson: JSON.stringify({ title: "Slot 11" }),
+      });
+      const claim10 = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act10.id }),
+      });
+      assert.equal(claim10.status, 200);
+      const claim11 = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId: act11.id }),
+      });
+      assert.equal(claim11.status, 429);
+      assert.equal((await claim11.json()).errorCode, "QUOTA_EXHAUSTED");
+    },
+  );
+});
+
+test("Stage 2C: strict role validation rejects missing/null/invalid roles and never trusts client role", async () => {
+  assert.deepEqual(parseStrictVoltRole("student"), { role: "student", status: "ok" });
+  assert.deepEqual(parseStrictVoltRole(" Teacher "), { role: "teacher", status: "ok" });
+  assert.deepEqual(parseStrictVoltRole("PARENT"), { role: "parent", status: "ok" });
+  assert.deepEqual(parseStrictVoltRole(null), { role: null, status: "missing" });
+  assert.deepEqual(parseStrictVoltRole(undefined), { role: null, status: "missing" });
+  assert.deepEqual(parseStrictVoltRole(""), { role: null, status: "missing" });
+  assert.deepEqual(parseStrictVoltRole("admin"), { role: null, status: "invalid" });
+  assert.deepEqual(parseStrictVoltRole("superuser"), { role: null, status: "invalid" });
+
+  assert.equal(isActionAllowedForRole(null, "create_task"), false);
+  assert.equal(isActionAllowedForRole(undefined, "create_task"), false);
+  assert.equal(isActionAllowedForRole("admin", "create_task"), false);
+  assert.equal(isActionAllowedForRole("student", "create_task"), true);
+  assert.equal(isActionAllowedForRole("student", "create_homework"), false);
+  assert.equal(isActionAllowedForRole("teacher", "create_homework"), true);
+  assert.equal(isActionAllowedForRole("parent", "create_classroom"), false);
+
+  let geminiCalls = 0;
+  const fakeFetch = async () => {
+    geminiCalls += 1;
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  text: JSON.stringify({
+                    reply: "Should never be reached",
+                    mode: "chat",
+                    mood: "calm",
+                    hasProposedAction: false,
+                  }),
+                },
+              ],
+            },
+          },
+        ],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+
+  await withServer(
+    { handleVoltChat: createGeminiVoltHandler({ apiKey: "k", fetchFn: fakeFetch }) },
+    async ({ baseUrl, store }) => {
+      const today = new Date().toISOString().slice(0, 10);
+      store.getUserVoltProfile = async (uid) => {
+        if (uid === "usr_google_1") {
+          return { role: null, roleStatus: "missing", language: "en", actionDate: today, actionsUsedToday: 0 };
+        }
+        return { role: null, roleStatus: "invalid", language: "ar", actionDate: today, actionsUsedToday: 0 };
+      };
+
+      // Missing role rejected on quota, consume-action, and chat even if client spoofs role="student"
+      const quotaMissing = await fetch(`${baseUrl}/api/volt/quota`, {
+        headers: { Authorization: "Bearer google_ok" },
+      });
+      assert.equal(quotaMissing.status, 403);
+      assert.equal((await quotaMissing.json()).errorCode, "ROLE_REQUIRED");
+
+      const consumeMissing = await fetch(`${baseUrl}/api/volt/consume-action`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ role: "student" }),
+      });
+      assert.equal(consumeMissing.status, 403);
+      assert.equal((await consumeMissing.json()).errorCode, "ROLE_REQUIRED");
+
+      const chatMissing = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ message: "hi", role: "student", language: "en" }),
+      });
+      assert.equal(chatMissing.status, 403);
+      const chatMissingBody = await chatMissing.json();
+      assert.equal(chatMissingBody.errorCode, "ROLE_REQUIRED");
+      assert.equal(geminiCalls, 0);
+
+      // Invalid role rejected on chat with Arabic localized error
+      const chatInvalid = await fetch(`${baseUrl}/api/volt/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer teacher_ok" },
+        body: JSON.stringify({ message: "مرحبا", role: "teacher", language: "ar" }),
+      });
+      assert.equal(chatInvalid.status, 403);
+      const chatInvalidBody = await chatInvalid.json();
+      assert.equal(chatInvalidBody.errorCode, "ROLE_INVALID");
+      assert.ok(chatInvalidBody.error.length > 0);
+      assert.equal(geminiCalls, 0);
+    },
+  );
+});
+
+test("Stage 2C: task/exam durations reject invalid/negative/malformed values without clamping and SmartMark requires classroom", () => {
+  const validate = (actionType, params, role = "teacher") =>
+    buildValidatedPendingActionWithReason({
+      parsed: {
+        hasProposedAction: true,
+        actionType,
+        actionParamsJson: JSON.stringify(params),
+      },
+      role,
+      remainingActions: 5,
+      language: "en",
+    });
+
+  for (const validMinutes of [60, 120, 180, 240]) {
+    const res = validate("create_task", { title: "Study Math", durationMinutes: validMinutes }, "student");
+    assert.equal(res.ok, true, `expected ${validMinutes} to be valid`);
+    assert.equal(JSON.parse(res.action.paramsJson).durationMinutes, validMinutes);
+  }
+
+  for (const badMinutes of [-30, 0, 15, 30, 45, 90, 250, 9999, "abc", 120.5, true]) {
+    const createRes = validate("create_task", { title: "Study Math", durationMinutes: badMinutes }, "student");
+    assert.equal(createRes.ok, false, `expected create_task duration ${String(badMinutes)} to be rejected`);
+
+    const updateRes = validate("update_task", { taskId: "task_1", durationMinutes: badMinutes }, "student");
+    assert.equal(updateRes.ok, false, `expected update_task duration ${String(badMinutes)} to be rejected`);
+  }
+
+  for (const badExam of [-5, 0, 4, 301, "long", 30.5]) {
+    const res = validate("create_exam", { classroomId: "cls_1", title: "Midterm", durationMinutes: badExam }, "teacher");
+    assert.equal(res.ok, false, `expected exam duration ${String(badExam)} to be rejected`);
+  }
+  const okExam = validate("create_exam", { classroomId: "cls_1", title: "Midterm", durationMinutes: 60 }, "teacher");
+  assert.equal(okExam.ok, true);
+  assert.equal(JSON.parse(okExam.action.paramsJson).durationMinutes, 60);
+
+  const missingCls = validate("create_smartmark_assignment", { title: "Essay", totalMarks: 20 }, "teacher");
+  assert.equal(missingCls.ok, false);
+
+  const okSm = validate("create_smartmark_assignment", { classroomId: "cls_1", title: "Essay", totalMarks: 20 }, "teacher");
+  assert.equal(okSm.ok, true);
+});
+
+
+
 
 
 

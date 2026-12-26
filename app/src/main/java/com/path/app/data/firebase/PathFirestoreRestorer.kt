@@ -150,23 +150,27 @@ open class PathFirestoreRestorer(private val context: Context) {
             )
         }
 
-        val notifPrefs = if (notifPrefDoc.exists()) {
-            NotificationPreferencesRecord(
+        val notifPrefsPatch = if (notifPrefDoc.exists()) {
+            PartialNotificationPreferences(
                 userId = uid,
-                pushEnabled = notifPrefDoc.getBoolean("pushEnabled") ?: true,
-                inAppEnabled = notifPrefDoc.getBoolean("inAppEnabled") ?: true,
-                homeworkAlerts = notifPrefDoc.getBoolean("homeworkAlerts") ?: true,
-                examAlerts = notifPrefDoc.getBoolean("examAlerts") ?: true,
-                smartMarkReleases = notifPrefDoc.getBoolean("smartMarkReleases") ?: true,
-                challengeInvites = notifPrefDoc.getBoolean("challengeInvites") ?: true,
-                friendRequests = notifPrefDoc.getBoolean("friendRequests") ?: true,
-                classroomChat = notifPrefDoc.getBoolean("classroomChat") ?: true,
-                parentLowMarkAlerts = notifPrefDoc.getBoolean("lowMarkAlerts") ?: true,
-                weeklyDigest = notifPrefDoc.getBoolean("weeklyReportEnabled") ?: true,
-                pathLockEvents = notifPrefDoc.getBoolean("pathLockEvents") ?: true,
-                quietHoursEnabled = notifPrefDoc.getBoolean("quietHoursEnabled") ?: false,
-                quietStart = notifPrefDoc.getString("quietHoursStart") ?: "22:00",
-                quietEnd = notifPrefDoc.getString("quietHoursEnd") ?: "07:00",
+                pushEnabled = notifPrefDoc.getBoolean("pushEnabled"),
+                inAppEnabled = notifPrefDoc.getBoolean("inAppEnabled"),
+                homeworkAlerts = notifPrefDoc.getBoolean("homeworkAlerts"),
+                examAlerts = notifPrefDoc.getBoolean("examAlerts"),
+                smartMarkReleases = notifPrefDoc.getBoolean("smartMarkReleases"),
+                challengeInvites = notifPrefDoc.getBoolean("challengeInvites"),
+                friendRequests = notifPrefDoc.getBoolean("friendRequests"),
+                classroomChat = notifPrefDoc.getBoolean("classroomChat"),
+                parentLowMarkAlerts = notifPrefDoc.getBoolean("lowMarkAlerts")
+                    ?: notifPrefDoc.getBoolean("parentLowMarkAlerts"),
+                weeklyDigest = notifPrefDoc.getBoolean("weeklyReportEnabled")
+                    ?: notifPrefDoc.getBoolean("weeklyDigest"),
+                pathLockEvents = notifPrefDoc.getBoolean("pathLockEvents"),
+                quietHoursEnabled = notifPrefDoc.getBoolean("quietHoursEnabled"),
+                quietStart = notifPrefDoc.getString("quietHoursStart")
+                    ?: notifPrefDoc.getString("quietStart"),
+                quietEnd = notifPrefDoc.getString("quietHoursEnd")
+                    ?: notifPrefDoc.getString("quietEnd"),
             )
         } else null
 
@@ -186,7 +190,8 @@ open class PathFirestoreRestorer(private val context: Context) {
                 profileVisibility = settingsDoc.getString("profileVisibility"),
                 allowFriendRequests = settingsDoc.getBoolean("allowFriendRequests"),
                 weekStartsOn = settingsDoc.getString("weekStartsOn"),
-                notificationPreferences = notifPrefs,
+                notificationPreferences = null,
+                notificationPreferencesPatch = notifPrefsPatch,
                 tasks = tasks,
                 history = history.sortedByDescending { it.date },
                 focusSessions = focus.sortedByDescending { it.endedAt },
@@ -372,6 +377,43 @@ data class PathLockCloudPrefs(
     val configsJson: String?,
 )
 
+data class PartialNotificationPreferences(
+    val userId: String,
+    val pushEnabled: Boolean? = null,
+    val inAppEnabled: Boolean? = null,
+    val homeworkAlerts: Boolean? = null,
+    val examAlerts: Boolean? = null,
+    val smartMarkReleases: Boolean? = null,
+    val challengeInvites: Boolean? = null,
+    val friendRequests: Boolean? = null,
+    val classroomChat: Boolean? = null,
+    val parentLowMarkAlerts: Boolean? = null,
+    val weeklyDigest: Boolean? = null,
+    val pathLockEvents: Boolean? = null,
+    val quietHoursEnabled: Boolean? = null,
+    val quietStart: String? = null,
+    val quietEnd: String? = null,
+) {
+    fun applyTo(base: NotificationPreferencesRecord): NotificationPreferencesRecord =
+        base.copy(
+            userId = userId.ifBlank { base.userId },
+            pushEnabled = pushEnabled ?: base.pushEnabled,
+            inAppEnabled = inAppEnabled ?: base.inAppEnabled,
+            homeworkAlerts = homeworkAlerts ?: base.homeworkAlerts,
+            examAlerts = examAlerts ?: base.examAlerts,
+            smartMarkReleases = smartMarkReleases ?: base.smartMarkReleases,
+            challengeInvites = challengeInvites ?: base.challengeInvites,
+            friendRequests = friendRequests ?: base.friendRequests,
+            classroomChat = classroomChat ?: base.classroomChat,
+            parentLowMarkAlerts = parentLowMarkAlerts ?: base.parentLowMarkAlerts,
+            weeklyDigest = weeklyDigest ?: base.weeklyDigest,
+            pathLockEvents = pathLockEvents ?: base.pathLockEvents,
+            quietHoursEnabled = quietHoursEnabled ?: base.quietHoursEnabled,
+            quietStart = quietStart ?: base.quietStart,
+            quietEnd = quietEnd ?: base.quietEnd,
+        )
+}
+
 data class FullPersonalRestore(
     val profile: UserProfile?,
     val settings: UserSettings?,
@@ -399,6 +441,7 @@ data class FullPersonalRestore(
     val friends: List<FriendItem>,
     val sessions: List<UserSessionRecord>,
     val pathLockCloudPrefs: PathLockCloudPrefs?,
+    val notificationPreferencesPatch: PartialNotificationPreferences? = null,
 ) {
     fun encodeLockConfigs(json: Json, configs: Map<String, AppRestrictionConfig>): String =
         json.encodeToString(configs)

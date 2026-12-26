@@ -175,10 +175,40 @@ fun SmartMarkOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
             return
         }
 
+        val ownedClassrooms = snapshot.classrooms.filter { it.teacherId == snapshot.currentUser?.id }
+        var selectedClassroomId by remember(ownedClassrooms) {
+            mutableStateOf(ownedClassrooms.singleOrNull()?.id.orEmpty())
+        }
+
         LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 PathCard(accentBorder = true) {
                     Text(lang.tx("Create SmartMark Assignment", "إنشاء واجب SmartMark", "Nouveau devoir"), color = colors.textPrimary, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    if (ownedClassrooms.isEmpty()) {
+                        Text(
+                            lang.tx(
+                                "Create a classroom you own before creating a SmartMark assignment.",
+                                "أنشئ فصلاً خاصاً بك قبل إنشاء واجب SmartMark.",
+                                "Créez d'abord une classe dont vous êtes propriétaire.",
+                            ),
+                            color = colors.textMuted,
+                            fontSize = 12.5.sp,
+                        )
+                    } else {
+                        Text(lang.tx("Classroom", "الفصل", "Classe"), color = colors.textSecondary, fontSize = 12.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            ownedClassrooms.forEach { cls ->
+                                PathBadge(
+                                    cls.name,
+                                    tone = if (selectedClassroomId == cls.id) PathPalette.Black else colors.textPrimary,
+                                    bgColor = if (selectedClassroomId == cls.id) PathPalette.Yellow else colors.surfaceElevated,
+                                    modifier = Modifier.clickable { selectedClassroomId = cls.id },
+                                )
+                            }
+                        }
+                    }
                     Spacer(Modifier.height(8.dp))
                     PathTextField(title, { title = it }, lang.tx("Title", "العنوان", "Titre"), placeholder = "Unit 2 Momentum Test")
                     Spacer(Modifier.height(8.dp))
@@ -200,17 +230,25 @@ fun SmartMarkOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
                     Spacer(Modifier.height(10.dp))
                     PathPrimaryButton(
                         text = lang.tx("Create Assignment", "إنشاء", "Créer"),
-                        enabled = title.isNotBlank(),
+                        enabled = title.isNotBlank() && selectedClassroomId.isNotBlank(),
                         onClick = {
                             scope.launch {
+                                val targetCls = ownedClassrooms.firstOrNull { it.id == selectedClassroomId }
+                                if (targetCls == null) {
+                                    statusMsg = lang.tx("Select a classroom you own first.", "اختر فصلاً خاصاً بك أولاً.", "Sélectionnez d'abord une classe.")
+                                    return@launch
+                                }
                                 val assignment = SmartMarkAssignment(
                                     id = "sma_${UUID.randomUUID().toString().take(8)}",
-                                    classroomId = snapshot.classrooms.firstOrNull()?.id ?: "general",
+                                    classroomId = targetCls.id,
                                     teacherId = snapshot.currentUser?.id.orEmpty(),
                                     title = title.trim(),
-                                    subject = subject.trim(),
+                                    subject = subject.trim().ifBlank { targetCls.subject },
                                     type = type,
-                                    totalMarks = totalMarks.toDoubleOrNull()?.coerceAtLeast(1.0) ?: 100.0,
+                                    totalMarks = totalMarks.toDoubleOrNull()?.takeIf { it > 0.0 } ?: run {
+                                        statusMsg = lang.tx("Enter a valid total marks value greater than 0.", "أدخل درجة كلية صالحة أكبر من 0.", "Entrez un total de points valide.")
+                                        return@launch
+                                    },
                                     dueDate = LocalDate.now().plusDays(7).toString(),
                                 )
                                 when (val r = vm.repository.createSmartMarkAssignment(assignment)) {
@@ -239,11 +277,33 @@ fun SmartMarkOverlay(snapshot: PathAppSnapshot, vm: PathViewModel) {
                     )
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Bottom) {
-                        PathTextField(studentName, { studentName = it }, "Add Submission (Student)", placeholder = "Student Name", modifier = Modifier.weight(1f))
+                        PathTextField(studentName, { studentName = it }, "Add Submission (Student)", placeholder = "Student Name or @username", modifier = Modifier.weight(1f))
                         PathSecondaryButton("Add", modifier = Modifier.width(84.dp), enabled = studentName.isNotBlank(), onClick = {
                             scope.launch {
-                                vm.repository.addSmartMarkSubmission(a.id, "stu_${studentName.trim().lowercase()}", studentName.trim(), null)
-                                studentName = ""
+                                val query = studentName.trim().removePrefix("@")
+                                val cls = snapshot.classrooms.firstOrNull { it.id == a.classroomId }
+                                val matches = cls?.members.orEmpty().filter { m ->
+                                    m.role == UserRole.STUDENT && (
+                                        m.username.equals(query, true) ||
+                                            m.fullName.equals(query, true) ||
+                                            m.userId == query
+                                        )
+                                }
+                                when {
+                                    cls == null -> statusMsg = lang.tx("Classroom not found for this assignment.", "لم يتم العثور على الفصل.", "Classe introuvable.")
+                                    matches.isEmpty() -> statusMsg = lang.tx("No matching student found in ${cls.name}.", "لا يوجد طالب مطابق في ${cls.name}.", "Aucun élève correspondant dans ${cls.name}.")
+                                    matches.size > 1 -> statusMsg = lang.tx("Multiple students match \"$query\". Enter an exact @username.", "تطابق أكثر من طالب. أدخل اسم المستخدم الدقيق.", "Plusieurs élèves correspondent. Précisez l'identifiant.")
+                                    else -> {
+                                        val student = matches.single()
+                                        when (val r = vm.repository.addSmartMarkSubmission(a.id, student.userId, student.fullName.ifBlank { student.username }, null)) {
+                                            is PathResult.Success -> {
+                                                studentName = ""
+                                                statusMsg = "Added submission for ${r.value.studentName}"
+                                            }
+                                            is PathResult.Error -> statusMsg = r.message
+                                        }
+                                    }
+                                }
                             }
                         })
                     }

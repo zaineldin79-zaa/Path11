@@ -177,10 +177,16 @@ open class PathFirestoreSync(private val context: Context) {
             val map = mapOf(
                 "userId" to uid,
                 "pushEnabled" to prefs.pushEnabled,
+                "inAppEnabled" to prefs.inAppEnabled,
                 "homeworkAlerts" to prefs.homeworkAlerts,
                 "examAlerts" to prefs.examAlerts,
+                "smartMarkReleases" to prefs.smartMarkReleases,
+                "challengeInvites" to prefs.challengeInvites,
+                "friendRequests" to prefs.friendRequests,
+                "classroomChat" to prefs.classroomChat,
                 "lowMarkAlerts" to prefs.parentLowMarkAlerts,
                 "weeklyReportEnabled" to prefs.weeklyDigest,
+                "pathLockEvents" to prefs.pathLockEvents,
                 "quietHoursEnabled" to prefs.quietHoursEnabled,
                 "quietHoursStart" to prefs.quietStart,
                 "quietHoursEnd" to prefs.quietEnd,
@@ -194,6 +200,9 @@ open class PathFirestoreSync(private val context: Context) {
 
     open suspend fun upsertTask(task: PlannerTask): PathResult<Unit> {
         val uid = activeUid() ?: return PathResult.Error("Not signed in to Firebase.")
+        if (!DailyPlannerTimerEngine.isValidStoredTaskDuration(task.durationMinutes)) {
+            return PathResult.Error("Invalid task duration: ${task.durationMinutes} minutes. Allowed range is 1 to 240 minutes.")
+        }
         return runFirestore("users/$uid/tasks/${task.id}", OperationType.WRITE) {
             val ref = db.collection("users").document(uid).collection("tasks").document(task.id)
             val exists = ref.get().await().exists()
@@ -203,7 +212,7 @@ open class PathFirestoreSync(private val context: Context) {
                 "subject" to task.subject.take(80),
                 "scheduledDate" to task.scheduledDate.take(10),
                 "startTime" to task.startTime?.take(10),
-                "durationMinutes" to task.durationMinutes.coerceIn(1, 720),
+                "durationMinutes" to task.durationMinutes,
                 "isRequired" to task.isRequired,
                 "completed" to task.completed,
                 "onSchedule" to task.onSchedule,

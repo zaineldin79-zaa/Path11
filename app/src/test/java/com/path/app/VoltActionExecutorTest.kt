@@ -517,7 +517,7 @@ class VoltActionExecutorTest {
             homework = listOf(HomeworkItem("hw_1", "cls_1", "Forces Sheet", dueDate = today, totalMarks = 20.0)),
             exams = listOf(ExamItem("ex_1", "cls_1", "Kinematics Quiz", dueDate = today, totalMarks = 30.0)),
         )
-        repo.createClassroom(cls.name, cls.subject, "")
+        assertTrue(repo.createClassroom(cls.name, cls.subject, "") is PathResult.Error)
         val ctx = VoltContextBuilder.buildContextJson(repo.snapshot.value)
         assertTrue(ctx.length <= VoltContextBuilder.MAX_CONTEXT_JSON_CHARS)
         assertTrue(ctx.contains("\"themeMode\":\"DARK\""))

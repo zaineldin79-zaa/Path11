@@ -57,7 +57,7 @@ class PathApplication : Application() {
         soundEngine = PathSoundEngine(this)
         lockMonitor = PathLockMonitor(this)
         permissionHelper = PathLockPermissionHelper(this, screenTimeGateway)
-        repository = DefaultPathRepository(
+        val defaultRepo = DefaultPathRepository(
             store = store,
             remote = remote,
             tokenStore = tokenStore,
@@ -70,18 +70,30 @@ class PathApplication : Application() {
             outbox = outbox,
             sessionProvider = FirebaseSessionProvider { GoogleCredentialHelper.awaitRestoredFirebaseSession() },
             pathLockPermissionCheck = { permissionHelper.readPermissionStatus() },
+            networkAvailableProvider = {
+                if (::connectivityMonitor.isInitialized) connectivityMonitor.isCurrentlyOnline() else true
+            },
         )
-        connectivityMonitor = NetworkConnectivityMonitor(applicationContext) {
-            if (syncInFlight.compareAndSet(false, true)) {
-                syncScope.launch {
-                    try {
-                        repository.syncWithRenderIfAvailable()
-                    } finally {
-                        syncInFlight.set(false)
+        repository = defaultRepo
+        connectivityMonitor = NetworkConnectivityMonitor(
+            context = applicationContext,
+            onConnected = {
+                defaultRepo.setNetworkOnline(connectivityMonitor.isCurrentlyOnline())
+                if (syncInFlight.compareAndSet(false, true)) {
+                    syncScope.launch {
+                        try {
+                            repository.syncWithRenderIfAvailable()
+                        } finally {
+                            syncInFlight.set(false)
+                        }
                     }
                 }
-            }
-        }
+            },
+            onLost = {
+                defaultRepo.setNetworkOnline(connectivityMonitor.isCurrentlyOnline())
+            },
+        )
+        defaultRepo.setNetworkOnline(connectivityMonitor.isCurrentlyOnline())
         connectivityMonitor.start()
     }
 }

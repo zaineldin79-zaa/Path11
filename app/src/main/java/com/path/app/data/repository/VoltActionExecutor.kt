@@ -148,26 +148,75 @@ object VoltActionCatalog {
     fun utcToday(): String = LocalDate.now(ZoneOffset.UTC).toString()
 
     fun isAuthorized(spec: VoltActionSpec, role: UserRole?): Boolean {
-        val effectiveRole = role ?: UserRole.STUDENT
-        return effectiveRole in spec.roles
+        if (role == null) return false
+        return role in spec.roles
     }
+}
+
+enum class VoltContextScope {
+    MINIMAL,
+    LIGHT,
+    FULL,
 }
 
 /**
  * Builds compact, sanitized, role-scoped read-only context for Path11 /api/volt/chat
  * so VOLT can answer questions about scores, achievements, tasks, progress, and
  * target existing items accurately without exposing sensitive tokens or unrelated records.
+ * Supports selective scoping (MINIMAL / LIGHT / FULL) to avoid resending full app state on
+ * casual greetings and unrelated general-knowledge turns.
  */
 object VoltContextBuilder {
     internal const val MAX_CONTEXT_JSON_CHARS = 14_000
 
-    fun buildContextJson(snapshot: PathAppSnapshot): String {
+    private val PURE_GREETING_RE = Regex(
+        """^(?:hi+|hey+|hello+|yo+|sup+|wass+up+|was+ap+|what'?s\s+up|how\s+are\s+you|how\s*r\s*u|hru|good\s+(?:morning|afternoon|evening|night)|gm|gn|bonjour+|salut+|coucou|ça\s+va|ca\s+va|bonsoir|ازيك|إزيك|ازاي+ك|عامل\s+ايه|عاملة\s+ايه|أخبارك|اخبارك|مرحبا|أهلا|اهلا|سلام|صباح\s+الخير|مساء\s+الخير|eza+y?e?k?|eza+i?c+|ez+a+y+a+k|3amel\s+eh|3amla\s+eh|salam|ahlan|marhaba|thanks?|thx|thank\s+you|merci|شكرا|شكراً|shokran|ok+|okay|cool|nice|تمام|ماشي|tamam|mashi)[!?.،,؟\s]*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val FULL_CONTEXT_RE = Regex(
+        """\b(task|tasks|planner|plan|study\s*plan|timer|focus|pomodoro|break|streak|score|scores|point|points|rank|leaderboard|achievement|achievements|progress|homework|hw|exam|exams|quiz|class|classroom|classes|smartmark|grade|grades|grading|mark\s*scheme|submission|submit|question\s*bank|revision|friend|friends|group|groups|challenge|challenges|parent|child|report|alert|low\s*mark|reward|freedom|mohema|maham|mozakra|mzakra|wagb|wajib|emt7an|emtehan|fasl|daraga|dargat|مهمة|مهام|خطة|جدول|مؤقت|تركيز|نقاط|نقطة|ترتيب|إنجاز|انجاز|تقدم|واجب|امتحان|اختبار|فصل|صف|درجة|درجات|تصحيح|تسليم|بنك|مراجعة|صديق|أصدقاء|اصدقاء|مجموعة|تحدي|تحديات|ولي|أمر|تقرير|تنبيه|مكافأة|tâche|tâches|planning|minuteur|classe|classes|devoir|devoirs|examen|examens|note|notes|ami|amis|groupe|défi|défis|parent|rapport|alerte|révision|progrès)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val LIGHT_CONTEXT_RE = Regex(
+        """\b(theme|thème|dark|light|white|black|system|mode|sombre|clair|blanc|noir|language|langue|contrast|density|motion|sound|profile|privacy|setting|settings|appearance|path\s*lock|lock|sync|backup|notification|notifications|session|sessions|عربي|انجليزي|إنجليزي|فرنسي|ثيم|مظهر|ألوان|الوان|داكن|فاتح|أبيض|ابيض|أسود|اسود|تلقائي|إعدادات|اعدادات|ملفي|خصوصية|إشعارات|اشعارات|مزامنة|نسخة|احتياطي|وقف|فعل|شغل|اقفل|قفل)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun selectContextScope(userMessage: String, recentHistory: List<VoltMessage>): VoltContextScope {
+        val clean = userMessage.trim()
+        if (clean.isEmpty()) return VoltContextScope.MINIMAL
+        if (PURE_GREETING_RE.matches(clean)) return VoltContextScope.MINIMAL
+        if (FULL_CONTEXT_RE.containsMatchIn(clean)) return VoltContextScope.FULL
+        if (LIGHT_CONTEXT_RE.containsMatchIn(clean)) return VoltContextScope.LIGHT
+        val recentText = recentHistory.takeLast(4).joinToString(" ") { it.content }
+        if (clean.split(Regex("\\s+")).size <= 10 && FULL_CONTEXT_RE.containsMatchIn(recentText)) {
+            return VoltContextScope.FULL
+        }
+        return if (LIGHT_CONTEXT_RE.containsMatchIn(recentText)) VoltContextScope.LIGHT else VoltContextScope.MINIMAL
+    }
+
+    fun buildContextJson(snapshot: PathAppSnapshot, scope: VoltContextScope = VoltContextScope.FULL): String {
         val user = snapshot.currentUser
-        val role = user?.role ?: UserRole.STUDENT
+        val role = user?.role
         val today = VoltActionCatalog.utcToday()
+        val s = snapshot.settings
+        if (scope == VoltContextScope.MINIMAL) {
+            return buildJsonObject {
+                put("todayUtc", today)
+                putJsonObject("settings") {
+                    put("themeMode", s.themeMode.name)
+                    put("language", s.language.name)
+                }
+                putJsonObject("profile") {
+                    put("pathPoints", user?.pathPoints ?: 0.0)
+                    put("streakDays", user?.streakDays ?: 0)
+                }
+            }.toString()
+        }
         val todayHist = snapshot.history.firstOrNull { it.date == today }
             ?: snapshot.history.maxByOrNull { it.date }
-        val s = snapshot.settings
         val obj = buildJsonObject {
             put("todayUtc", today)
             putJsonObject("settings") {
@@ -191,6 +240,16 @@ object VoltContextBuilder {
                 if (!user?.goals.isNullOrEmpty()) {
                     putJsonArray("goals") { user?.goals?.take(6)?.forEach { add(it.take(40)) } }
                 }
+            }
+            if (scope == VoltContextScope.LIGHT) {
+                if (role == UserRole.STUDENT) {
+                    putJsonObject("pathLock") {
+                        put("status", snapshot.pathLock.status.name)
+                        put("permissionStatus", snapshot.pathLock.permissionStatus.name)
+                        put("scheduleEnabled", snapshot.pathLock.scheduleEnabled)
+                    }
+                }
+                return@buildJsonObject
             }
             putJsonObject("progress") {
                 put("todayCompletionPercent", todayHist?.completionPercent ?: 0.0)
@@ -724,7 +783,14 @@ class VoltActionExecutor(
             )
 
         val user = snapshot.currentUser
-        val role = user?.role ?: UserRole.STUDENT
+        val role = user?.role
+            ?: return PathResult.Error(
+                lang.tx(
+                    "Your account role is missing. Please complete your account setup before running actions.",
+                    "نوع حسابك غير محدد. يرجى إكمال إعداد حسابك قبل تنفيذ الإجراءات.",
+                    "Votre rôle de compte est manquant. Veuillez terminer la configuration de votre compte.",
+                ),
+            )
         if (!VoltActionCatalog.isAuthorized(spec, role)) {
             return PathResult.Error(
                 lang.tx(
@@ -736,7 +802,7 @@ class VoltActionExecutor(
         }
 
         val params = parseParams(action.paramsJson, canonicalType)
-        val userId = user?.id ?: "local"
+        val userId = user.id
 
         return when (canonicalType) {
             "set_theme" -> executeSetTheme(params, lang, repository)
@@ -832,27 +898,42 @@ class VoltActionExecutor(
                 }
             }
             "send_classroom_message" -> {
-                val cls = resolveClassroom(params, snapshot)
-                    ?: return PathResult.Error("Could not find that classroom.")
+                val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
+                }
                 val text = params.str("text") ?: return PathResult.Error("Message text is required.")
                 repository.sendClassroomMessage(cls.id, text)
                 PathResult.Success(VoltExecutionResult("Sent message to \"${cls.name}\"."))
             }
             "submit_homework" -> {
-                val cls = resolveClassroom(params, snapshot)
-                    ?: return PathResult.Error("Could not find that classroom.")
-                val hw = resolveHomework(params, cls)
-                    ?: return PathResult.Error("Could not find that homework assignment.")
+                val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
+                }
+                val hw = when (val r = resolveHomeworkStrict(params, cls)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("homework", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that homework assignment.")
+                }
                 val isFirst = hw.submittedCount == 0
                 // Never pass model/client-supplied marks — grading stays strictly teacher-side.
                 repository.submitHomework(cls.id, hw.id, earnedMarks = null, isFirstSubmission = isFirst)
                 PathResult.Success(VoltExecutionResult("Submitted homework \"${hw.title}\" in ${cls.name}."))
             }
             "submit_exam" -> {
-                val cls = resolveClassroom(params, snapshot)
-                    ?: return PathResult.Error("Could not find that classroom.")
-                val exam = resolveExam(params, cls)
-                    ?: return PathResult.Error("Could not find that exam.")
+                val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
+                }
+                val exam = when (val r = resolveExamStrict(params, cls)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("exam", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that exam.")
+                }
                 val answers = (params["answers"] as? JsonObject)
                     ?.entries
                     ?.associate { (k, v) -> k to (v.jsonPrimitive.contentOrNull ?: "") }
@@ -875,15 +956,21 @@ class VoltActionExecutor(
                 }
             }
             "respond_friend_request" -> {
-                val friend = resolveFriend(params, snapshot)
-                    ?: return PathResult.Error("Could not find that friend request.")
+                val friend = when (val r = resolveFriendStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("friend request", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that friend request.")
+                }
                 val accept = params.bool("accept") ?: return PathResult.Error("Specify accept=true or false.")
                 repository.respondFriendRequest(friend.userId, accept)
                 PathResult.Success(VoltExecutionResult("${if (accept) "Accepted" else "Declined"} friend request from ${friend.username}."))
             }
             "remove_friend" -> {
-                val friend = resolveFriend(params, snapshot)
-                    ?: return PathResult.Error("Could not find that friend.")
+                val friend = when (val r = resolveFriendStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("friend", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that friend.")
+                }
                 repository.removeFriend(friend.userId)
                 PathResult.Success(VoltExecutionResult("Removed ${friend.username} from friends."))
             }
@@ -902,8 +989,11 @@ class VoltActionExecutor(
                 }
             }
             "regenerate_group_invite" -> {
-                val group = resolveGroup(params, snapshot)
-                    ?: return PathResult.Error("Could not find that study group.")
+                val group = when (val r = resolveGroupStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("study group", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that study group.")
+                }
                 when (val r = repository.regenerateGroupInvite(group.id)) {
                     is PathResult.Success -> PathResult.Success(VoltExecutionResult("New invite code for \"${group.name}\": ${r.value.code}"))
                     is PathResult.Error -> r
@@ -922,32 +1012,51 @@ class VoltActionExecutor(
                 }
             }
             "regenerate_classroom_invite" -> {
-                val cls = resolveClassroom(params, snapshot)
-                    ?: return PathResult.Error("Could not find that classroom.")
+                val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
+                }
+                if (cls.teacherId != userId) {
+                    return PathResult.Error("Only the classroom owner can regenerate invite codes.")
+                }
                 when (val r = repository.regenerateClassroomInvite(cls.id)) {
                     is PathResult.Success -> PathResult.Success(VoltExecutionResult("New classroom invite code for \"${cls.name}\": ${r.value.code}"))
                     is PathResult.Error -> r
                 }
             }
             "revoke_classroom_invite" -> {
-                val invId = params.str("invitationId")
+                val inv = params.str("invitationId")?.let { id -> snapshot.classroomInvitations.firstOrNull { it.id == id } }
                     ?: params.str("code")?.let { code ->
-                        snapshot.classroomInvitations.firstOrNull { it.code.equals(code, true) }?.id
+                        snapshot.classroomInvitations.firstOrNull { it.code.equals(code, true) }
                     }
                     ?: return PathResult.Error("Classroom invitation not found.")
-                repository.revokeClassroomInvite(invId)
+                val cls = snapshot.classrooms.firstOrNull { it.id == inv.classroomId }
+                if (cls != null && cls.teacherId != userId) {
+                    return PathResult.Error("Only the classroom owner can revoke invite codes.")
+                }
+                if (cls == null && inv.createdByUserId != userId) {
+                    return PathResult.Error("Only the classroom owner can revoke invite codes.")
+                }
+                repository.revokeClassroomInvite(inv.id)
                 PathResult.Success(VoltExecutionResult("Revoked classroom invitation."))
             }
             "create_homework" -> {
-                val cls = resolveClassroom(params, snapshot)
-                    ?: return PathResult.Error("Could not find that classroom.")
+                val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
+                }
+                if (cls.teacherId != userId) {
+                    return PathResult.Error("Only the classroom owner can create homework in this classroom.")
+                }
                 val title = params.str("title") ?: return PathResult.Error("Homework title is required.")
                 val dueDate = params.str("dueDate") ?: effectiveDate
                 val totalMarks = (params.double("totalMarks") ?: 100.0).coerceIn(1.0, 1000.0)
                 repository.createHomework(cls.id, title, params.str("description").orEmpty(), dueDate, totalMarks)
                 PathResult.Success(VoltExecutionResult("Assigned homework \"$title\" in ${cls.name}."))
             }
-            "create_exam" -> executeCreateExam(params, snapshot, effectiveDate, repository)
+            "create_exam" -> executeCreateExam(params, snapshot, userId, effectiveDate, repository)
             "grade_exam_submission" -> {
                 val subId = params.str("submissionId") ?: return PathResult.Error("Missing submissionId.")
                 val marks = params.double("manualMarks") ?: return PathResult.Error("Missing manualMarks.")
@@ -957,10 +1066,10 @@ class VoltActionExecutor(
                 }
             }
             "create_smartmark_assignment" -> executeCreateSmartMark(params, snapshot, userId, effectiveDate, repository)
-            "save_smartmark_mark_scheme" -> executeSaveMarkScheme(params, snapshot, repository)
-            "run_smartmark_ai_grade" -> executeRunSmartMarkGrade(params, snapshot, repository)
-            "override_smartmark_score" -> executeOverrideSmartMarkScore(params, snapshot, repository)
-            "release_smartmark_submission" -> executeReleaseSmartMark(params, snapshot, repository)
+            "save_smartmark_mark_scheme" -> executeSaveMarkScheme(params, snapshot, userId, repository)
+            "run_smartmark_ai_grade" -> executeRunSmartMarkGrade(params, snapshot, userId, repository)
+            "override_smartmark_score" -> executeOverrideSmartMarkScore(params, snapshot, userId, repository)
+            "release_smartmark_submission" -> executeReleaseSmartMark(params, snapshot, userId, repository)
             "add_question_bank_entry" -> executeAddQuestionBank(params, repository)
 
             // Parent & Linking
@@ -980,11 +1089,11 @@ class VoltActionExecutor(
                 }
             }
             "revoke_parent_link" -> {
-                val link = params.str("linkId")?.let { id -> snapshot.parentLinks.firstOrNull { it.id == id } }
-                    ?: params.str("studentName")?.let { name ->
-                        snapshot.parentLinks.firstOrNull { it.studentName.contains(name, true) }
-                    }
-                    ?: return PathResult.Error("Parent link not found.")
+                val link = when (val r = resolveParentLinkStrict(params, snapshot)) {
+                    is ResolveResult.Found -> r.value
+                    is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("parent link", r.labels, lang))
+                    ResolveResult.NotFound -> return PathResult.Error("Parent link not found.")
+                }
                 repository.revokeParentLink(link.id)
                 PathResult.Success(VoltExecutionResult("Revoked parent link for ${link.studentName}."))
             }
@@ -997,9 +1106,33 @@ class VoltActionExecutor(
                 PathResult.Success(VoltExecutionResult("Acknowledged low-mark alert."))
             }
             "generate_weekly_parent_report" -> {
-                val studentId = params.str("studentId")
-                    ?: snapshot.parentLinks.firstOrNull { it.status == "active" }?.studentId
-                    ?: return PathResult.Error("No active linked student found.")
+                val activeLinks = snapshot.parentLinks.filter { it.status == "active" }
+                val explicitId = params.str("studentId")
+                val explicitName = params.str("studentName")
+                val studentId = when {
+                    explicitId != null -> {
+                        activeLinks.firstOrNull { it.studentId == explicitId }?.studentId
+                            ?: return PathResult.Error("That student is not actively linked to this parent account.")
+                    }
+                    explicitName != null -> {
+                        val matches = activeLinks.filter { it.studentName.equals(explicitName, true) }
+                            .ifEmpty { activeLinks.filter { it.studentName.contains(explicitName, true) } }
+                        when {
+                            matches.isEmpty() -> return PathResult.Error("No active linked student matched \"$explicitName\".")
+                            matches.size > 1 -> return PathResult.Error(ambiguousMessage("linked student", matches.map { it.studentName }, lang))
+                            else -> matches.single().studentId
+                        }
+                    }
+                    activeLinks.isEmpty() -> return PathResult.Error("No active linked student found.")
+                    activeLinks.size > 1 -> return PathResult.Error(ambiguousMessage("linked student", activeLinks.map { it.studentName.ifBlank { it.studentId } }, lang))
+                    else -> return PathResult.Error(
+                        lang.tx(
+                            "Specify which linked student to generate the weekly report for.",
+                            "حدد الطالب المرتبط المطلوب إنشاء التقرير الأسبوعي له.",
+                            "Précisez l'élève lié pour lequel générer le rapport hebdomadaire.",
+                        ),
+                    )
+                }
                 when (val r = repository.generateWeeklyParentReport(studentId)) {
                     is PathResult.Success -> PathResult.Success(VoltExecutionResult(r.value.summaryText))
                     is PathResult.Error -> r
@@ -1196,9 +1329,24 @@ class VoltActionExecutor(
         snapshot: PathAppSnapshot,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val backup = params.str("backupId")?.let { id -> snapshot.backups.firstOrNull { it.id == id } }
-            ?: snapshot.backups.maxByOrNull { it.createdAt }
-            ?: return PathResult.Error("No backup found to verify.")
+        val lang = snapshot.settings.language
+        val backupId = params.str("backupId")
+        val fileName = params.str("fileName")
+        val backup = when {
+            backupId != null -> snapshot.backups.firstOrNull { it.id == backupId }
+                ?: return PathResult.Error("No backup found with ID \"$backupId\".")
+            fileName != null -> {
+                val matches = snapshot.backups.filter { it.fileName.equals(fileName, true) }
+                when {
+                    matches.isEmpty() -> return PathResult.Error("No backup found matching \"$fileName\".")
+                    matches.size > 1 -> return PathResult.Error(ambiguousMessage("backup", matches.map { it.fileName }, lang))
+                    else -> matches.single()
+                }
+            }
+            snapshot.backups.isEmpty() -> return PathResult.Error("No backup found to verify.")
+            snapshot.backups.size > 1 -> return PathResult.Error(ambiguousMessage("backup", snapshot.backups.map { it.fileName }, lang))
+            else -> return PathResult.Error("Specify which backup (backupId or fileName) to verify.")
+        }
         return when (val r = repository.verifyBackup(backup)) {
             is PathResult.Success -> PathResult.Success(VoltExecutionResult(if (r.value) "Backup ${backup.fileName} passed SHA-256 verification." else "Backup ${backup.fileName} verification failed."))
             is PathResult.Error -> r
@@ -1210,10 +1358,31 @@ class VoltActionExecutor(
         snapshot: PathAppSnapshot,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val friend = resolveFriend(params, snapshot)
-        val userId = params.str("userId") ?: friend?.userId ?: params.str("username")?.let { "usr_${it.lowercase()}" }
-            ?: return PathResult.Error("Specify a user to block.")
-        val username = params.str("username") ?: friend?.username ?: userId
+        val lang = snapshot.settings.language
+        val friendResult = resolveFriendStrict(params, snapshot)
+        if (friendResult is ResolveResult.Ambiguous) {
+            return PathResult.Error(ambiguousMessage("user", friendResult.labels, lang))
+        }
+        val friend = (friendResult as? ResolveResult.Found)?.value
+        val classMember = if (friend == null) {
+            val allMembers = snapshot.classrooms.flatMap { it.members }.distinctBy { it.userId }
+            val explicitId = params.str("userId")
+            val explicitUsername = params.str("username")
+            when {
+                explicitId != null -> allMembers.firstOrNull { it.userId == explicitId }
+                explicitUsername != null -> {
+                    val matches = allMembers.filter { it.username.equals(explicitUsername, true) }
+                    if (matches.size > 1) return PathResult.Error(ambiguousMessage("user", matches.map { "@${it.username}" }, lang))
+                    matches.singleOrNull()
+                }
+                else -> null
+            }
+        } else {
+            null
+        }
+        val userId = friend?.userId ?: classMember?.userId
+            ?: return PathResult.Error("Could not find a real user matching that ID or username to block.")
+        val username = friend?.username ?: classMember?.username ?: userId
         repository.blockUser(userId, username, params.str("reason").orEmpty())
         return PathResult.Success(VoltExecutionResult("Blocked $username."))
     }
@@ -1236,7 +1405,20 @@ class VoltActionExecutor(
         effectiveDate: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
+        val lang = repository.snapshot.value.settings.language
         val title = params.str("title")?.ifBlank { null } ?: "Focused Study Block"
+        val duration = parseStrictTaskDurationParam(params, lang)
+            ?: if (params.containsKey("durationMinutes") && params["durationMinutes"] !is JsonNull) {
+                return PathResult.Error(
+                    lang.tx(
+                        "Task duration must be 60, 120, 180, or 240 minutes (1 to 4 hours).",
+                        "مدة المهمة يجب أن تكون 60 أو 120 أو 180 أو 240 دقيقة (من 1 إلى 4 ساعات).",
+                        "La durée de la tâche doit être 60, 120, 180 ou 240 minutes (1 à 4 heures).",
+                    ),
+                )
+            } else {
+                60
+            }
         val task = PlannerTask(
             id = "tsk_${UUID.randomUUID().toString().replace("-", "").take(10)}",
             userId = userId,
@@ -1244,12 +1426,12 @@ class VoltActionExecutor(
             subject = params.str("subject").orEmpty(),
             scheduledDate = params.str("scheduledDate") ?: effectiveDate,
             startTime = params.str("startTime"),
-            durationMinutes = (params.int("durationMinutes") ?: 60).coerceIn(30, 240),
+            durationMinutes = duration,
             isRequired = params.bool("isRequired") ?: true,
             notes = params.str("notes").orEmpty(),
         )
         repository.upsertTask(task)
-        return PathResult.Success(VoltExecutionResult("Added \"$title\" to your planner (${task.scheduledDate})."))
+        return PathResult.Success(VoltExecutionResult("Added \"$title\" to your planner (${task.scheduledDate}, ${task.durationMinutes} min)."))
     }
 
     private suspend fun executeUpdateTask(
@@ -1257,14 +1439,30 @@ class VoltActionExecutor(
         snapshot: PathAppSnapshot,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val existing = resolveTask(params, snapshot)
-            ?: return PathResult.Error("Could not find that planner task.")
+        val lang = snapshot.settings.language
+        val existing = when (val r = resolveTaskStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("task", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Could not find that planner task.")
+        }
+        val nextDuration = if (params.containsKey("durationMinutes") && params["durationMinutes"] !is JsonNull) {
+            parseStrictTaskDurationParam(params, lang)
+                ?: return PathResult.Error(
+                    lang.tx(
+                        "Task duration must be 60, 120, 180, or 240 minutes (1 to 4 hours).",
+                        "مدة المهمة يجب أن تكون 60 أو 120 أو 180 أو 240 دقيقة (من 1 إلى 4 ساعات).",
+                        "La durée de la tâche doit être 60, 120, 180 ou 240 minutes (1 à 4 heures).",
+                    ),
+                )
+        } else {
+            existing.durationMinutes
+        }
         val updated = existing.copy(
             title = params.str("title") ?: existing.title,
             subject = params.str("subject") ?: existing.subject,
             scheduledDate = params.str("scheduledDate") ?: existing.scheduledDate,
             startTime = params.str("startTime") ?: existing.startTime,
-            durationMinutes = params.int("durationMinutes")?.coerceIn(30, 240) ?: existing.durationMinutes,
+            durationMinutes = nextDuration,
             isRequired = params.bool("isRequired") ?: existing.isRequired,
             notes = if (params.containsKey("notes")) params.str("notes").orEmpty() else existing.notes,
         )
@@ -1279,10 +1477,13 @@ class VoltActionExecutor(
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
         val lang = snapshot.settings.language
-        val existing = resolveTask(params, snapshot)
-            ?: return PathResult.Error(
+        val existing = when (val r = resolveTaskStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("task", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error(
                 lang.tx("Could not find that planner task.", "تعذر العثور على هذه المهمة.", "Tâche introuvable."),
             )
+        }
         if (targetCompleted && !existing.completed && !DailyPlannerTimerEngine.hasCompletedRequiredFocus(existing)) {
             val reqMin = DailyPlannerTimerEngine.requiredFocusSeconds(existing) / 60
             val doneMin = existing.focusedSeconds / 60
@@ -1324,10 +1525,13 @@ class VoltActionExecutor(
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
         val lang = snapshot.settings.language
-        val existing = resolveTask(params, snapshot)
-            ?: return PathResult.Error(
+        val existing = when (val r = resolveTaskStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("task", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error(
                 lang.tx("Could not find that planner task.", "تعذر العثور على هذه المهمة.", "Tâche introuvable."),
             )
+        }
         repository.deleteTask(existing.id)
         return PathResult.Success(
             VoltExecutionResult(
@@ -1341,9 +1545,26 @@ class VoltActionExecutor(
         snapshot: PathAppSnapshot,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val reward = params.str("rewardId")?.let { id -> snapshot.plannerFreedomRewards.firstOrNull { it.id == id } }
-            ?: snapshot.plannerFreedomRewards.firstOrNull { !it.claimed }
-            ?: return PathResult.Error("No unclaimed freedom reward available.")
+        val lang = snapshot.settings.language
+        val unclaimed = snapshot.plannerFreedomRewards.filter { !it.claimed }
+        val rewardId = params.str("rewardId")
+        val date = params.str("date")
+        val reward = when {
+            rewardId != null -> snapshot.plannerFreedomRewards.firstOrNull { it.id == rewardId }
+                ?.takeIf { !it.claimed }
+                ?: return PathResult.Error("No unclaimed freedom reward found with ID \"$rewardId\".")
+            date != null -> {
+                val matches = unclaimed.filter { it.date == date }
+                when {
+                    matches.isEmpty() -> return PathResult.Error("No unclaimed freedom reward found for date $date.")
+                    matches.size > 1 -> return PathResult.Error(ambiguousMessage("freedom reward", matches.map { "${it.date} (${it.unlockedMinutes}m)" }, lang))
+                    else -> matches.single()
+                }
+            }
+            unclaimed.isEmpty() -> return PathResult.Error("No unclaimed freedom reward available.")
+            unclaimed.size > 1 -> return PathResult.Error(ambiguousMessage("freedom reward", unclaimed.map { "${it.date} (${it.unlockedMinutes}m)" }, lang))
+            else -> return PathResult.Error("Specify which freedom reward (rewardId or date) to claim.")
+        }
         repository.claimFreedomReward(reward.id)
         return PathResult.Success(VoltExecutionResult("Claimed freedom reward (${reward.unlockedMinutes} min)."))
     }
@@ -1466,11 +1687,9 @@ class VoltActionExecutor(
                 ),
             )
         val attempt = PathLockStateController.attemptActivation(perms)
-        repository.setPathLockStatus(attempt.newStatus, attempt.message)
-        return if (attempt.allowed) {
-            PathResult.Success(VoltExecutionResult(attempt.message))
-        } else {
-            PathResult.Error(
+        if (!attempt.allowed) {
+            repository.setPathLockStatus(LockSessionStatus.PERMISSION_REQUIRED, attempt.message)
+            return PathResult.Error(
                 lang.tx(
                     attempt.message,
                     "تعذر تفعيل PATH LOCK. تأكد من تفعيل خدمة إمكانية الوصول أولاً.",
@@ -1478,6 +1697,31 @@ class VoltActionExecutor(
                 ),
             )
         }
+        // Re-verify live permissions immediately before committing ACTIVE state.
+        val livePerms = pathLockPermissionCheck.invoke()
+        val verifiedAttempt = PathLockStateController.attemptActivation(livePerms)
+        if (!verifiedAttempt.allowed) {
+            repository.setPathLockStatus(LockSessionStatus.PERMISSION_REQUIRED, verifiedAttempt.message)
+            return PathResult.Error(
+                lang.tx(
+                    verifiedAttempt.message,
+                    "تعذر تفعيل PATH LOCK. تأكد من تفعيل خدمة إمكانية الوصول أولاً.",
+                    "Impossible d'activer PATH LOCK. Activez d'abord l'accessibilité.",
+                ),
+            )
+        }
+        repository.setPathLockStatus(LockSessionStatus.ACTIVE, verifiedAttempt.message)
+        val persisted = repository.snapshot.value.pathLock.status
+        if (persisted != LockSessionStatus.ACTIVE) {
+            return PathResult.Error(
+                lang.tx(
+                    "PATH LOCK activation could not be verified. Protection is not active yet.",
+                    "تعذر التحقق من تفعيل PATH LOCK. الحماية غير مفعّلة بعد.",
+                    "L'activation de PATH LOCK n'a pas pu être vérifiée.",
+                ),
+            )
+        }
+        return PathResult.Success(VoltExecutionResult(verifiedAttempt.message))
     }
 
     private suspend fun executeUpdatePathLockSchedule(
@@ -1530,13 +1774,30 @@ class VoltActionExecutor(
     private suspend fun executeCreateExam(
         params: JsonObject,
         snapshot: PathAppSnapshot,
+        userId: String,
         effectiveDate: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val cls = resolveClassroom(params, snapshot) ?: return PathResult.Error("Could not find that classroom.")
+        val lang = snapshot.settings.language
+        val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
+        }
+        if (cls.teacherId != userId) {
+            return PathResult.Error("Only the classroom owner can create exams in this classroom.")
+        }
         val title = params.str("title") ?: return PathResult.Error("Exam title is required.")
         val dueDate = params.str("dueDate") ?: effectiveDate
-        val duration = (params.int("durationMinutes") ?: 45).coerceIn(5, 300)
+        val duration = if (params.containsKey("durationMinutes") && params["durationMinutes"] !is JsonNull) {
+            val raw = params.int("durationMinutes")
+            if (raw == null || raw !in 5..300) {
+                return PathResult.Error("Exam duration must be an integer between 5 and 300 minutes.")
+            }
+            raw
+        } else {
+            45
+        }
         val questions = (params["questions"] as? JsonArray)?.mapIndexedNotNull { idx, elem ->
             val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
             val prompt = obj.str("prompt") ?: return@mapIndexedNotNull null
@@ -1560,8 +1821,15 @@ class VoltActionExecutor(
         effectiveDate: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val cls = resolveClassroom(params, snapshot) ?: snapshot.classrooms.firstOrNull()
-            ?: return PathResult.Error("Create or select a classroom first.")
+        val lang = snapshot.settings.language
+        val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Specify a valid classroom you own before creating a SmartMark assignment.")
+        }
+        if (cls.teacherId != userId) {
+            return PathResult.Error("Only the classroom owner can create SmartMark assignments for this classroom.")
+        }
         val title = params.str("title") ?: return PathResult.Error("SmartMark assignment title is required.")
         val type = params.str("type")?.uppercase()?.let { runCatching { SmartMarkAssignmentType.valueOf(it) }.getOrNull() }
             ?: SmartMarkAssignmentType.THEORETICAL
@@ -1585,9 +1853,18 @@ class VoltActionExecutor(
     private suspend fun executeSaveMarkScheme(
         params: JsonObject,
         snapshot: PathAppSnapshot,
+        userId: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val assignment = resolveSmartMark(params, snapshot) ?: return PathResult.Error("SmartMark assignment not found.")
+        val lang = snapshot.settings.language
+        val assignment = when (val r = resolveSmartMarkStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("SmartMark assignment", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("SmartMark assignment not found.")
+        }
+        if (assignment.teacherId != userId) {
+            return PathResult.Error("Only the assignment owner can edit this mark scheme.")
+        }
         val questions = (params["questions"] as? JsonArray)?.mapIndexedNotNull { idx, elem ->
             val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
             val prompt = obj.str("prompt") ?: return@mapIndexedNotNull null
@@ -1609,10 +1886,23 @@ class VoltActionExecutor(
     private suspend fun executeRunSmartMarkGrade(
         params: JsonObject,
         snapshot: PathAppSnapshot,
+        userId: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val assignment = resolveSmartMark(params, snapshot) ?: return PathResult.Error("SmartMark assignment not found.")
-        val sub = resolveSmartMarkSubmission(params, assignment) ?: return PathResult.Error("Submission not found.")
+        val lang = snapshot.settings.language
+        val assignment = when (val r = resolveSmartMarkStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("SmartMark assignment", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("SmartMark assignment not found.")
+        }
+        if (assignment.teacherId != userId) {
+            return PathResult.Error("Only the assignment owner can run SmartMark AI grading.")
+        }
+        val sub = when (val r = resolveSmartMarkSubmissionStrict(params, assignment)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("submission", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Submission not found.")
+        }
         return when (val r = repository.runSmartMarkAiGrade(assignment.id, sub.id, params.str("extractedText").orEmpty())) {
             is PathResult.Success -> PathResult.Success(VoltExecutionResult("Completed SmartMark AI grading for ${sub.studentName}."))
             is PathResult.Error -> r
@@ -1622,10 +1912,23 @@ class VoltActionExecutor(
     private suspend fun executeOverrideSmartMarkScore(
         params: JsonObject,
         snapshot: PathAppSnapshot,
+        userId: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val assignment = resolveSmartMark(params, snapshot) ?: return PathResult.Error("SmartMark assignment not found.")
-        val sub = resolveSmartMarkSubmission(params, assignment) ?: return PathResult.Error("Submission not found.")
+        val lang = snapshot.settings.language
+        val assignment = when (val r = resolveSmartMarkStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("SmartMark assignment", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("SmartMark assignment not found.")
+        }
+        if (assignment.teacherId != userId) {
+            return PathResult.Error("Only the assignment owner can override SmartMark scores.")
+        }
+        val sub = when (val r = resolveSmartMarkSubmissionStrict(params, assignment)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("submission", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Submission not found.")
+        }
         val newMarks = params.double("newMarks") ?: return PathResult.Error("newMarks is required.")
         return when (val r = repository.overrideSmartMarkScore(assignment.id, sub.id, newMarks, params.str("teacherNote").orEmpty())) {
             is PathResult.Success -> PathResult.Success(VoltExecutionResult("Updated ${sub.studentName}'s mark to $newMarks."))
@@ -1636,10 +1939,23 @@ class VoltActionExecutor(
     private suspend fun executeReleaseSmartMark(
         params: JsonObject,
         snapshot: PathAppSnapshot,
+        userId: String,
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
-        val assignment = resolveSmartMark(params, snapshot) ?: return PathResult.Error("SmartMark assignment not found.")
-        val sub = resolveSmartMarkSubmission(params, assignment) ?: return PathResult.Error("Submission not found.")
+        val lang = snapshot.settings.language
+        val assignment = when (val r = resolveSmartMarkStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("SmartMark assignment", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("SmartMark assignment not found.")
+        }
+        if (assignment.teacherId != userId) {
+            return PathResult.Error("Only the assignment owner can release SmartMark results.")
+        }
+        val sub = when (val r = resolveSmartMarkSubmissionStrict(params, assignment)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("submission", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Submission not found.")
+        }
         return when (val r = repository.releaseSmartMarkSubmission(assignment.id, sub.id)) {
             is PathResult.Success -> PathResult.Success(VoltExecutionResult("Released SmartMark result for ${sub.studentName}."))
             is PathResult.Error -> r
@@ -1666,6 +1982,35 @@ class VoltActionExecutor(
         return PathResult.Success(VoltExecutionResult("Added question to Question Bank (${entry.subject})."))
     }
 
+    private sealed class ResolveResult<out T> {
+        data class Found<T>(val value: T) : ResolveResult<T>()
+        data object NotFound : ResolveResult<Nothing>()
+        data class Ambiguous(val labels: List<String>) : ResolveResult<Nothing>()
+    }
+
+    private fun ambiguousMessage(kind: String, labels: List<String>, lang: AppLanguage): String {
+        val preview = labels.distinct().take(4).joinToString(", ")
+        return lang.tx(
+            "Multiple matching $kind items found ($preview). Please specify which one you mean.",
+            "تم العثور على أكثر من عنصر مطابق ($preview). يرجى تحديد العنصر المقصود.",
+            "Plusieurs éléments correspondants trouvés ($preview). Veuillez préciser lequel.",
+        )
+    }
+
+    private fun parseStrictTaskDurationParam(params: JsonObject, @Suppress("UNUSED_PARAMETER") lang: AppLanguage): Int? {
+        val elem = params["durationMinutes"] as? JsonPrimitive ?: return null
+        if (elem.isString) {
+            val raw = elem.content.trim()
+            if (raw.isEmpty() || raw.contains('.')) return null
+            val parsed = raw.toIntOrNull() ?: return null
+            return if (DailyPlannerTimerEngine.isExactSpecTaskDuration(parsed)) parsed else null
+        }
+        val num = elem.intOrNull ?: return null
+        val d = elem.doubleOrNull
+        if (d != null && d != num.toDouble()) return null
+        return if (DailyPlannerTimerEngine.isExactSpecTaskDuration(num)) num else null
+    }
+
     private fun parseParams(raw: String, canonicalType: String): JsonObject {
         val trimmed = raw.trim()
         if (trimmed.startsWith("{")) {
@@ -1680,58 +2025,117 @@ class VoltActionExecutor(
         }
     }
 
-    private fun resolveTask(params: JsonObject, snapshot: PathAppSnapshot): PlannerTask? {
-        params.str("taskId")?.let { id -> snapshot.tasks.firstOrNull { it.id == id }?.let { return it } }
-        val needle = params.str("matchTitle") ?: params.str("title") ?: return null
-        return snapshot.tasks.firstOrNull { it.title.equals(needle, true) }
-            ?: snapshot.tasks.firstOrNull { it.title.contains(needle, true) }
+    private fun <T> resolveExactOrContains(
+        items: List<T>,
+        needle: String,
+        label: (T) -> String,
+        altContains: ((T, String) -> Boolean)? = null,
+    ): ResolveResult<T> {
+        val exact = items.filter { label(it).equals(needle, true) }
+        if (exact.size == 1) return ResolveResult.Found(exact.single())
+        if (exact.size > 1) return ResolveResult.Ambiguous(exact.map(label))
+        val partial = items.filter {
+            label(it).contains(needle, true) || (altContains?.invoke(it, needle) == true)
+        }
+        return when {
+            partial.isEmpty() -> ResolveResult.NotFound
+            partial.size == 1 -> ResolveResult.Found(partial.single())
+            else -> ResolveResult.Ambiguous(partial.map(label))
+        }
     }
 
-    private fun resolveClassroom(params: JsonObject, snapshot: PathAppSnapshot): Classroom? {
-        params.str("classroomId")?.let { id -> snapshot.classrooms.firstOrNull { it.id == id }?.let { return it } }
-        val name = params.str("classroomName") ?: return null
-        return snapshot.classrooms.firstOrNull { it.name.equals(name, true) }
-            ?: snapshot.classrooms.firstOrNull { it.name.contains(name, true) || it.subject.contains(name, true) }
+    private fun resolveTaskStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<PlannerTask> {
+        params.str("taskId")?.let { id ->
+            val found = snapshot.tasks.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val needle = params.str("matchTitle") ?: params.str("title") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(snapshot.tasks, needle, label = { it.title })
     }
 
-    private fun resolveHomework(params: JsonObject, cls: Classroom): HomeworkItem? {
-        params.str("homeworkId")?.let { id -> cls.homework.firstOrNull { it.id == id }?.let { return it } }
-        val title = params.str("homeworkTitle") ?: params.str("title") ?: return null
-        return cls.homework.firstOrNull { it.title.equals(title, true) }
-            ?: cls.homework.firstOrNull { it.title.contains(title, true) }
+    private fun resolveTask(params: JsonObject, snapshot: PathAppSnapshot): PlannerTask? =
+        (resolveTaskStrict(params, snapshot) as? ResolveResult.Found)?.value
+
+    private fun resolveClassroomStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<Classroom> {
+        params.str("classroomId")?.let { id ->
+            val found = snapshot.classrooms.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val name = params.str("classroomName") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(
+            snapshot.classrooms,
+            name,
+            label = { it.name },
+            altContains = { cls, q -> cls.subject.contains(q, true) },
+        )
     }
 
-    private fun resolveExam(params: JsonObject, cls: Classroom): ExamItem? {
-        params.str("examId")?.let { id -> cls.exams.firstOrNull { it.id == id }?.let { return it } }
-        val title = params.str("examTitle") ?: params.str("title") ?: return null
-        return cls.exams.firstOrNull { it.title.equals(title, true) }
-            ?: cls.exams.firstOrNull { it.title.contains(title, true) }
+    private fun resolveHomeworkStrict(params: JsonObject, cls: Classroom): ResolveResult<HomeworkItem> {
+        params.str("homeworkId")?.let { id ->
+            val found = cls.homework.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val title = params.str("homeworkTitle") ?: params.str("title") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(cls.homework, title, label = { it.title })
     }
 
-    private fun resolveFriend(params: JsonObject, snapshot: PathAppSnapshot): FriendItem? {
-        params.str("userId")?.let { id -> snapshot.friends.firstOrNull { it.userId == id }?.let { return it } }
-        val un = params.str("username") ?: return null
-        return snapshot.friends.firstOrNull { it.username.equals(un, true) }
+    private fun resolveExamStrict(params: JsonObject, cls: Classroom): ResolveResult<ExamItem> {
+        params.str("examId")?.let { id ->
+            val found = cls.exams.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val title = params.str("examTitle") ?: params.str("title") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(cls.exams, title, label = { it.title })
     }
 
-    private fun resolveGroup(params: JsonObject, snapshot: PathAppSnapshot): StudyGroup? {
-        params.str("groupId")?.let { id -> snapshot.groups.firstOrNull { it.id == id }?.let { return it } }
-        val name = params.str("groupName") ?: params.str("name") ?: return null
-        return snapshot.groups.firstOrNull { it.name.equals(name, true) }
-            ?: snapshot.groups.firstOrNull { it.name.contains(name, true) }
+    private fun resolveFriendStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<FriendItem> {
+        params.str("userId")?.let { id ->
+            val found = snapshot.friends.firstOrNull { it.userId == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val un = params.str("username") ?: return ResolveResult.NotFound
+        val matches = snapshot.friends.filter { it.username.equals(un, true) }
+        return when {
+            matches.isEmpty() -> ResolveResult.NotFound
+            matches.size == 1 -> ResolveResult.Found(matches.single())
+            else -> ResolveResult.Ambiguous(matches.map { "@${it.username}" })
+        }
     }
 
-    private fun resolveSmartMark(params: JsonObject, snapshot: PathAppSnapshot): SmartMarkAssignment? {
-        params.str("assignmentId")?.let { id -> snapshot.smartMarkAssignments.firstOrNull { it.id == id }?.let { return it } }
-        val title = params.str("assignmentTitle") ?: params.str("title") ?: return null
-        return snapshot.smartMarkAssignments.firstOrNull { it.title.equals(title, true) }
-            ?: snapshot.smartMarkAssignments.firstOrNull { it.title.contains(title, true) }
+    private fun resolveGroupStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<StudyGroup> {
+        params.str("groupId")?.let { id ->
+            val found = snapshot.groups.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val name = params.str("groupName") ?: params.str("name") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(snapshot.groups, name, label = { it.name })
     }
 
-    private fun resolveSmartMarkSubmission(params: JsonObject, a: SmartMarkAssignment): SmartMarkSubmission? {
-        params.str("submissionId")?.let { id -> a.submissions.firstOrNull { it.id == id }?.let { return it } }
-        val student = params.str("studentName") ?: return null
-        return a.submissions.firstOrNull { it.studentName.contains(student, true) }
+    private fun resolveSmartMarkStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<SmartMarkAssignment> {
+        params.str("assignmentId")?.let { id ->
+            val found = snapshot.smartMarkAssignments.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val title = params.str("assignmentTitle") ?: params.str("title") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(snapshot.smartMarkAssignments, title, label = { it.title })
+    }
+
+    private fun resolveSmartMarkSubmissionStrict(params: JsonObject, a: SmartMarkAssignment): ResolveResult<SmartMarkSubmission> {
+        params.str("submissionId")?.let { id ->
+            val found = a.submissions.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val student = params.str("studentName") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(a.submissions, student, label = { it.studentName })
+    }
+
+    private fun resolveParentLinkStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<ParentChildLink> {
+        params.str("linkId")?.let { id ->
+            val found = snapshot.parentLinks.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val studentName = params.str("studentName") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(snapshot.parentLinks, studentName, label = { it.studentName })
     }
 
     private fun JsonObject.str(key: String): String? =

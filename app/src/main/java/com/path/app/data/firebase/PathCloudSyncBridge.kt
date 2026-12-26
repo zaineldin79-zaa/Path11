@@ -311,7 +311,15 @@ object PathCloudSyncBridge {
                 profileVisibility = if (hasPending("settings")) next.profileVisibility else (personal.profileVisibility ?: next.profileVisibility),
                 allowFriendRequests = if (hasPending("settings")) next.allowFriendRequests else (personal.allowFriendRequests ?: next.allowFriendRequests),
                 weekStartsOn = if (hasPending("settings")) next.weekStartsOn else (personal.weekStartsOn ?: next.weekStartsOn),
-                notificationPreferences = if (hasPending("notification_preferences")) next.notificationPreferences else (personal.notificationPreferences ?: next.notificationPreferences),
+                notificationPreferences = if (hasPending("notification_preferences")) {
+                    next.notificationPreferences
+                } else {
+                    val basePrefs = next.notificationPreferences
+                        ?: NotificationPreferencesRecord(userId = mergedUser?.id ?: next.currentUser?.id.orEmpty())
+                    personal.notificationPreferencesPatch?.applyTo(basePrefs)
+                        ?: personal.notificationPreferences
+                        ?: next.notificationPreferences
+                },
                 tasks = mergeTasksPreservingFocus(personal.tasks, next.tasks, pendingIds("task")),
                 history = mergeById(personal.history, next.history) { it.date }
                     .sortedByDescending { it.date },

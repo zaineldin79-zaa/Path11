@@ -1,4 +1,13 @@
 import crypto from "node:crypto";
+import type {
+  CancelLedgerOutcome,
+  CompleteLedgerOutcome,
+  ConfirmLedgerOutcome,
+  CreateLedgerActionInput,
+  GetLedgerActionOutcome,
+  VoltPendingActionLedgerRecord,
+  VoltPendingActionStatus,
+} from "./voltLedger.ts";
 
 export interface CredentialRecord {
   uid: string;
@@ -110,8 +119,28 @@ export type AppLanguageCode = "en" | "ar" | "fr";
 export type VoltChatMode = "chat" | "tutorial" | "action";
 export type VoltChatMood = "idle" | "greeting" | "thinking" | "responding" | "excited" | "celebrating";
 
+export function parseStrictVoltRole(
+  raw: unknown,
+): { role: VoltRole; status: "ok" } | { role: null; status: "missing" | "invalid" } {
+  if (raw === null || raw === undefined) {
+    return { role: null, status: "missing" };
+  }
+  if (typeof raw !== "string") {
+    return { role: null, status: "invalid" };
+  }
+  const clean = raw.trim().toUpperCase();
+  if (!clean) {
+    return { role: null, status: "missing" };
+  }
+  if (clean === "STUDENT") return { role: "student", status: "ok" };
+  if (clean === "TEACHER") return { role: "teacher", status: "ok" };
+  if (clean === "PARENT") return { role: "parent", status: "ok" };
+  return { role: null, status: "invalid" };
+}
+
 export interface UserVoltProfile {
-  role: VoltRole;
+  role: VoltRole | null;
+  roleStatus?: "ok" | "missing" | "invalid";
   language: AppLanguageCode;
   actionDate: string;
   actionsUsedToday: number;
@@ -139,6 +168,9 @@ export interface VoltChatPendingAction {
   paramsJson: string;
   sensitive?: boolean;
   consumesQuota?: boolean;
+  payloadHash?: string;
+  expiresAtMs?: number;
+  status?: VoltPendingActionStatus;
 }
 
 export interface VoltChatResponse {
@@ -179,6 +211,32 @@ export interface AuthBrokerStore {
   getUserVoltProfile?(uid: string, now?: Date): Promise<UserVoltProfile>;
   awardVerifiedPoints(input: AwardPointsRequest): Promise<AwardPointsOutcome>;
   generateWeeklyParentReport(callerUid: string, targetStudentId: string, now?: Date): Promise<WeeklyReportResult>;
+  createVoltPendingAction?(input: CreateLedgerActionInput): Promise<VoltPendingActionLedgerRecord>;
+  confirmVoltPendingAction?(input: {
+    uid: string;
+    actionId: string;
+    payloadHash?: string;
+    paramsJson?: string;
+    nowMs?: number;
+  }): Promise<ConfirmLedgerOutcome>;
+  completeVoltPendingAction?(input: {
+    uid: string;
+    actionId: string;
+    executionToken: string;
+    outcome: "succeeded" | "failed" | "reconciliation_required";
+    failureReason?: string;
+    nowMs?: number;
+  }): Promise<CompleteLedgerOutcome>;
+  cancelVoltPendingAction?(input: {
+    uid: string;
+    actionId: string;
+    nowMs?: number;
+  }): Promise<CancelLedgerOutcome>;
+  getVoltPendingAction?(input: {
+    uid: string;
+    actionId: string;
+    nowMs?: number;
+  }): Promise<GetLedgerActionOutcome>;
 }
 
 export function generateUid(): string {

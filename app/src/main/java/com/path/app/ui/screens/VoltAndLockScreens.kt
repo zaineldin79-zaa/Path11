@@ -30,7 +30,9 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.path.app.data.android.DocumentTextExtractor
+import com.path.app.data.repository.VoltActionPreviewBuilder
 import com.path.app.domain.i18n.tx
 import com.path.app.domain.model.*
 import com.path.app.domain.pathlock.AccessibilitySetupStatus
@@ -67,6 +69,7 @@ fun VoltAssistantOverlay(
 
     val today = com.path.app.data.repository.VoltActionCatalog.utcToday()
     val usedToday = if (snapshot.voltActionDate == today) snapshot.voltActionsUsedToday else 0
+    val isOnline by vm.isOnline.collectAsStateWithLifecycle()
 
     // Real DocumentTextExtractor (DOCX XML / TXT / PDF fallback, max 10 MB, 40k char cap)
     val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -170,23 +173,200 @@ fun VoltAssistantOverlay(
                             PathBadge("📎 ${att.fileName} (${att.extractedCharCount} ch)", tone = if (isUser) PathPalette.Black else PathPalette.Yellow)
                         }
                         m.pendingAction?.let { act ->
-                            if (act.confirmed) {
+                            val status = act.serverStatus
+                            if (act.confirmed || status == "succeeded") {
                                 PathBadge("✓ ${lang.tx("Action applied", "تم التنفيذ", "Action appliquée")}", tone = colors.success)
-                            } else {
-                                if (act.sensitive) {
-                                    PathBadge(
-                                        lang.tx("⚠ Sensitive action — review carefully", "⚠ إجراء حساس — راجع بعناية", "⚠ Action sensible — vérifiez"),
-                                        tone = colors.errorText,
-                                    )
-                                } else if (!act.consumesQuota) {
-                                    PathBadge(
-                                        lang.tx("Free guidance (0 quota)", "إرشاد مجاني (بدون خصم)", "Gratuit (0 quota)"),
-                                        tone = PathPalette.Yellow,
-                                    )
+                            } else if (status in setOf("expired", "cancelled", "failed")) {
+                                val badgeText = when (status) {
+                                    "expired" -> lang.tx("Expired · 0 quota", "منتهي الصلاحية · 0 رصيد", "Expiré · 0 quota")
+                                    "cancelled" -> lang.tx("Cancelled · 0 quota", "ملغي · 0 رصيد", "Annulé · 0 quota")
+                                    else -> lang.tx("Failed · 0 quota", "فشل · 0 رصيد", "Échoué · 0 quota")
                                 }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PathSecondaryButton(lang.tx("Confirm", "تأكيد", "Confirmer"), modifier = Modifier.weight(1f), onClick = { vm.confirmVoltAction(m.id) }, testTag = "volt_confirm_action_button")
-                                    PathSecondaryButton(lang.tx("Cancel", "إلغاء", "Annuler"), modifier = Modifier.weight(1f), onClick = { vm.cancelVoltAction(m.id) })
+                                PathBadge(badgeText, tone = colors.errorText)
+                            } else {
+                                val preview = remember(act, snapshot, lang) {
+                                    VoltActionPreviewBuilder.build(act, snapshot, lang)
+                                }
+                                val isExecuting = m.id in ui.inFlightVoltActionIds || status == "executing"
+                                val needsReconciliation = status == "reconciliation_required"
+                                val blockedOffline = preview.requiresInternet && !isOnline
+
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .background(colors.background.copy(alpha = 0.55f))
+                                        .border(
+                                            1.dp,
+                                            if (needsReconciliation || preview.sensitive || !preview.isAuthorized) colors.errorText.copy(alpha = 0.55f) else colors.border,
+                                            RoundedCornerShape(14.dp),
+                                        )
+                                        .padding(10.dp)
+                                        .testTag("volt_confirm_preview_card"),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    if (needsReconciliation) {
+                                        PathBadge(
+                                            lang.tx("Status uncertain — verify", "الحالة غير مؤكدة — تحقّق", "Statut incertain — vérifier"),
+                                            tone = colors.errorText,
+                                        )
+                                    } else if (status == "executing") {
+                                        PathBadge(
+                                            lang.tx("Executing…", "جارٍ التنفيذ…", "Exécution…"),
+                                            tone = PathPalette.Yellow,
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            preview.title,
+                                            color = colors.textPrimary,
+                                            fontFamily = PathThemeTokens.displayFont,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.5.sp,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        PathBadge(preview.operationLabel, tone = PathPalette.Yellow)
+                                    }
+                                    Text(preview.description, color = colors.textMuted, fontSize = 12.sp)
+                                    if (preview.summary.isNotBlank() && preview.summary != preview.title) {
+                                        Text(preview.summary, color = colors.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    preview.targetLabel?.let { target ->
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text(
+                                                lang.tx("Target:", "الهدف:", "Cible :"),
+                                                color = colors.textMuted,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                            )
+                                            Text(target, color = colors.textPrimary, fontSize = 11.5.sp, modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                    if (preview.parameters.isNotEmpty()) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            preview.parameters.forEach { param ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Text(
+                                                        "${param.label}:",
+                                                        color = colors.textMuted,
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                    )
+                                                    Text(
+                                                        param.value,
+                                                        color = colors.textPrimary,
+                                                        fontSize = 11.5.sp,
+                                                        modifier = Modifier.weight(1f),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        PathBadge(
+                                            if (preview.modifiesData) {
+                                                lang.tx("Modifies data", "يعدّل البيانات", "Modifie les données")
+                                            } else {
+                                                lang.tx("No data modified", "لا يعدّل البيانات", "Aucune modification")
+                                            },
+                                            tone = if (preview.modifiesData) colors.textPrimary else colors.success,
+                                        )
+                                        PathBadge(
+                                            if (preview.consumesQuota) {
+                                                lang.tx(
+                                                    "Uses 1/${PathConstants.VOLT_ACTION_DAILY_LIMIT} quota",
+                                                    "يستخدم 1/${PathConstants.VOLT_ACTION_DAILY_LIMIT} من الرصيد",
+                                                    "Coûte 1/${PathConstants.VOLT_ACTION_DAILY_LIMIT} quota",
+                                                )
+                                            } else {
+                                                lang.tx("Free (0 quota)", "مجاني (0 رصيد)", "Gratuit (0 quota)")
+                                            },
+                                            tone = PathPalette.Yellow,
+                                        )
+                                    }
+                                    if (!preview.isAuthorized) {
+                                        Text(
+                                            lang.tx(
+                                                "Your account role cannot execute this action.",
+                                                "لا يسمح نوع حسابك بتنفيذ هذا الإجراء.",
+                                                "Votre rôle ne permet pas d'exécuter cette action.",
+                                            ),
+                                            color = colors.errorText,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    if (preview.sensitive) {
+                                        PathBadge(
+                                            lang.tx("⚠ Sensitive action — review carefully", "⚠ إجراء حساس — راجع بعناية", "⚠ Action sensible — vérifiez"),
+                                            tone = colors.errorText,
+                                        )
+                                    }
+                                    preview.consequences.forEach { line ->
+                                        Text(
+                                            "• $line",
+                                            color = if (preview.sensitive) colors.errorText else colors.textMuted,
+                                            fontSize = 11.5.sp,
+                                        )
+                                    }
+                                    if (preview.isAmbiguous && preview.clarificationMessage != null) {
+                                        Text(
+                                            preview.clarificationMessage,
+                                            color = colors.errorText,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                    if (blockedOffline && !needsReconciliation) {
+                                        Text(
+                                            lang.tx(
+                                                "Internet connection required to run this action.",
+                                                "يلزم الاتصال بالإنترنت لتنفيذ هذا الإجراء.",
+                                                "Connexion Internet requise pour exécuter cette action.",
+                                            ),
+                                            color = colors.errorText,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                if (needsReconciliation) {
+                                    PathSecondaryButton(
+                                        text = lang.tx("Check Status", "تحقق من الحالة", "Vérifier le statut"),
+                                        modifier = Modifier.fillMaxWidth(),
+                                        enabled = m.id !in ui.inFlightVoltActionIds && isOnline,
+                                        onClick = { vm.reconcileVoltAction(m.id) },
+                                        testTag = "volt_check_status_button",
+                                    )
+                                } else {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PathSecondaryButton(
+                                            text = if (isExecuting) {
+                                                lang.tx("Applying…", "جارٍ التنفيذ…", "Application…")
+                                            } else {
+                                                lang.tx("Confirm", "تأكيد", "Confirmer")
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                            enabled = !isExecuting && (status == null || status == "pending") && preview.canConfirm && !blockedOffline,
+                                            onClick = { vm.confirmVoltAction(m.id) },
+                                            testTag = "volt_confirm_action_button",
+                                        )
+                                        PathSecondaryButton(
+                                            text = lang.tx("Cancel", "إلغاء", "Annuler"),
+                                            modifier = Modifier.weight(1f),
+                                            enabled = !isExecuting && (status == null || status == "pending"),
+                                            onClick = { vm.cancelVoltAction(m.id) },
+                                            testTag = "volt_cancel_action_button",
+                                        )
+                                    }
                                 }
                             }
                         }

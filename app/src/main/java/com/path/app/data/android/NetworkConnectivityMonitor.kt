@@ -13,6 +13,7 @@ import android.net.NetworkRequest
 class NetworkConnectivityMonitor(
     context: Context,
     private val onConnected: () -> Unit,
+    private val onLost: () -> Unit = {},
 ) {
     private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private var registered = false
@@ -20,6 +21,10 @@ class NetworkConnectivityMonitor(
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             onConnected()
+        }
+
+        override fun onLost(network: Network) {
+            onLost()
         }
     }
 

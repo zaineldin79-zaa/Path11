@@ -9,7 +9,10 @@ import com.path.app.data.local.LocalPathStore
 import com.path.app.data.remote.RenderPathGateway
 import com.path.app.data.repository.DefaultPathRepository
 import com.path.app.domain.model.AppLanguage
+import com.path.app.domain.model.PathAppSnapshot
 import com.path.app.domain.model.PathConstants
+import com.path.app.domain.model.UserProfile
+import com.path.app.domain.model.UserRole
 import com.path.app.domain.model.VoltAttachmentMeta
 import com.path.app.domain.model.VoltMessage
 import com.path.app.domain.model.VoltMood
@@ -214,8 +217,20 @@ class VoltAiConfigurationTest {
                 }
             }
 
+            val repoStore = LocalPathStore(tempFolder.newFolder("volt_repo_test"))
+            repoStore.save(
+                PathAppSnapshot(
+                    currentUser = UserProfile(
+                        id = "u_student_test",
+                        username = "student_test",
+                        email = "student@path.test",
+                        fullName = "Student Test",
+                        role = UserRole.STUDENT,
+                    ),
+                ),
+            )
             val repo = DefaultPathRepository(
-                store = LocalPathStore(tempFolder.newFolder("volt_repo_test")),
+                store = repoStore,
                 remote = RenderPathGateway(
                     baseUrl = "http://127.0.0.1:${server.address.port}",
                     voltBaseUrl = "http://127.0.0.1:${server.address.port}",
@@ -416,8 +431,20 @@ class VoltAiConfigurationTest {
                 }
             }
 
+            val fbStore = LocalPathStore(tempFolder.newFolder("volt_fb_forward"))
+            fbStore.save(
+                PathAppSnapshot(
+                    currentUser = UserProfile(
+                        id = "uid_1",
+                        username = "student_fb",
+                        email = "student.fb@path.test",
+                        fullName = "Student FB",
+                        role = UserRole.STUDENT,
+                    ),
+                ),
+            )
             val repo = DefaultPathRepository(
-                store = LocalPathStore(tempFolder.newFolder("volt_fb_forward")),
+                store = fbStore,
                 remote = RenderPathGateway(
                     baseUrl = "http://127.0.0.1:${server.address.port}",
                     voltBaseUrl = "http://127.0.0.1:${server.address.port}",
@@ -581,6 +608,76 @@ class VoltAiConfigurationTest {
         assertTrue((en as AiOutcome.Unavailable).reason.contains("unreachable", ignoreCase = true))
         assertTrue((ar as AiOutcome.Unavailable).reason.any { it in '\u0600'..'\u06FF' })
         assertTrue((fr as AiOutcome.Unavailable).reason.contains("inaccessible", ignoreCase = true))
+    }
+
+    @Test
+    fun contextBuilder_selectsMinimalLightAndFullScopesForCostProtection() {
+        val select = com.path.app.data.repository.VoltContextBuilder::selectContextScope
+        assertEquals(com.path.app.data.repository.VoltContextScope.MINIMAL, select("hi", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.MINIMAL, select("wassap", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.MINIMAL, select("ezaic", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.MINIMAL, select("ازيك", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.MINIMAL, select("salut", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.MINIMAL, select("Explain photosynthesis", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.LIGHT, select("Change my theme to white", emptyList()))
+        assertEquals(com.path.app.data.repository.VoltContextScope.FULL, select("Show my tasks for today", emptyList()))
+        assertEquals(
+            com.path.app.data.repository.VoltContextScope.FULL,
+            select(
+                "Make it 45 minutes",
+                listOf(VoltMessage("m1", "user", "Add a Physics task")),
+            ),
+        )
+    }
+
+    @Test
+    fun renderPathGateway_mapsStructuredErrorCodesAndPreventsFakeConfirmationWithoutAction() = runBlocking {
+        val statusRef = AtomicInteger(200)
+        val bodyRef = AtomicReference("")
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/volt/chat") { ex ->
+            val bytes = bodyRef.get().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(statusRef.get(), bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val gw = RenderPathGateway(
+                baseUrl = "http://127.0.0.1:${server.address.port}",
+                voltBaseUrl = "http://127.0.0.1:${server.address.port}",
+            )
+            val req = VoltAiRequest("Change theme", emptyList(), language = AppLanguage.EN)
+
+            // 1) REQUEST_IN_FLIGHT 429 maps to distinct kind
+            statusRef.set(429)
+            bodyRef.set("""{"error":"still working","errorCode":"REQUEST_IN_FLIGHT","requestId":"vreq_1"}""")
+            val inFlight = gw.generateReply(req, "tok") as AiOutcome.Error
+            assertEquals(com.path.app.domain.repository.VoltErrorKind.REQUEST_IN_FLIGHT, inFlight.errorKind)
+            assertEquals("vreq_1", inFlight.requestId)
+
+            // 2) MODEL_NOT_FOUND 503 maps distinctly
+            statusRef.set(503)
+            bodyRef.set("""{"error":"model not found","errorCode":"MODEL_NOT_FOUND","requestId":"vreq_2"}""")
+            val modelMissing = gw.generateReply(req, "tok") as AiOutcome.Unavailable
+            assertEquals(com.path.app.domain.repository.VoltErrorKind.MODEL_NOT_FOUND, modelMissing.errorKind)
+            assertEquals("vreq_2", modelMissing.requestId)
+
+            // 3) Fake confirmation prose with action=null is replaced transparently in EN/AR/FR
+            statusRef.set(200)
+            bodyRef.set("""{"assistantMessage":{"id":"a1","role":"assistant","mode":"chat","content":"I've prepared this action. Confirm.","mood":"responding","action":null}}""")
+            val enFake = gw.generateReply(req, "tok") as AiOutcome.Success
+            assertFalse(enFake.data.text.contains("prepared this action", ignoreCase = true))
+            assertTrue(enFake.data.text.contains("No pending action card", ignoreCase = true))
+
+            val arFake = gw.generateReply(req.copy(language = AppLanguage.AR), "tok") as AiOutcome.Success
+            assertTrue(arFake.data.text.any { it in '\u0600'..'\u06FF' })
+
+            val frFake = gw.generateReply(req.copy(language = AppLanguage.FR), "tok") as AiOutcome.Success
+            assertTrue(frFake.data.text.contains("Aucune action en attente", ignoreCase = true))
+        } finally {
+            server.stop(0)
+        }
     }
 }
 

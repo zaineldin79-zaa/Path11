@@ -55,6 +55,9 @@ object DailyPlannerTimerEngine {
     const val MIN_TASK_HOURS = 1
     const val MAX_TASK_HOURS = 4
     val ALLOWED_TASK_HOURS = listOf(1, 2, 3, 4)
+    const val MIN_TASK_MINUTES = 60
+    const val MAX_TASK_MINUTES = 240
+    val ALLOWED_TASK_MINUTES = setOf(60, 120, 180, 240)
 
     const val FOCUS_DURATION_MINUTES = 50
     const val SHORT_BREAK_DURATION_MINUTES = 10
@@ -67,6 +70,12 @@ object DailyPlannerTimerEngine {
     const val LONG_BREAK_DURATION_SECONDS = LONG_BREAK_DURATION_MINUTES * 60
 
     const val MAX_CATCHUP_SECONDS = 86_400
+
+    fun isExactSpecTaskDuration(durationMinutes: Int): Boolean =
+        durationMinutes in ALLOWED_TASK_MINUTES
+
+    fun isValidStoredTaskDuration(durationMinutes: Int): Boolean =
+        durationMinutes in 1..MAX_TASK_MINUTES
 
     fun durationSecondsFor(phase: DailyTimerPhase): Int = when (phase) {
         DailyTimerPhase.FOCUS -> FOCUS_DURATION_SECONDS

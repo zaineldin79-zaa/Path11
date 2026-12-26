@@ -8,6 +8,12 @@ sealed interface PathResult<out T> {
     data class Error(val message: String, val isOffline: Boolean = false) : PathResult<Nothing>
 }
 
+data class VoltConfirmationOutcome(
+    val message: String,
+    val navigationTarget: String? = null,
+    val consumesQuota: Boolean = false,
+)
+
 /**
  * Pure Firebase-agnostic repository contract.
  * UI & Domain depend strictly on these interfaces so backends (Render, Firebase Spark,
@@ -117,7 +123,14 @@ interface PathDataRepository {
     // AI VOLT
     suspend fun sendVoltMessage(text: String, attachment: VoltAttachmentMeta? = null, extractedText: String? = null): PathResult<VoltMessage>
     suspend fun confirmVoltPendingAction(messageId: String): PathResult<String>
+    suspend fun confirmVoltPendingActionWithOutcome(messageId: String): PathResult<VoltConfirmationOutcome> =
+        when (val r = confirmVoltPendingAction(messageId)) {
+            is PathResult.Success -> PathResult.Success(VoltConfirmationOutcome(message = r.value))
+            is PathResult.Error -> r
+        }
     suspend fun cancelVoltPendingAction(messageId: String)
+    suspend fun reconcileVoltAction(messageId: String): PathResult<VoltConfirmationOutcome> =
+        PathResult.Error("Action status reconciliation is unavailable.")
     suspend fun clearVoltHistory()
 
     // PATH LOCK, Notifications, Sync & Backups

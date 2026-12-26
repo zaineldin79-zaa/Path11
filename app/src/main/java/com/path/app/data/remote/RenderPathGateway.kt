@@ -423,36 +423,76 @@ class RenderPathGateway(
                     if (!resp.isSuccessful) {
                         val fallbackErr = "VOLT backend returned HTTP ${resp.code}."
                         val err = extractError(body, fallbackErr)
-                        return@use when (resp.code) {
-                            401 -> AiOutcome.Error(formatVoltAuthError(request.language, isForbidden = false))
-                            403 -> AiOutcome.Error(formatVoltAuthError(request.language, isForbidden = true))
-                            404 -> AiOutcome.Error(formatVoltNotFoundError(request.language))
-                            429 -> {
+                        val errorCode = extractErrorCode(body)
+                        val requestId = extractRequestId(body)
+                        return@use when {
+                            resp.code == 401 -> AiOutcome.Error(
+                                message = formatVoltAuthError(request.language, isForbidden = false),
+                                errorKind = VoltErrorKind.AUTH_REQUIRED,
+                                requestId = requestId,
+                            )
+                            resp.code == 403 -> AiOutcome.Error(
+                                message = formatVoltAuthError(request.language, isForbidden = true),
+                                errorKind = VoltErrorKind.FORBIDDEN,
+                                requestId = requestId,
+                            )
+                            resp.code == 404 -> AiOutcome.Error(
+                                message = formatVoltNotFoundError(request.language),
+                                errorKind = VoltErrorKind.NOT_FOUND,
+                                requestId = requestId,
+                            )
+                            resp.code == 429 && errorCode == "REQUEST_IN_FLIGHT" -> AiOutcome.Error(
+                                message = formatVoltInFlightError(request.language),
+                                errorKind = VoltErrorKind.REQUEST_IN_FLIGHT,
+                                requestId = requestId,
+                            )
+                            resp.code == 429 -> {
                                 val retryAfterSec = resp.header("Retry-After")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
-                                AiOutcome.Error(formatVoltQuotaError(request.language, retryAfterSec))
+                                AiOutcome.Error(
+                                    message = formatVoltQuotaError(request.language, retryAfterSec),
+                                    errorKind = VoltErrorKind.RATE_LIMITED,
+                                    requestId = requestId,
+                                )
                             }
-                            502, 503, 504 -> AiOutcome.Unavailable(err)
-                            else -> AiOutcome.Error(err)
+                            resp.code == 400 -> AiOutcome.Error(
+                                message = err,
+                                errorKind = mapVoltErrorKind(errorCode, resp.code),
+                                requestId = requestId,
+                            )
+                            resp.code in setOf(502, 503, 504) -> AiOutcome.Unavailable(
+                                reason = err,
+                                errorKind = mapVoltErrorKind(errorCode, resp.code),
+                                requestId = requestId,
+                            )
+                            else -> AiOutcome.Error(
+                                message = err,
+                                errorKind = mapVoltErrorKind(errorCode, resp.code),
+                                requestId = requestId,
+                            )
                         }
                     }
                     val obj = json.parseToJsonElement(body).jsonObject
                     val assistantObj = obj["assistantMessage"]?.takeUnless { it is JsonNull }?.jsonObject
-                    val replyText = assistantObj?.get("content")?.jsonPrimitive?.contentOrNull
+                    val rawReplyText = assistantObj?.get("content")?.jsonPrimitive?.contentOrNull
                         ?: obj["reply"]?.jsonPrimitive?.contentOrNull
                         ?: obj["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
                         ?: obj["content"]?.jsonPrimitive?.contentOrNull
                         ?: return@use AiOutcome.Error(
-                            when (request.language) {
+                            message = when (request.language) {
                                 AppLanguage.AR -> "أعاد خادم AI VOLT رداً فارغاً."
                                 AppLanguage.FR -> "Le serveur AI VOLT a renvoyé une réponse vide."
                                 AppLanguage.EN -> "Empty reply from VOLT backend."
-                            }
+                            },
+                            errorKind = VoltErrorKind.EMPTY_RESPONSE,
                         )
                     val pendingObj = assistantObj?.get("action")?.takeUnless { it is JsonNull }?.jsonObject
                         ?: obj["pendingAction"]?.takeUnless { it is JsonNull }?.jsonObject
                     val pending = pendingObj?.let { p ->
                         val rawType = p["actionType"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                         if (rawType.isEmpty()) return@let null
+                        val payloadHash = p["payloadHash"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        val expiresAtMs = p["expiresAtMs"]?.jsonPrimitive?.longOrNull
+                        val serverStatus = p["status"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
                         VoltPendingAction(
                             id = p["id"]?.jsonPrimitive?.contentOrNull ?: "vact_srv",
                             actionType = rawType,
@@ -468,7 +508,21 @@ class RenderPathGateway(
                                 ?: "{}",
                             sensitive = p["sensitive"]?.jsonPrimitive?.booleanOrNull ?: false,
                             consumesQuota = p["consumesQuota"]?.jsonPrimitive?.booleanOrNull ?: true,
+                            payloadHash = payloadHash,
+                            expiresAtMs = expiresAtMs,
+                            serverStatus = serverStatus ?: if (payloadHash != null) "pending" else null,
+                            serverManaged = payloadHash != null,
                         )
+                    }
+                    // Client-side defense-in-depth: never display a misleading "Confirm" prompt without a real pending action object.
+                    val replyText = if (pending == null && looksLikeFakeConfirmation(rawReplyText)) {
+                        when (request.language) {
+                            AppLanguage.AR -> "لم يتم إنشاء بطاقة إجراء معلقة لهذا الطلب، لذا لا يوجد شيء جاهز للتأكيد بعد. يرجى توضيح التغيير المطلوب."
+                            AppLanguage.FR -> "Aucune action en attente n'a été créée pour cette demande, rien n'est donc prêt à confirmer. Précisez la modification souhaitée."
+                            AppLanguage.EN -> "No pending action card was created for this request, so nothing is ready to confirm yet. Please clarify the exact change you want."
+                        }
+                    } else {
+                        rawReplyText
                     }
                     val quotaObj = obj["actionQuota"]?.takeUnless { it is JsonNull }?.jsonObject
                     val serverDate = quotaObj?.get("date")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
@@ -492,20 +546,30 @@ class RenderPathGateway(
                 }
             }.getOrElse { ex ->
                 val isTimeout = ex is java.net.SocketTimeoutException
+                val isMalformed = ex is kotlinx.serialization.SerializationException || ex is IllegalArgumentException
                 AiOutcome.Unavailable(
-                    if (isTimeout) {
-                        when (request.language) {
+                    reason = when {
+                        isTimeout -> when (request.language) {
                             AppLanguage.AR -> "انتهت مهلة انتظار رد Gemini. يرجى المحاولة مرة أخرى."
                             AppLanguage.FR -> "Délai dépassé en attendant Gemini. Veuillez réessayer."
                             AppLanguage.EN -> "VOLT timed out waiting for Gemini. Please try again."
                         }
-                    } else {
-                        when (request.language) {
+                        isMalformed -> when (request.language) {
+                            AppLanguage.AR -> "وصلت استجابة غير صالحة من خادم AI VOLT. يرجى المحاولة مرة أخرى."
+                            AppLanguage.FR -> "Réponse invalide reçue du serveur AI VOLT. Veuillez réessayer."
+                            AppLanguage.EN -> "Received a malformed response from the VOLT backend. Please try again."
+                        }
+                        else -> when (request.language) {
                             AppLanguage.AR -> "تعذر الاتصال بخادم AI VOLT حالياً. يرجى المحاولة مرة أخرى بعد قليل."
                             AppLanguage.FR -> "Serveur AI VOLT inaccessible pour le moment. Veuillez réessayer."
                             AppLanguage.EN -> "VOLT backend unreachable (${ex.message ?: "network error"}). Please try again shortly."
                         }
-                    }
+                    },
+                    errorKind = when {
+                        isTimeout -> VoltErrorKind.TIMEOUT
+                        isMalformed -> VoltErrorKind.MALFORMED_OUTPUT
+                        else -> VoltErrorKind.NETWORK
+                    },
                 )
             }
         }
@@ -650,6 +714,14 @@ class RenderPathGateway(
         val obj = json.parseToJsonElement(body).jsonObject
         obj["error"]?.jsonPrimitive?.contentOrNull ?: obj["message"]?.jsonPrimitive?.contentOrNull ?: fallback
     }.getOrDefault(fallback)
+
+    private fun extractErrorCode(body: String): String? = runCatching {
+        json.parseToJsonElement(body).jsonObject["errorCode"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun extractRequestId(body: String): String? = runCatching {
+        json.parseToJsonElement(body).jsonObject["requestId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+    }.getOrNull()
 
     private suspend fun patchAccount(path: String, sessionToken: String, payload: String): RemoteAuthResponse =
         withContext(Dispatchers.IO) {
@@ -825,6 +897,44 @@ class RenderPathGateway(
             AppLanguage.FR -> "Le point d'accès AI VOLT (/api/volt/chat) est introuvable sur Path11 (HTTP 404). Veuillez redéployer auth-broker."
             AppLanguage.EN -> "AI VOLT endpoint (/api/volt/chat) was not found on Path11 (HTTP 404). Please redeploy the latest auth-broker update."
         }
+
+        internal fun formatVoltInFlightError(language: AppLanguage): String = when (language) {
+            AppLanguage.AR -> "لا يزال AI VOLT يعمل على طلبك السابق. يرجى الانتظار لحظة ثم المحاولة مرة أخرى."
+            AppLanguage.FR -> "AI VOLT traite encore votre demande précédente. Patientez un instant puis réessayez."
+            AppLanguage.EN -> "AI VOLT is still working on your previous request. Please wait a moment and try again."
+        }
+
+        internal fun mapVoltErrorKind(errorCode: String?, statusCode: Int): VoltErrorKind = when (errorCode?.trim()?.uppercase()) {
+            "MISSING_API_KEY" -> VoltErrorKind.MISSING_CONFIG
+            "PROVIDER_AUTH_ERROR" -> VoltErrorKind.PROVIDER_AUTH_ERROR
+            "MODEL_NOT_FOUND" -> VoltErrorKind.MODEL_NOT_FOUND
+            "PROVIDER_BAD_REQUEST", "VALIDATION_ERROR" -> VoltErrorKind.PROVIDER_BAD_REQUEST
+            "RATE_LIMITED" -> VoltErrorKind.RATE_LIMITED
+            "REQUEST_IN_FLIGHT" -> VoltErrorKind.REQUEST_IN_FLIGHT
+            "TIMEOUT" -> VoltErrorKind.TIMEOUT
+            "NETWORK_ERROR" -> VoltErrorKind.NETWORK
+            "EMPTY_RESPONSE" -> VoltErrorKind.EMPTY_RESPONSE
+            "SAFETY_BLOCKED" -> VoltErrorKind.SAFETY_BLOCKED
+            "MALFORMED_OUTPUT" -> VoltErrorKind.MALFORMED_OUTPUT
+            "PROVIDER_UNAVAILABLE" -> VoltErrorKind.PROVIDER_UNAVAILABLE
+            "ATTACHMENT_FORBIDDEN" -> VoltErrorKind.FORBIDDEN
+            else -> when (statusCode) {
+                400 -> VoltErrorKind.PROVIDER_BAD_REQUEST
+                401 -> VoltErrorKind.AUTH_REQUIRED
+                403 -> VoltErrorKind.FORBIDDEN
+                404 -> VoltErrorKind.NOT_FOUND
+                429 -> VoltErrorKind.RATE_LIMITED
+                502, 503, 504 -> VoltErrorKind.PROVIDER_UNAVAILABLE
+                else -> VoltErrorKind.UNKNOWN
+            }
+        }
+
+        private val FAKE_CONFIRMATION_RE = Regex(
+            """(?:i['’]?(?:ve| have)\s+prepared\s+(?:this|the|your)\s+action|ready\s+(?:for|to)\s+confirm|tap\s+confirm|press\s+confirm|click\s+confirm|please\s+confirm\s+(?:this|the|below)|confirm\s+below|تم\s+تجهيز\s+(?:هذا\s+)?الإجراء|جاهز\s+للتأكيد|اضغط\s+(?:على\s+)?تأكيد|يرجى\s+التأكيد|pr[êe]t\s+[àa]\s+confirmer|appuyez\s+sur\s+confirmer|veuillez\s+confirmer\s+(?:cette\s+action|ci-dessous))""",
+            RegexOption.IGNORE_CASE,
+        )
+
+        internal fun looksLikeFakeConfirmation(text: String): Boolean = FAKE_CONFIRMATION_RE.containsMatchIn(text)
 
         internal fun parseVoltMood(raw: String?, hasPending: Boolean): VoltMood = when (raw?.trim()?.lowercase()) {
             "greeting" -> VoltMood.GREETING

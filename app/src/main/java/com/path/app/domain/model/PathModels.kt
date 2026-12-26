@@ -466,6 +466,11 @@ data class VoltPendingAction(
     val confirmed: Boolean = false,
     val sensitive: Boolean = false,
     val consumesQuota: Boolean = true,
+    val payloadHash: String? = null,
+    val expiresAtMs: Long? = null,
+    val serverStatus: String? = null,
+    val executionToken: String? = null,
+    val serverManaged: Boolean = false,
 )
 
 @Serializable
