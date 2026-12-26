@@ -17,9 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +68,7 @@ fun VoltAssistantOverlay(
     var stagedAttachment by remember { mutableStateOf<VoltAttachmentMeta?>(null) }
     var stagedText by remember { mutableStateOf<String?>(null) }
     var attachmentNote by remember { mutableStateOf<String?>(null) }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     val today = com.path.app.data.repository.VoltActionCatalog.utcToday()
     val usedToday = if (snapshot.voltActionDate == today) snapshot.voltActionsUsedToday else 0
@@ -116,9 +119,80 @@ fun VoltAssistantOverlay(
                     )
                 }
             }
-            IconButton(onClick = { scope.launch { vm.repository.clearVoltHistory() } }) {
-                Icon(Icons.Default.DeleteSweep, contentDescription = lang.tx("Clear history", "مسح السجل", "Effacer l'historique"), tint = colors.textMuted)
+            IconButton(
+                onClick = { showClearHistoryDialog = true },
+                enabled = snapshot.voltMessages.isNotEmpty() && !ui.isClearingVoltHistory,
+                modifier = Modifier.testTag("volt_clear_history_button"),
+            ) {
+                Icon(
+                    Icons.Default.DeleteSweep,
+                    contentDescription = lang.tx("Clear history", "مسح السجل", "Effacer l'historique"),
+                    tint = if (snapshot.voltMessages.isNotEmpty() && !ui.isClearingVoltHistory) colors.textMuted else colors.border,
+                )
             }
+        }
+
+        if (showClearHistoryDialog) {
+            val messageCount = snapshot.voltMessages.size
+            AlertDialog(
+                onDismissRequest = {
+                    if (!ui.isClearingVoltHistory) showClearHistoryDialog = false
+                },
+                containerColor = colors.surface,
+                titleContentColor = colors.textPrimary,
+                textContentColor = colors.textMuted,
+                title = {
+                    Text(
+                        lang.tx(
+                            "Clear VOLT History?",
+                            "مسح سجل محادثة VOLT؟",
+                            "Effacer l'historique VOLT ?",
+                        ),
+                        fontFamily = PathThemeTokens.displayFont,
+                        fontWeight = FontWeight.Bold,
+                    )
+                },
+                text = {
+                    Text(
+                        lang.tx(
+                            "This will permanently delete all $messageCount saved VOLT message(s) from this device and your synced history. This action cannot be undone.",
+                            "سيؤدي هذا إلى حذف جميع رسائل VOLT المحفوظة ($messageCount) نهائياً من هذا الجهاز ومن سجلك المتزامن. لا يمكن التراجع عن هذا الإجراء.",
+                            "Cela supprimera définitivement les $messageCount message(s) VOLT enregistrés de cet appareil et de votre historique synchronisé. Cette action est irréversible.",
+                        ),
+                        fontSize = 13.5.sp,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !ui.isClearingVoltHistory,
+                        modifier = Modifier.testTag("volt_clear_history_confirm_button"),
+                        onClick = {
+                            if (!ui.isClearingVoltHistory) {
+                                showClearHistoryDialog = false
+                                vm.clearVoltHistory()
+                            }
+                        },
+                    ) {
+                        Text(
+                            lang.tx("Confirm", "تأكيد", "Confirmer"),
+                            color = colors.errorText,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !ui.isClearingVoltHistory,
+                        modifier = Modifier.testTag("volt_clear_history_cancel_button"),
+                        onClick = { showClearHistoryDialog = false },
+                    ) {
+                        Text(
+                            lang.tx("Cancel", "إلغاء", "Annuler"),
+                            color = colors.textPrimary,
+                        )
+                    }
+                },
+            )
         }
 
         ui.feedbackError?.let {
@@ -175,7 +249,44 @@ fun VoltAssistantOverlay(
                         m.pendingAction?.let { act ->
                             val status = act.serverStatus
                             if (act.confirmed || status == "succeeded") {
-                                PathBadge("✓ ${lang.tx("Action applied", "تم التنفيذ", "Action appliquée")}", tone = colors.success)
+                                val (badgeText, badgeTone) = when (act.syncStatus) {
+                                    VoltSyncStatus.SYNCED -> lang.tx(
+                                        "✓ Applied & synced",
+                                        "✓ تم التنفيذ والمزامنة",
+                                        "✓ Appliqué et synchronisé",
+                                    ) to colors.success
+                                    VoltSyncStatus.SYNC_PENDING -> lang.tx(
+                                        "✓ Applied locally — sync pending",
+                                        "✓ تم محلياً — المزامنة معلّقة",
+                                        "✓ Appliqué localement — synchro en attente",
+                                    ) to PathPalette.Yellow
+                                    VoltSyncStatus.SYNC_FAILED -> lang.tx(
+                                        "⚠ Applied locally — sync failed",
+                                        "⚠ تم محلياً — فشلت المزامنة",
+                                        "⚠ Appliqué localement — échec synchro",
+                                    ) to colors.errorText
+                                    VoltSyncStatus.VERIFICATION_PENDING -> lang.tx(
+                                        "⏳ Verification pending",
+                                        "⏳ التحقق قيد الانتظار",
+                                        "⏳ Vérification en attente",
+                                    ) to PathPalette.Yellow
+                                    VoltSyncStatus.LOCAL_ONLY -> lang.tx(
+                                        "✓ Applied locally",
+                                        "✓ تم التنفيذ محلياً",
+                                        "✓ Appliqué localement",
+                                    ) to colors.success
+                                    VoltSyncStatus.NOT_APPLICABLE -> lang.tx(
+                                        "✓ Done",
+                                        "✓ تم",
+                                        "✓ Terminé",
+                                    ) to colors.success
+                                    else -> lang.tx(
+                                        "✓ Action applied",
+                                        "تم التنفيذ",
+                                        "Action appliquée",
+                                    ) to colors.success
+                                }
+                                PathBadge(badgeText, tone = badgeTone)
                             } else if (status in setOf("expired", "cancelled", "failed")) {
                                 val badgeText = when (status) {
                                     "expired" -> lang.tx("Expired · 0 quota", "منتهي الصلاحية · 0 رصيد", "Expiré · 0 quota")
@@ -187,8 +298,9 @@ fun VoltAssistantOverlay(
                                 val preview = remember(act, snapshot, lang) {
                                     VoltActionPreviewBuilder.build(act, snapshot, lang)
                                 }
-                                val isExecuting = m.id in ui.inFlightVoltActionIds || status == "executing"
-                                val needsReconciliation = status == "reconciliation_required"
+                                val isInFlightHere = m.id in ui.inFlightVoltActionIds
+                                val isExecuting = isInFlightHere || status == "executing"
+                                val needsReconciliation = status == "reconciliation_required" || (status == "executing" && !isInFlightHere)
                                 val blockedOffline = preview.requiresInternet && !isOnline
 
                                 Column(

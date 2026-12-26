@@ -13,6 +13,29 @@ export type VoltPendingActionStatus =
   | "expired"
   | "reconciliation_required";
 
+export type VoltSyncStatus =
+  | "not_applicable"
+  | "local_only"
+  | "verification_pending"
+  | "sync_pending"
+  | "synced"
+  | "sync_failed"
+  | "reconciliation_required";
+
+export const VALID_VOLT_SYNC_STATUSES: ReadonlySet<VoltSyncStatus> = new Set([
+  "not_applicable",
+  "local_only",
+  "verification_pending",
+  "sync_pending",
+  "synced",
+  "sync_failed",
+  "reconciliation_required",
+]);
+
+export function isValidVoltSyncStatus(raw: unknown): raw is VoltSyncStatus {
+  return typeof raw === "string" && VALID_VOLT_SYNC_STATUSES.has(raw as VoltSyncStatus);
+}
+
 export interface VoltPendingActionLedgerRecord {
   actionId: string;
   uid: string;
@@ -36,6 +59,9 @@ export interface VoltPendingActionLedgerRecord {
   quotaEventId?: string;
   countUsedAfter?: number;
   failureReason?: string;
+  syncStatus?: VoltSyncStatus;
+  localVerified?: boolean;
+  cloudVerified?: boolean;
 }
 
 export interface CreateLedgerActionInput {
@@ -103,6 +129,9 @@ export type CompleteLedgerOutcome =
       countUsed: number;
       limit: number;
       quotaEventId: string | null;
+      syncStatus?: VoltSyncStatus;
+      localVerified?: boolean;
+      cloudVerified?: boolean;
     }
   | {
       ok: false;
@@ -160,6 +189,9 @@ export type GetLedgerActionOutcome =
         quotaDate: string | null;
         countUsedAfter: number | null;
         failureReason: string | null;
+        syncStatus: VoltSyncStatus | null;
+        localVerified: boolean | null;
+        cloudVerified: boolean | null;
       };
     }
   | {

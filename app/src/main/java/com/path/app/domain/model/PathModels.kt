@@ -458,6 +458,41 @@ data class VoltAttachmentMeta(
 )
 
 @Serializable
+enum class VoltSyncStatus {
+    NOT_APPLICABLE,
+    LOCAL_ONLY,
+    VERIFICATION_PENDING,
+    SYNC_PENDING,
+    SYNCED,
+    SYNC_FAILED,
+    RECONCILIATION_REQUIRED,
+    ;
+
+    fun toWireValue(): String = when (this) {
+        NOT_APPLICABLE -> "not_applicable"
+        LOCAL_ONLY -> "local_only"
+        VERIFICATION_PENDING -> "verification_pending"
+        SYNC_PENDING -> "sync_pending"
+        SYNCED -> "synced"
+        SYNC_FAILED -> "sync_failed"
+        RECONCILIATION_REQUIRED -> "reconciliation_required"
+    }
+
+    companion object {
+        fun fromWireValue(raw: String?): VoltSyncStatus? = when (raw?.trim()?.lowercase()) {
+            "not_applicable" -> NOT_APPLICABLE
+            "local_only" -> LOCAL_ONLY
+            "verification_pending" -> VERIFICATION_PENDING
+            "sync_pending" -> SYNC_PENDING
+            "synced" -> SYNCED
+            "sync_failed" -> SYNC_FAILED
+            "reconciliation_required" -> RECONCILIATION_REQUIRED
+            else -> null
+        }
+    }
+}
+
+@Serializable
 data class VoltPendingAction(
     val id: String,
     val actionType: String,
@@ -471,6 +506,10 @@ data class VoltPendingAction(
     val serverStatus: String? = null,
     val executionToken: String? = null,
     val serverManaged: Boolean = false,
+    val syncStatus: VoltSyncStatus? = null,
+    val localVerified: Boolean = false,
+    val cloudVerified: Boolean = false,
+    val lastSyncError: String? = null,
 )
 
 @Serializable

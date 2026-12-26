@@ -148,6 +148,30 @@ export const VOLT_ACTION_CATALOG: readonly VoltActionDefinition[] = [
     description: "Unblock a previously blocked user",
     paramHint: '{"userId":"string","username":"string"}',
   },
+  {
+    actionType: "clear_volt_history",
+    roles: ALL_ROLES,
+    consumesQuota: false,
+    sensitive: "sensitive",
+    description: "Clear saved VOLT conversation history (requires confirmation)",
+    paramHint: "{}",
+  },
+  {
+    actionType: "navigate_to_screen",
+    roles: ALL_ROLES,
+    consumesQuota: false,
+    sensitive: "standard",
+    description: "Open a safe in-app PATH screen or tab allowed for the user's role",
+    paramHint: '{"destination":"home|insights|lock|groups|profile|settings|planner|study_plan|classrooms|challenges|notifications|search|scanner|achievements|classes|assignments|smartmark|question_bank|children|progress"}',
+  },
+  {
+    actionType: "query_path_summary",
+    roles: ALL_ROLES,
+    consumesQuota: false,
+    sensitive: "standard",
+    description: "Read-only structured summary of real PATH data for the user's role",
+    paramHint: '{"topic":"overview|notifications|settings|sync_status|tasks|focus_progress|study_plans|challenges|classrooms|friends|groups|path_lock|smartmark|question_bank|pending_grading|linked_children|low_mark_alerts|weekly_reports"}',
+  },
 
   // Daily Planner, Task Notes, Focus Timer & Study Plans (Student)
   {
@@ -335,8 +359,8 @@ export const VOLT_ACTION_CATALOG: readonly VoltActionDefinition[] = [
     roles: STUDENT_AND_TEACHER,
     consumesQuota: true,
     sensitive: "standard",
-    description: "Send a message or announcement in a classroom chat",
-    paramHint: '{"classroomId":"string","classroomName":"string","text":"string"}',
+    description: "Send a message or announcement in a classroom chat (optional metadata-only attachmentName)",
+    paramHint: '{"classroomId":"string","classroomName":"string","text":"string","attachmentName":"filename.pdf"}',
   },
   {
     actionType: "submit_homework",
@@ -418,6 +442,14 @@ export const VOLT_ACTION_CATALOG: readonly VoltActionDefinition[] = [
     description: "Create a planner challenge with friends",
     paramHint: '{"title":"string","format":"1v1"|"1v1v1"|"1v1v1v1","durationDays":1..30,"participantNames":["string"]}',
   },
+  {
+    actionType: "create_challenge_from_template",
+    roles: STUDENT_ONLY,
+    consumesQuota: true,
+    sensitive: "standard",
+    description: "Create a challenge from a built-in PATH template (tpl_sprint_1, tpl_focus_3, tpl_week_7, tpl_habit_14, tpl_month_30)",
+    paramHint: '{"templateId":"string","templateTitle":"string","title":"string","participantNames":["string"]}',
+  },
 
   // Teacher-only Classroom, Homework, Exam, SmartMark & Question Bank
   {
@@ -449,8 +481,8 @@ export const VOLT_ACTION_CATALOG: readonly VoltActionDefinition[] = [
     roles: TEACHER_ONLY,
     consumesQuota: true,
     sensitive: "standard",
-    description: "Assign new homework in a classroom",
-    paramHint: '{"classroomId":"string","classroomName":"string","title":"string","description":"string","dueDate":"YYYY-MM-DD","totalMarks":1..1000}',
+    description: "Assign new homework in a classroom (optional metadata-only attachmentName)",
+    paramHint: '{"classroomId":"string","classroomName":"string","title":"string","description":"string","dueDate":"YYYY-MM-DD","totalMarks":1..1000,"attachmentName":"filename.pdf"}',
   },
   {
     actionType: "create_exam",
@@ -507,6 +539,22 @@ export const VOLT_ACTION_CATALOG: readonly VoltActionDefinition[] = [
     sensitive: "sensitive",
     description: "Release a graded SmartMark submission to the student",
     paramHint: '{"assignmentId":"string","assignmentTitle":"string","submissionId":"string","studentName":"string"}',
+  },
+  {
+    actionType: "add_smartmark_submission",
+    roles: STUDENT_AND_TEACHER,
+    consumesQuota: true,
+    sensitive: "standard",
+    description: "Create a SmartMark submission record (teachers for classroom members; students for self only; optional metadata-only fileName)",
+    paramHint: '{"assignmentId":"string","assignmentTitle":"string","studentId":"string","studentName":"string","fileName":"filename.pdf"}',
+  },
+  {
+    actionType: "attach_smartmark_file_metadata",
+    roles: TEACHER_ONLY,
+    consumesQuota: true,
+    sensitive: "standard",
+    description: "Record SmartMark file metadata (no binary upload; max 10 MB; PDF/PNG/JPG/JPEG/DOC/DOCX)",
+    paramHint: '{"assignmentId":"string","assignmentTitle":"string","role":"mark_scheme|assignment_brief|question_paper|rubric|reference","fileName":"filename.pdf","mimeType":"application/pdf","sizeBytes":1..10485760}',
   },
   {
     actionType: "add_question_bank_entry",
@@ -574,6 +622,18 @@ const ACTION_ALIASES: Record<string, string> = {
   disable_path_lock: "open_path_lock_deactivate",
   turn_off_path_lock: "open_path_lock_deactivate",
   mark_all_read: "mark_all_notifications_read",
+  submit_smartmark: "add_smartmark_submission",
+  create_smartmark_submission: "add_smartmark_submission",
+  attach_smartmark_file: "attach_smartmark_file_metadata",
+  clear_chat_history: "clear_volt_history",
+  clear_conversation: "clear_volt_history",
+  open_screen: "navigate_to_screen",
+  go_to_screen: "navigate_to_screen",
+  open_tab: "navigate_to_screen",
+  get_summary: "query_path_summary",
+  read_summary: "query_path_summary",
+  launch_challenge_template: "create_challenge_from_template",
+  start_challenge_template: "create_challenge_from_template",
 };
 
 export function canonicalizeActionType(raw: string): string {
@@ -634,6 +694,37 @@ function cleanInt(val: unknown, min: number, max: number): number | undefined {
 }
 
 const ALLOWED_TASK_DURATION_MINUTES = new Set([60, 120, 180, 240]);
+const SMARTMARK_MAX_FILE_BYTES = 10 * 1024 * 1024;
+const SMARTMARK_ALLOWED_EXTS = new Set(["pdf", "png", "jpg", "jpeg", "doc", "docx"]);
+const SMARTMARK_FILE_ROLES = new Set(["mark_scheme", "assignment_brief", "question_paper", "rubric", "reference"]);
+const NAV_DESTINATIONS = new Set([
+  "home", "insights", "lock", "groups", "profile", "settings", "planner", "study_plan",
+  "classrooms", "challenges", "notifications", "search", "scanner", "achievements",
+  "classes", "assignments", "smartmark", "question_bank", "children", "progress",
+]);
+const QUERY_TOPICS = new Set([
+  "overview", "notifications", "settings", "sync_status",
+  "tasks", "focus_progress", "study_plans", "challenges", "classrooms", "friends", "groups", "path_lock",
+  "smartmark", "question_bank", "pending_grading",
+  "linked_children", "low_mark_alerts", "weekly_reports",
+]);
+
+function cleanSafeFileName(val: unknown, requireSmartMarkExt: boolean): string | null | undefined {
+  if (val === undefined || val === null) return undefined;
+  const raw = cleanStr(val, 200);
+  if (!raw) return undefined;
+  // Reject URLs, URI schemes, or path traversal — metadata-only names must never fake hosted files.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) || raw.includes(":") || raw.includes("..")) return null;
+  const base = raw.split(/[\\/]/).pop()?.trim() ?? "";
+  if (!base || base === "." || base === "..") return null;
+  if (requireSmartMarkExt) {
+    const dot = base.lastIndexOf(".");
+    if (dot <= 0 || dot === base.length - 1) return null;
+    const ext = base.slice(dot + 1).toLowerCase();
+    if (!SMARTMARK_ALLOWED_EXTS.has(ext)) return null;
+  }
+  return base.slice(0, 120);
+}
 
 function cleanStrictIntInRange(val: unknown, min: number, max: number): number | null {
   if (typeof val === "boolean" || val === null || val === undefined) return null;
@@ -1002,13 +1093,16 @@ function sanitizeNormalizedParams(
     }
     case "send_classroom_message": {
       const text = cleanStr(raw.text ?? raw.message, 1000);
-      if (!text) return null;
+      const attachmentName = cleanSafeFileName(raw.attachmentName, false);
+      if (attachmentName === null) return null;
+      if (!text && !attachmentName) return null;
       const classroomId = cleanStr(raw.classroomId, 128);
       const classroomName = cleanStr(raw.classroomName, 120);
       if (!classroomId && !classroomName) return null;
       if (classroomId) out.classroomId = classroomId;
       if (classroomName) out.classroomName = classroomName;
-      out.text = text;
+      if (text) out.text = text;
+      if (attachmentName) out.attachmentName = attachmentName;
       return out;
     }
     case "submit_homework": {
@@ -1107,6 +1201,65 @@ function sanitizeNormalizedParams(
       if (participants) out.participantNames = participants;
       return out;
     }
+    case "create_challenge_from_template": {
+      const templateId = cleanStr(raw.templateId, 64);
+      const templateTitle = cleanStr(raw.templateTitle, 100);
+      if (!templateId && !templateTitle) return null;
+      if (templateId) out.templateId = templateId;
+      if (templateTitle) out.templateTitle = templateTitle;
+      const title = cleanStr(raw.title, 120);
+      if (title) out.title = title;
+      const participants = cleanStringArray(raw.participantNames, 6, 80);
+      if (participants) out.participantNames = participants;
+      return out;
+    }
+    case "navigate_to_screen": {
+      const dest = cleanStr(raw.destination ?? raw.screen, 40)?.toLowerCase().replaceAll("-", "_").replaceAll(" ", "_");
+      if (!dest || !NAV_DESTINATIONS.has(dest)) return null;
+      out.destination = dest;
+      return out;
+    }
+    case "query_path_summary": {
+      const topic = cleanStr(raw.topic, 40)?.toLowerCase().replaceAll("-", "_").replaceAll(" ", "_") ?? "overview";
+      if (!QUERY_TOPICS.has(topic)) return null;
+      out.topic = topic;
+      return out;
+    }
+    case "add_smartmark_submission": {
+      const assignmentId = cleanStr(raw.assignmentId, 128);
+      const assignmentTitle = cleanStr(raw.assignmentTitle ?? raw.title, 120);
+      if (!assignmentId && !assignmentTitle) return null;
+      const studentId = cleanStr(raw.studentId, 128);
+      if (studentId && studentId.toLowerCase().startsWith("stu_")) return null;
+      const studentName = cleanStr(raw.studentName, 100);
+      const fileName = cleanSafeFileName(raw.fileName, true);
+      if (fileName === null) return null;
+      if (assignmentId) out.assignmentId = assignmentId;
+      if (assignmentTitle) out.assignmentTitle = assignmentTitle;
+      if (studentId) out.studentId = studentId;
+      if (studentName) out.studentName = studentName;
+      if (fileName) out.fileName = fileName;
+      return out;
+    }
+    case "attach_smartmark_file_metadata": {
+      const assignmentId = cleanStr(raw.assignmentId, 128);
+      const assignmentTitle = cleanStr(raw.assignmentTitle ?? raw.title, 120);
+      if (!assignmentId && !assignmentTitle) return null;
+      const fileName = cleanSafeFileName(raw.fileName, true);
+      if (!fileName) return null;
+      const role = cleanStr(raw.role, 32)?.toLowerCase() ?? "mark_scheme";
+      if (!SMARTMARK_FILE_ROLES.has(role)) return null;
+      const sizeBytes = cleanStrictIntInRange(raw.sizeBytes, 1, SMARTMARK_MAX_FILE_BYTES);
+      if (sizeBytes === null) return null;
+      const mimeType = cleanStr(raw.mimeType, 100) ?? "application/octet-stream";
+      if (assignmentId) out.assignmentId = assignmentId;
+      if (assignmentTitle) out.assignmentTitle = assignmentTitle;
+      out.role = role;
+      out.fileName = fileName;
+      out.mimeType = mimeType;
+      out.sizeBytes = sizeBytes;
+      return out;
+    }
     case "create_classroom": {
       const name = cleanStr(raw.name ?? raw.title, 100);
       if (!name) return null;
@@ -1136,6 +1289,8 @@ function sanitizeNormalizedParams(
       const title = cleanStr(raw.title, 120);
       const classroomId = cleanStr(raw.classroomId, 128);
       const classroomName = cleanStr(raw.classroomName, 120);
+      const attachmentName = cleanSafeFileName(raw.attachmentName, false);
+      if (attachmentName === null) return null;
       if (!title || (!classroomId && !classroomName)) return null;
       if (classroomId) out.classroomId = classroomId;
       if (classroomName) out.classroomName = classroomName;
@@ -1145,6 +1300,7 @@ function sanitizeNormalizedParams(
       const dueDate = cleanStr(raw.dueDate, 16);
       if (dueDate && DATE_RE.test(dueDate)) out.dueDate = dueDate;
       out.totalMarks = cleanNum(raw.totalMarks, 1, 1000) ?? 100;
+      if (attachmentName) out.attachmentName = attachmentName;
       return out;
     }
     case "create_exam": {
@@ -1316,6 +1472,7 @@ function sanitizeNormalizedParams(
     case "revoke_other_sessions":
     case "create_local_backup":
     case "sync_now":
+    case "clear_volt_history":
     case "toggle_planner_timer_pause":
     case "reset_planner_timer":
     case "activate_path_lock":
@@ -1407,6 +1564,12 @@ const ACTION_LABELS_BY_TYPE: Record<string, readonly [en: string, ar: string, fr
   approve_parent_invite: ["Approve parent link code", "الموافقة على ربط ولي الأمر", "Approuver le lien parent"],
   revoke_parent_link: ["Revoke parent monitoring link", "إلغاء ربط ولي الأمر", "Révoquer le lien parent"],
   acknowledge_low_mark_alert: ["Acknowledge low-mark alert", "تأكيد الاطلاع على تنبيه الدرجة المنخفضة", "Accuser réception de l'alerte"],
+  clear_volt_history: ["Clear VOLT conversation history", "مسح سجل محادثة VOLT", "Effacer l'historique VOLT"],
+  navigate_to_screen: ["Open PATH screen", "فتح شاشة داخل PATH", "Ouvrir un écran PATH"],
+  query_path_summary: ["Read PATH summary", "عرض ملخص بيانات PATH", "Lire le résumé PATH"],
+  create_challenge_from_template: ["Start challenge from template", "بدء تحدٍ من قالب جاهز", "Lancer un défi depuis un modèle"],
+  add_smartmark_submission: ["Add SmartMark submission", "إضافة تسليم SmartMark", "Ajouter une copie SmartMark"],
+  attach_smartmark_file_metadata: ["Record SmartMark file metadata", "تسجيل بيانات ملف SmartMark", "Enregistrer les métadonnées du fichier"],
   generate_weekly_parent_report: ["Generate weekly parent report", "إنشاء التقرير الأسبوعي لولي الأمر", "Générer le rapport hebdomadaire"],
 };
 
@@ -1497,6 +1660,27 @@ export function localizedActionSummary(
       break;
     case "create_parent_invite":
       if (s("studentUsername")) return tx(`Generate parent invite for @${s("studentUsername")}`, `إنشاء رمز ربط لولي الأمر للطالب @${s("studentUsername")}`, `Générer un code parent pour @${s("studentUsername")}`);
+      break;
+    case "navigate_to_screen":
+      if (s("destination")) return tx(`Open ${s("destination").replaceAll("_", " ")} screen`, `فتح شاشة ${s("destination").replaceAll("_", " ")}`, `Ouvrir l'écran ${s("destination").replaceAll("_", " ")}`);
+      break;
+    case "query_path_summary":
+      if (s("topic")) return tx(`Check ${s("topic").replaceAll("_", " ")} summary`, `عرض ملخص ${s("topic").replaceAll("_", " ")}`, `Consulter le résumé ${s("topic").replaceAll("_", " ")}`);
+      break;
+    case "create_challenge_from_template":
+      if (s("title") || s("templateTitle") || s("templateId")) {
+        const label = s("title") || s("templateTitle") || s("templateId");
+        return tx(`Start challenge from template "${label}"`, `بدء تحدٍ من قالب "${label}"`, `Lancer le défi « ${label} »`);
+      }
+      break;
+    case "attach_smartmark_file_metadata":
+      if (s("fileName")) return tx(`Record metadata for "${s("fileName")}"`, `تسجيل بيانات الملف "${s("fileName")}"`, `Enregistrer le fichier « ${s("fileName")} »`);
+      break;
+    case "add_smartmark_submission":
+      if (s("studentName") || s("assignmentTitle") || s("assignmentId")) {
+        const label = s("studentName") || s("assignmentTitle") || s("assignmentId");
+        return tx(`Add SmartMark submission (${label})`, `إضافة تسليم SmartMark (${label})`, `Ajouter une copie SmartMark (${label})`);
+      }
       break;
     default:
       break;

@@ -29,6 +29,7 @@ import {
   constantTimeTokenEquals,
   generateExecutionToken,
   generateServerActionId,
+  isValidVoltSyncStatus,
   VOLT_EXECUTION_LEASE_MS,
   VOLT_PENDING_ACTION_TTL_MS,
   type CancelLedgerOutcome,
@@ -38,6 +39,7 @@ import {
   type GetLedgerActionOutcome,
   type VoltPendingActionLedgerRecord,
   type VoltPendingActionStatus,
+  type VoltSyncStatus,
 } from "./voltLedger.js";
 
 export type {
@@ -804,6 +806,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
     if (parsedRole.role === null) {
       throw new Error(parsedRole.status === "invalid" ? "ROLE_INVALID" : "ROLE_REQUIRED");
     }
+    if (!isActionAllowedForRole(parsedRole.role, input.actionType)) {
+      throw new Error("ROLE_FORBIDDEN");
+    }
     const nowMs = input.nowMs ?? Date.now();
     const ttlMs = input.ttlMs ?? VOLT_PENDING_ACTION_TTL_MS;
     const canonicalParams = canonicalizeParamsJson(input.paramsJson);
@@ -822,7 +827,7 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
     const record: VoltPendingActionLedgerRecord = {
       actionId,
       uid: input.uid,
-      role: input.role,
+      role: parsedRole.role,
       actionType: input.actionType,
       title: input.title,
       summary: input.summary,
@@ -1115,6 +1120,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
     executionToken: string;
     outcome: "succeeded" | "failed" | "reconciliation_required";
     failureReason?: string;
+    syncStatus?: VoltSyncStatus;
+    localVerified?: boolean;
+    cloudVerified?: boolean;
     nowMs?: number;
   }): Promise<CompleteLedgerOutcome> {
     const nowMs = input.nowMs ?? Date.now();
@@ -1173,6 +1181,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
           countUsed: typeof data.countUsedAfter === "number" ? data.countUsedAfter : currentUsed,
           limit: VOLT_DAILY_ACTION_LIMIT,
           quotaEventId: data.quotaEventId ?? null,
+          ...(data.syncStatus ? { syncStatus: data.syncStatus } : {}),
+          ...(typeof data.localVerified === "boolean" ? { localVerified: data.localVerified } : {}),
+          ...(typeof data.cloudVerified === "boolean" ? { cloudVerified: data.cloudVerified } : {}),
         };
       }
 
@@ -1194,12 +1205,38 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
         typeof input.failureReason === "string" ? input.failureReason.trim().slice(0, 240) : undefined;
       const nowTs = FieldValue.serverTimestamp();
 
+      const normalizedSyncStatus: VoltSyncStatus | undefined =
+        input.outcome === "reconciliation_required"
+          ? "reconciliation_required"
+          : input.syncStatus && isValidVoltSyncStatus(input.syncStatus)
+            ? input.syncStatus
+            : undefined;
+      const normalizedLocalVerified: boolean | undefined =
+        typeof input.localVerified === "boolean"
+          ? input.localVerified
+          : input.outcome === "failed"
+            ? false
+            : undefined;
+      const normalizedCloudVerified: boolean | undefined =
+        input.outcome === "succeeded" && normalizedSyncStatus === "synced"
+          ? input.cloudVerified === true
+          : input.outcome === "failed" || input.outcome === "reconciliation_required" || normalizedSyncStatus !== undefined
+            ? false
+            : undefined;
+
+      const verificationPatch = {
+        ...(normalizedSyncStatus ? { syncStatus: normalizedSyncStatus } : {}),
+        ...(normalizedLocalVerified !== undefined ? { localVerified: normalizedLocalVerified } : {}),
+        ...(normalizedCloudVerified !== undefined ? { cloudVerified: normalizedCloudVerified } : {}),
+      };
+
       if (input.outcome === "failed" || input.outcome === "reconciliation_required") {
         tx.update(actionRef, {
           status: input.outcome,
           quotaConsumed: false,
           countUsedAfter: currentUsed,
           ...(safeReason ? { failureReason: safeReason } : {}),
+          ...verificationPatch,
           updatedAtMs: nowMs,
           updatedAt: nowTs,
         });
@@ -1213,6 +1250,32 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
           countUsed: currentUsed,
           limit: VOLT_DAILY_ACTION_LIMIT,
           quotaEventId: null,
+          ...verificationPatch,
+        };
+      }
+
+      // Reject missing or unverified success commits (never charge quota or mark succeeded without explicit localVerified === true).
+      if (input.localVerified !== true || normalizedSyncStatus === "reconciliation_required") {
+        tx.update(actionRef, {
+          status: "reconciliation_required",
+          quotaConsumed: false,
+          countUsedAfter: currentUsed,
+          failureReason: safeReason ?? (input.localVerified === undefined ? "missing_local_verification" : "unverified_outcome"),
+          syncStatus: "reconciliation_required",
+          localVerified: false,
+          cloudVerified: false,
+          updatedAtMs: nowMs,
+          updatedAt: nowTs,
+        });
+        return {
+          ok: false,
+          status: 409,
+          errorCode: "RECONCILIATION_REQUIRED",
+          actionStatus: "reconciliation_required",
+          date: quotaDate,
+          countUsed: currentUsed,
+          limit: VOLT_DAILY_ACTION_LIMIT,
+          error: "Unverified action outcome cannot be finalized as succeeded.",
         };
       }
 
@@ -1222,6 +1285,7 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
           status: "succeeded",
           quotaConsumed: false,
           countUsedAfter: currentUsed,
+          ...verificationPatch,
           updatedAtMs: nowMs,
           updatedAt: nowTs,
         });
@@ -1235,6 +1299,7 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
           countUsed: currentUsed,
           limit: VOLT_DAILY_ACTION_LIMIT,
           quotaEventId: null,
+          ...verificationPatch,
         };
       }
 
@@ -1307,6 +1372,7 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
         quotaConsumed: true,
         quotaEventId: data.actionId,
         countUsedAfter: nextCount,
+        ...verificationPatch,
         updatedAtMs: nowMs,
         updatedAt: nowTs,
       });
@@ -1321,6 +1387,7 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
         countUsed: nextCount,
         limit: VOLT_DAILY_ACTION_LIMIT,
         quotaEventId: data.actionId,
+        ...verificationPatch,
       };
     });
   }
@@ -1501,6 +1568,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
           quotaDate: data.quotaDate ?? null,
           countUsedAfter: typeof data.countUsedAfter === "number" ? data.countUsedAfter : null,
           failureReason,
+          syncStatus: data.syncStatus ?? null,
+          localVerified: typeof data.localVerified === "boolean" ? data.localVerified : null,
+          cloudVerified: typeof data.cloudVerified === "boolean" ? data.cloudVerified : null,
         },
       };
     });

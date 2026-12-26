@@ -418,6 +418,40 @@ object VoltActionPreviewBuilder {
             "Builds a weekly summary report for a linked student.", "يعدّ تقريراً أسبوعياً للطالب المرتبط.", "Génère un résumé hebdomadaire pour l'élève lié.",
             "Generate report", "إنشاء تقرير", "Générer",
         ),
+
+        // Stage 2E additions
+        "clear_volt_history" to ActionMeta(
+            "Clear VOLT History", "مسح سجل محادثة VOLT", "Effacer l'historique VOLT",
+            "Deletes all messages in your VOLT conversation history.", "يمسح جميع رسائل سجل محادثة VOLT الخاصة بك.", "Supprime tous les messages de votre historique VOLT.",
+            "Delete history", "مسح السجل", "Effacer",
+        ),
+        "navigate_to_screen" to ActionMeta(
+            "Open PATH Screen", "فتح شاشة داخل PATH", "Ouvrir un écran PATH",
+            "Opens an allowed screen inside PATH without modifying data.", "يفتح شاشة مسموحاً بها داخل PATH دون تعديل البيانات.", "Ouvre un écran autorisé dans PATH sans modifier les données.",
+            "Navigate (read-only)", "انتقال (قراءة فقط)", "Navigation (lecture seule)",
+            modifiesData = false,
+        ),
+        "query_path_summary" to ActionMeta(
+            "Read PATH Summary", "عرض ملخص بيانات PATH", "Lire le résumé PATH",
+            "Reads a live summary of your own PATH records without modifying data.", "يعرض ملخصاً مباشراً لبياناتك دون أي تعديل.", "Lit un résumé de vos données PATH sans modification.",
+            "Read summary", "قراءة ملخص", "Lire le résumé",
+            modifiesData = false,
+        ),
+        "create_challenge_from_template" to ActionMeta(
+            "Start Challenge from Template", "بدء تحدٍ من قالب جاهز", "Lancer un défi depuis un modèle",
+            "Creates a new study challenge using a built-in PATH template.", "ينشئ تحدياً دراسياً جديداً باستخدام أحد القوالب الجاهزة.", "Crée un défi d'étude à partir d'un modèle PATH intégré.",
+            "Create challenge", "إنشاء تحدٍ", "Créer un défi",
+        ),
+        "add_smartmark_submission" to ActionMeta(
+            "Add SmartMark Submission", "إضافة تسليم SmartMark", "Ajouter une copie SmartMark",
+            "Records a SmartMark submission for a real classroom member.", "يسجّل تسليم SmartMark لعضو فعلي في الفصل.", "Enregistre une copie SmartMark pour un élève de la classe.",
+            "Add submission", "إضافة تسليم", "Ajouter la copie",
+        ),
+        "attach_smartmark_file_metadata" to ActionMeta(
+            "Record SmartMark File Metadata", "تسجيل بيانات ملف SmartMark", "Enregistrer les métadonnées SmartMark",
+            "Records file metadata only (no binary upload) on your SmartMark assignment.", "يسجّل بيانات الملف الوصفية فقط (دون رفع ملف ثنائي).", "Enregistre uniquement les métadonnées du fichier (sans téléversement).",
+            "Record metadata", "تسجيل بيانات", "Enregistrer métadonnées",
+        ),
     )
 
     private val paramLabels: Map<String, Triple<String, String, String>> = mapOf(
@@ -522,6 +556,14 @@ object VoltActionPreviewBuilder {
         "questions" to Triple("Questions", "الأسئلة", "Questions"),
         "answers" to Triple("Answers", "الإجابات", "Réponses"),
         "extractedText" to Triple("Extracted Text", "النص المستخرج", "Texte extrait"),
+        "destination" to Triple("Destination", "الشاشة المستهدفة", "Destination"),
+        "templateId" to Triple("Template", "القالب", "Modèle"),
+        "templateTitle" to Triple("Template", "القالب", "Modèle"),
+        "attachmentName" to Triple("Attachment Metadata", "اسم المرفق", "Métadonnée pièce jointe"),
+        "fileName" to Triple("File Name", "اسم الملف", "Nom du fichier"),
+        "mimeType" to Triple("MIME Type", "نوع الملف", "Type MIME"),
+        "sizeBytes" to Triple("File Size", "حجم الملف", "Taille du fichier"),
+        "role" to Triple("File Role", "دور الملف", "Rôle du fichier"),
     )
 
     fun build(
@@ -535,10 +577,10 @@ object VoltActionPreviewBuilder {
 
         val isSupported = spec != null && meta != null
         val isAuthorized = spec != null && VoltActionCatalog.isAuthorized(spec, snapshot.currentUser?.role)
-        val consumesQuota = (spec?.consumesQuota ?: action.consumesQuota) && action.consumesQuota
+        val consumesQuota = spec?.consumesQuota ?: action.consumesQuota
         val sensitive = (spec?.sensitive ?: action.sensitive) || action.sensitive
         val modifiesData = meta?.modifiesData ?: true
-        val requiresInternet = consumesQuota && modifiesData
+        val requiresInternet = consumesQuota
 
         val (params, parseError) = parseParamsSafe(action.paramsJson, canonicalType)
         val (targetLabel, ambiguityError) = resolveTargetAndAmbiguity(
@@ -877,26 +919,39 @@ object VoltActionPreviewBuilder {
                 (alert?.assessmentTitle ?: alertId) to null
             }
             "generate_weekly_parent_report" -> {
-                val sid = params.str("studentId")
-                val activeLinks = snapshot.parentLinks.filter { it.status == "active" }
-                if (sid != null) {
-                    (activeLinks.firstOrNull { it.studentId == sid }?.studentName ?: sid) to null
-                } else if (activeLinks.size > 1) {
-                    null to ambiguous(lang.tx("linked student", "طالب مرتبط", "élève lié"))
-                } else {
-                    activeLinks.singleOrNull()?.studentName to null
+                when (
+                    val res = VoltActionCatalog.resolveWeeklyParentReportTarget(
+                        snapshot = snapshot,
+                        studentId = params.str("studentId"),
+                        studentName = params.str("studentName"),
+                    )
+                ) {
+                    is VoltActionCatalog.SingleTargetResolution.Found ->
+                        res.value.studentName.ifBlank { res.value.studentId } to null
+                    is VoltActionCatalog.SingleTargetResolution.Missing ->
+                        null to missing(lang.tx(res.targetNameEn, res.targetNameAr, res.targetNameFr))
+                    is VoltActionCatalog.SingleTargetResolution.NotFound ->
+                        null to res.detail
+                    is VoltActionCatalog.SingleTargetResolution.Ambiguous ->
+                        null to ambiguous(lang.tx("linked student", "طالب مرتبط", "élève lié"))
                 }
             }
             "claim_freedom_reward" -> {
-                val rid = params.str("rewardId")
-                val unclaimed = snapshot.plannerFreedomRewards.filter { !it.claimed }
-                if (rid != null) {
-                    val r = snapshot.plannerFreedomRewards.firstOrNull { it.id == rid }
-                    (r?.let { "${it.date} (${it.unlockedMinutes} min)" } ?: rid) to null
-                } else if (unclaimed.size > 1) {
-                    null to ambiguous(lang.tx("freedom reward", "مكافأة وقت حر", "récompense"))
-                } else {
-                    unclaimed.singleOrNull()?.let { "${it.date} (${it.unlockedMinutes} min)" } to null
+                when (
+                    val res = VoltActionCatalog.resolveFreedomRewardTarget(
+                        snapshot = snapshot,
+                        rewardId = params.str("rewardId"),
+                        date = params.str("date"),
+                    )
+                ) {
+                    is VoltActionCatalog.SingleTargetResolution.Found ->
+                        "${res.value.date} (${res.value.unlockedMinutes} min)" to null
+                    is VoltActionCatalog.SingleTargetResolution.Missing ->
+                        null to missing(lang.tx(res.targetNameEn, res.targetNameAr, res.targetNameFr))
+                    is VoltActionCatalog.SingleTargetResolution.NotFound ->
+                        null to res.detail
+                    is VoltActionCatalog.SingleTargetResolution.Ambiguous ->
+                        null to ambiguous(lang.tx("freedom reward", "مكافأة وقت حر", "récompense"))
                 }
             }
             "toggle_study_plan_topic" -> {
@@ -918,6 +973,111 @@ object VoltActionPreviewBuilder {
                 val code = params.str("code")
                 if (invId == null && code == null) null to missing(lang.tx("invite code", "رمز الدعوة", "code d'invitation"))
                 else (code ?: snapshot.classroomInvitations.firstOrNull { it.id == invId }?.code ?: invId) to null
+            }
+            "clear_volt_history" -> lang.tx(
+                "${snapshot.voltMessages.size} VOLT message(s)",
+                "${snapshot.voltMessages.size} رسالة VOLT",
+                "${snapshot.voltMessages.size} message(s) VOLT",
+            ) to null
+            "navigate_to_screen" -> {
+                val dest = params.str("destination")?.lowercase()?.replace('-', '_')?.replace(' ', '_')
+                    ?: return null to missing(lang.tx("screen destination", "الشاشة المستهدفة", "écran cible"))
+                val role = snapshot.currentUser?.role
+                val allowed = role?.let { VoltActionCatalog.navDestinationsByRole[it] }.orEmpty()
+                if (dest !in allowed) {
+                    null to lang.tx(
+                        "That screen is not available for your role.",
+                        "هذه الشاشة غير متاحة لدور حسابك.",
+                        "Cet écran n'est pas disponible pour votre rôle.",
+                    )
+                } else {
+                    dest.replace('_', ' ') to null
+                }
+            }
+            "query_path_summary" -> {
+                val topic = params.str("topic")?.lowercase()?.replace('-', '_')?.replace(' ', '_') ?: "overview"
+                val role = snapshot.currentUser?.role
+                val allowed = role?.let { VoltActionCatalog.queryTopicsByRole[it] }.orEmpty()
+                if (topic !in allowed) {
+                    null to lang.tx(
+                        "That summary topic is not available for your role.",
+                        "هذا الملخص غير متاح لدور حسابك.",
+                        "Ce résumé n'est pas disponible pour votre rôle.",
+                    )
+                } else {
+                    topic.replace('_', ' ') to null
+                }
+            }
+            "create_challenge_from_template" -> {
+                val (tpl, err) = matchOneOrReport(
+                    snapshot.challengeTemplates,
+                    params.str("templateId"), { it.id },
+                    params.str("templateTitle"), { it.title },
+                    "challenge template", "قالب تحدٍ", "modèle de défi",
+                    required = true,
+                )
+                (tpl?.title ?: params.str("templateTitle") ?: params.str("templateId")) to err
+            }
+            "add_smartmark_submission" -> {
+                val (assignment, err) = matchOneOrReport(
+                    snapshot.smartMarkAssignments,
+                    params.str("assignmentId"), { it.id },
+                    params.str("assignmentTitle") ?: params.str("title"), { it.title },
+                    "SmartMark assignment", "مهمة SmartMark", "devoir SmartMark",
+                    required = true,
+                )
+                if (err != null) return null to err
+                val studentId = params.str("studentId")
+                if (studentId != null && studentId.lowercase().startsWith("stu_")) {
+                    return null to lang.tx(
+                        "Placeholder student IDs are not allowed. Select a real classroom member.",
+                        "معرفات الطلاب التجريبية غير مسموح بها. اختر طالباً فعلياً في الفصل.",
+                        "Les identifiants élèves fictifs sont interdits.",
+                    )
+                }
+                val rawFile = params.str("fileName")
+                if (rawFile != null && VoltActionCatalog.sanitizeSafeFileName(rawFile, requireSmartMarkExt = true) == null) {
+                    return null to lang.tx(
+                        "Invalid SmartMark file name. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX (no URLs).",
+                        "اسم ملف SmartMark غير صالح. المسموح: PDF أو PNG أو JPG أو JPEG أو DOC أو DOCX.",
+                        "Nom de fichier SmartMark invalide.",
+                    )
+                }
+                if (snapshot.currentUser?.role == UserRole.TEACHER && assignment != null) {
+                    val cls = snapshot.classrooms.firstOrNull { it.id == assignment.classroomId }
+                    if (studentId == null && params.str("studentName") != null && cls != null) {
+                        val (_, sErr) = matchOneOrReport(
+                            cls.members,
+                            null, { it.userId },
+                            params.str("studentName"), { it.fullName.ifBlank { it.username } },
+                            "student", "طالب", "élève",
+                            required = true,
+                        )
+                        if (sErr != null) return null to sErr
+                    } else if (studentId == null && params.str("studentName") == null) {
+                        return null to missing(lang.tx("student", "طالب", "élève"))
+                    }
+                }
+                (assignment?.title ?: params.str("assignmentTitle") ?: params.str("assignmentId")) to null
+            }
+            "attach_smartmark_file_metadata" -> {
+                val (assignment, err) = matchOneOrReport(
+                    snapshot.smartMarkAssignments,
+                    params.str("assignmentId"), { it.id },
+                    params.str("assignmentTitle") ?: params.str("title"), { it.title },
+                    "SmartMark assignment", "مهمة SmartMark", "devoir SmartMark",
+                    required = true,
+                )
+                if (err != null) return null to err
+                val rawFile = params.str("fileName") ?: return null to missing(lang.tx("file name", "اسم الملف", "nom de fichier"))
+                if (VoltActionCatalog.sanitizeSafeFileName(rawFile, requireSmartMarkExt = true) == null) {
+                    return null to lang.tx(
+                        "Invalid SmartMark file name. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX (no URLs).",
+                        "اسم ملف SmartMark غير صالح. المسموح: PDF أو PNG أو JPG أو JPEG أو DOC أو DOCX.",
+                        "Nom de fichier SmartMark invalide.",
+                    )
+                }
+                (assignment?.title ?: params.str("assignmentTitle") ?: params.str("assignmentId")) to null
             }
             else -> null to null
         }
@@ -985,6 +1145,16 @@ object VoltActionPreviewBuilder {
                 "topicId" -> snapshot.studyPlanTopics.firstOrNull { it.id == clean }?.title ?: clean
                 "recommendationId" -> snapshot.revisionRecommendations.firstOrNull { it.id == clean }?.topic ?: clean
                 "appId" -> PathConstants.DEFAULT_MANAGED_APPS.firstOrNull { it.id.equals(clean, true) }?.name ?: clean
+                "templateId" -> snapshot.challengeTemplates.firstOrNull { it.id == clean }?.title ?: clean
+                "sizeBytes" -> {
+                    val bytes = clean.toLongOrNull()
+                    when {
+                        bytes == null -> clean
+                        bytes >= 1024 * 1024 -> String.format("%.1f MB", bytes / (1024.0 * 1024.0))
+                        bytes >= 1024 -> "${bytes / 1024} KB"
+                        else -> "$bytes B"
+                    }
+                }
                 "userId" -> snapshot.friends.firstOrNull { it.userId == clean }?.let { "@${it.username}" }
                     ?: snapshot.blockedUsers.firstOrNull { it.blockedUserId == clean }?.let { "@${it.blockedUsername}" }
                     ?: clean
@@ -1051,6 +1221,16 @@ object VoltActionPreviewBuilder {
         }
         when (canonicalType) {
             "delete_task" -> list += lang.tx("This task will be permanently deleted.", "سيتم حذف هذه المهمة نهائياً.", "Cette tâche sera supprimée définitivement.")
+            "clear_volt_history" -> list += lang.tx(
+                "All messages in this VOLT conversation will be permanently cleared.",
+                "سيتم مسح جميع رسائل محادثة VOLT نهائياً.",
+                "Tous les messages de cette conversation VOLT seront supprimés définitivement.",
+            )
+            "attach_smartmark_file_metadata" -> list += lang.tx(
+                "Records file metadata only — no binary file is uploaded to cloud storage.",
+                "يسجّل بيانات الملف فقط — لا يتم رفع ملف ثنائي إلى التخزين السحابي.",
+                "Enregistre uniquement les métadonnées — aucun fichier binaire n'est téléversé.",
+            )
             "open_path_lock_deactivate" -> list += lang.tx("PATH LOCK stays active until you complete the verification paragraph and 10s countdown.", "يبقى PATH LOCK مفعّلاً حتى تُكمل نص التحقق والعد التنازلي (10 ثوانٍ).", "PATH LOCK reste actif jusqu'à la fin du texte et du compte à rebours.")
             "revoke_parent_link" -> list += lang.tx("Parent read-only monitoring access will be revoked.", "سيتم إنهاء وصول ولي الأمر للمتابعة.", "L'accès parental sera révoqué.")
             "approve_parent_invite" -> list += lang.tx("Grants this parent read-only monitoring of your progress.", "يمنح ولي الأمر صلاحية متابعة للقراءة فقط.", "Accorde au parent un suivi en lecture seule.")

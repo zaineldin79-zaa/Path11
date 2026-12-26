@@ -140,8 +140,8 @@ private fun PathRootApp(vm: PathViewModel) {
                             }
                         }
 
-                        // Floating 2D VOLT assistant launcher for Students & Teachers
-                        if (role != UserRole.PARENT && ui.overlay == SubOverlay.NONE) {
+                        // Floating 2D VOLT assistant launcher for Students, Teachers, and Parents
+                        if (ui.overlay == SubOverlay.NONE) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)

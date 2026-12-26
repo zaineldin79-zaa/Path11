@@ -9,6 +9,7 @@ import com.path.app.data.remote.RenderPathGateway
 import com.path.app.data.repository.DefaultPathRepository
 import com.path.app.data.repository.VoltActionCatalog
 import com.path.app.data.repository.VoltActionExecutor
+import com.path.app.data.repository.VoltActionPreviewBuilder
 import com.path.app.domain.model.*
 import com.path.app.domain.pathlock.PathLockPermissionStatus
 import com.path.app.domain.repository.PathResult
@@ -29,6 +30,7 @@ class Stage2CSecurityAndValidationTest {
         dir: File,
         snapshot: PathAppSnapshot,
         perms: () -> PathLockPermissionStatus = { PathLockPermissionStatus() },
+        networkAvailableProvider: (() -> Boolean)? = null,
     ): DefaultPathRepository {
         val store = LocalPathStore(dir)
         runBlocking { store.save(snapshot) }
@@ -38,6 +40,7 @@ class Stage2CSecurityAndValidationTest {
             brokerClient = PathAuthBrokerClient(baseUrl = ""),
             activeFirebaseUidProvider = { snapshot.currentUser?.id },
             pathLockPermissionCheck = perms,
+            networkAvailableProvider = networkAvailableProvider,
         )
     }
 
@@ -380,5 +383,62 @@ class Stage2CSecurityAndValidationTest {
         val validSub = repoA.addSmartMarkSubmission("sma_a", "usr_real_member", "Ali", null)
         assertTrue(validSub is PathResult.Success)
         assertEquals("usr_real_member", (validSub as PathResult.Success).value.studentId)
+    }
+
+    @Test
+    fun tamperedConsumesQuotaFlag_cannotBypassPreviewOfflineOrQuotaPolicy() = runBlocking {
+        val student = UserProfile(id = "u_stu", username = "student", email = "s@path.test", fullName = "Student", role = UserRole.STUDENT)
+        val today = LocalDate.now().toString()
+        val task = PlannerTask("t_1", "u_stu", "Chemistry Notes", scheduledDate = today, durationMinutes = 60)
+
+        // Tampered paid action pretending consumesQuota = false
+        val tamperedDelete = VoltPendingAction(
+            id = "act_tampered",
+            actionType = "delete_task",
+            summary = "Delete Chemistry Notes",
+            paramsJson = """{"taskId":"t_1"}""",
+            consumesQuota = false,
+            sensitive = true,
+        )
+        val msg = VoltMessage(
+            id = "msg_tampered",
+            role = "assistant",
+            content = "Confirm delete?",
+            pendingAction = tamperedDelete,
+        )
+        val offlineSnap = PathAppSnapshot(
+            currentUser = student,
+            tasks = listOf(task),
+            voltMessages = listOf(msg),
+        )
+
+        // Preview must follow canonical catalog: delete_task still consumes quota and requires internet
+        val deletePreview = VoltActionPreviewBuilder.build(tamperedDelete, offlineSnap)
+        assertTrue(deletePreview.consumesQuota)
+        assertTrue(deletePreview.requiresInternet)
+
+        // Offline confirm must block the tampered delete_task without mutating tasks
+        val offlineRepo = newRepo(
+            tempFolder.newFolder("tampered_quota_offline"),
+            offlineSnap,
+            networkAvailableProvider = { false },
+        )
+        offlineRepo.hydrate()
+        val offlineConfirm = offlineRepo.confirmVoltPendingActionWithOutcome("msg_tampered")
+        assertTrue(offlineConfirm is PathResult.Error)
+        assertTrue((offlineConfirm as PathResult.Error).isOffline)
+        assertEquals(1, offlineRepo.snapshot.value.tasks.size)
+
+        // Free action with default consumesQuota = true still resolves as free via canonical catalog
+        val freeAction = VoltPendingAction(
+            id = "act_free",
+            actionType = "sync_now",
+            summary = "Sync Now",
+            paramsJson = "{}",
+            consumesQuota = true,
+        )
+        val freePreview = VoltActionPreviewBuilder.build(freeAction, offlineSnap)
+        assertFalse(freePreview.consumesQuota)
+        assertFalse(freePreview.requiresInternet)
     }
 }

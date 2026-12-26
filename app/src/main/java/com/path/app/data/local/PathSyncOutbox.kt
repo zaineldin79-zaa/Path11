@@ -75,6 +75,7 @@ class PathSyncOutbox(
         action: String,
         payloadJson: String = "{}",
         lastError: String? = null,
+        permanentFailure: Boolean = false,
     ): PendingCloudMutation = mutex.withLock {
         val now = clockMs()
         val rec = PendingCloudMutation(
@@ -83,8 +84,9 @@ class PathSyncOutbox(
             entityId = entityId,
             action = action,
             payloadJson = payloadJson,
-            attempts = 0,
+            attempts = if (permanentFailure) 1 else 0,
             nextRetryAtMs = now + BACKOFF_MS.first(),
+            permanentFailure = permanentFailure,
             lastError = lastError,
             createdAtMs = now,
         )
@@ -98,6 +100,16 @@ class PathSyncOutbox(
         val remaining = loadUnlocked().filterNot { it.ownerUid == ownerUid }
         saveUnlocked(remaining)
     }
+
+    suspend fun removeMatching(predicate: (PendingCloudMutation) -> Boolean): List<PendingCloudMutation> =
+        mutex.withLock {
+            val all = loadUnlocked()
+            val removed = all.filter(predicate)
+            if (removed.isNotEmpty()) {
+                saveUnlocked(all.filterNot(predicate))
+            }
+            removed
+        }
 
     suspend fun clearAll() = mutex.withLock {
         saveUnlocked(emptyList())

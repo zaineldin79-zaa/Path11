@@ -22,7 +22,7 @@ import {
   getActionDefinition,
   isActionAllowedForRole,
 } from "./voltActions.ts";
-import { isValidActionId } from "./voltLedger.ts";
+import { isValidActionId, isValidVoltSyncStatus } from "./voltLedger.ts";
 
 export interface BrokerDependencies {
   store: AuthBrokerStore;
@@ -918,12 +918,60 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
         }
         const failureReason =
           typeof body.failureReason === "string" ? body.failureReason.trim().slice(0, 240) : undefined;
+        const rawSyncStatus = body.syncStatus;
+        if (rawSyncStatus !== undefined && !isValidVoltSyncStatus(rawSyncStatus)) {
+          sendJson(
+            res,
+            400,
+            { ok: false, errorCode: "INVALID_REQUEST", error: "Invalid syncStatus value." },
+            corsHeaders,
+          );
+          return;
+        }
+        const rawLocalVerified = body.localVerified;
+        const rawCloudVerified = body.cloudVerified;
+        if (
+          (rawLocalVerified !== undefined && typeof rawLocalVerified !== "boolean") ||
+          (rawCloudVerified !== undefined && typeof rawCloudVerified !== "boolean")
+        ) {
+          sendJson(
+            res,
+            400,
+            { ok: false, errorCode: "INVALID_REQUEST", error: "Verification flags must be booleans." },
+            corsHeaders,
+          );
+          return;
+        }
+        if (
+          rawOutcome === "succeeded" &&
+          (rawLocalVerified !== true || rawSyncStatus === "reconciliation_required")
+        ) {
+          sendJson(
+            res,
+            400,
+            {
+              ok: false,
+              errorCode: "INVALID_REQUEST",
+              error:
+                rawLocalVerified === undefined
+                  ? "Explicit boolean localVerified=true is required to finalize an action as succeeded."
+                  : "Cannot mark an unverified or uncertain action as succeeded.",
+            },
+            corsHeaders,
+          );
+          return;
+        }
         const outcome = await deps.store.completeVoltPendingAction({
           uid: verified.uid,
           actionId,
           executionToken,
           outcome: rawOutcome,
           failureReason,
+          ...(rawSyncStatus !== undefined ? { syncStatus: rawSyncStatus } : {}),
+          ...(rawLocalVerified !== undefined ? { localVerified: rawLocalVerified } : {}),
+          ...(rawCloudVerified !== undefined
+            ? { cloudVerified: rawOutcome === "succeeded" && rawSyncStatus === "synced" ? rawCloudVerified : false }
+            : {}),
         });
         if (!outcome.ok) {
           sendJson(

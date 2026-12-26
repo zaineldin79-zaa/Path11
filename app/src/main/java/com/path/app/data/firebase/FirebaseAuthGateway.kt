@@ -116,6 +116,9 @@ data class VoltActionCompletePayload(
     val countUsed: Int,
     val limit: Int,
     val quotaEventId: String? = null,
+    val syncStatus: String? = null,
+    val localVerified: Boolean? = null,
+    val cloudVerified: Boolean? = null,
 )
 
 data class VoltActionCancelPayload(
@@ -137,6 +140,9 @@ data class VoltActionStatusPayload(
     val quotaDate: String? = null,
     val countUsedAfter: Int? = null,
     val failureReason: String? = null,
+    val syncStatus: String? = null,
+    val localVerified: Boolean? = null,
+    val cloudVerified: Boolean? = null,
 )
 
 sealed interface FirebaseSessionState {
@@ -647,6 +653,9 @@ class PathAuthBrokerClient(
         executionToken: String,
         outcome: String,
         failureReason: String? = null,
+        syncStatus: String? = null,
+        localVerified: Boolean? = null,
+        cloudVerified: Boolean? = null,
     ): VoltBrokerResult<VoltActionCompletePayload> = withContext(Dispatchers.IO) {
         if (!isConfigured) {
             return@withContext VoltBrokerResult.Error("Auth Broker URL is not configured yet.", isOffline = true)
@@ -656,6 +665,9 @@ class PathAuthBrokerClient(
             put("executionToken", executionToken)
             put("outcome", outcome)
             if (!failureReason.isNullOrBlank()) put("failureReason", failureReason.take(240))
+            if (!syncStatus.isNullOrBlank()) put("syncStatus", syncStatus)
+            if (localVerified != null) put("localVerified", localVerified)
+            if (cloudVerified != null) put("cloudVerified", cloudVerified)
         }.toString().toRequestBody(JSON_MEDIA_TYPE)
         val req = Request.Builder()
             .url("$baseUrl/api/volt/actions/complete")
@@ -676,6 +688,9 @@ class PathAuthBrokerClient(
                             countUsed = json.intOpt("countUsed", 0),
                             limit = json.intOpt("limit", 10),
                             quotaEventId = json.stringOpt("quotaEventId").takeIf { it.isNotBlank() },
+                            syncStatus = json.stringOpt("syncStatus").takeIf { it.isNotBlank() },
+                            localVerified = (json["localVerified"] as? JsonPrimitive)?.booleanOrNull,
+                            cloudVerified = (json["cloudVerified"] as? JsonPrimitive)?.booleanOrNull,
                         )
                     )
                 } else {
@@ -776,6 +791,9 @@ class PathAuthBrokerClient(
                             quotaDate = actionObj.stringOpt("quotaDate").takeIf { it.isNotBlank() },
                             countUsedAfter = (actionObj["countUsedAfter"] as? JsonPrimitive)?.intOrNull,
                             failureReason = actionObj.stringOpt("failureReason").takeIf { it.isNotBlank() },
+                            syncStatus = actionObj.stringOpt("syncStatus").takeIf { it.isNotBlank() },
+                            localVerified = (actionObj["localVerified"] as? JsonPrimitive)?.booleanOrNull,
+                            cloudVerified = (actionObj["cloudVerified"] as? JsonPrimitive)?.booleanOrNull,
                         )
                     )
                 } else {

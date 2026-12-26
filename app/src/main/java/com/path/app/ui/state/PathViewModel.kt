@@ -80,6 +80,7 @@ data class PathUiState(
     val pathLockLastBlocked: String? = null,
     val pathLockOpenedSettings: Boolean = false,
     val inFlightVoltActionIds: Set<String> = emptySet(),
+    val isClearingVoltHistory: Boolean = false,
 )
 
 class PathViewModel(
@@ -604,9 +605,13 @@ class PathViewModel(
                             feedbackError = null,
                         )
                         soundEngine?.playTaskSpark(repository.snapshot.value.settings)
-                        when (r.value.navigationTarget) {
-                            VoltNavigationTargets.LOCK_DEACTIVATE_OVERLAY -> openOverlay(SubOverlay.LOCK_DEACTIVATE)
-                            VoltNavigationTargets.LOCK_ACCESSIBILITY_SETTINGS -> openPathLockAccessibilitySettings()
+                        val target = r.value.navigationTarget
+                        when {
+                            target == VoltNavigationTargets.LOCK_DEACTIVATE_OVERLAY -> openOverlay(SubOverlay.LOCK_DEACTIVATE)
+                            target == VoltNavigationTargets.LOCK_ACCESSIBILITY_SETTINGS -> openPathLockAccessibilitySettings()
+                            target != null && target.startsWith(VoltNavigationTargets.SCREEN_PREFIX) -> {
+                                navigateFromVoltScreenTarget(target.removePrefix(VoltNavigationTargets.SCREEN_PREFIX))
+                            }
                         }
                     }
                     is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
@@ -622,6 +627,58 @@ class PathViewModel(
     fun cancelVoltAction(messageId: String) {
         if (messageId in _ui.value.inFlightVoltActionIds) return
         viewModelScope.launch { repository.cancelVoltPendingAction(messageId) }
+    }
+
+    fun clearVoltHistory() {
+        if (_ui.value.isClearingVoltHistory) return
+        _ui.value = _ui.value.copy(isClearingVoltHistory = true, feedbackError = null)
+        viewModelScope.launch {
+            try {
+                repository.clearVoltHistory()
+            } finally {
+                _ui.value = _ui.value.copy(isClearingVoltHistory = false)
+            }
+        }
+    }
+
+    private fun navigateFromVoltScreenTarget(rawDestination: String) {
+        val role = repository.snapshot.value.currentUser?.role ?: return
+        val dest = rawDestination.trim().lowercase().replace('-', '_').replace(' ', '_')
+        when (role) {
+            UserRole.STUDENT -> when (dest) {
+                "home" -> selectStudentTab(StudentNavTab.HOME)
+                "insights" -> selectStudentTab(StudentNavTab.INSIGHTS)
+                "lock" -> selectStudentTab(StudentNavTab.LOCK)
+                "groups" -> selectStudentTab(StudentNavTab.GROUPS)
+                "profile", "settings" -> selectStudentTab(StudentNavTab.PROFILE)
+                "planner" -> openOverlay(SubOverlay.PLANNER)
+                "study_plan" -> openOverlay(SubOverlay.STUDY_PLAN)
+                "classrooms" -> openOverlay(SubOverlay.CLASSROOMS)
+                "challenges" -> openOverlay(SubOverlay.CHALLENGES)
+                "notifications" -> openOverlay(SubOverlay.NOTIFICATIONS)
+                "search" -> openOverlay(SubOverlay.SEARCH)
+                "scanner" -> openOverlay(SubOverlay.SCANNER)
+                "achievements" -> openOverlay(SubOverlay.ACHIEVEMENTS)
+            }
+            UserRole.TEACHER -> when (dest) {
+                "home" -> selectTeacherTab(TeacherNavTab.HOME)
+                "classes" -> selectTeacherTab(TeacherNavTab.CLASSES)
+                "assignments" -> selectTeacherTab(TeacherNavTab.ASSIGNMENTS)
+                "profile", "settings" -> selectTeacherTab(TeacherNavTab.PROFILE)
+                "classrooms" -> openOverlay(SubOverlay.CLASSROOMS)
+                "smartmark" -> openOverlay(SubOverlay.SMARTMARK)
+                "question_bank" -> openOverlay(SubOverlay.QUESTION_BANK)
+                "notifications" -> openOverlay(SubOverlay.NOTIFICATIONS)
+                "search" -> openOverlay(SubOverlay.SEARCH)
+            }
+            UserRole.PARENT -> when (dest) {
+                "home" -> selectParentTab(ParentNavTab.HOME)
+                "children" -> selectParentTab(ParentNavTab.CHILDREN)
+                "progress" -> selectParentTab(ParentNavTab.PROGRESS)
+                "notifications" -> selectParentTab(ParentNavTab.NOTIFICATIONS)
+                "profile", "settings" -> selectParentTab(ParentNavTab.PROFILE)
+            }
+        }
     }
 
     fun reconcileVoltAction(messageId: String) {

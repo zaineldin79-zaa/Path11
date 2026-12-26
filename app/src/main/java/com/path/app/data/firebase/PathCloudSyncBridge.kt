@@ -337,8 +337,17 @@ object PathCloudSyncBridge {
                 } else next.achievements,
                 notifications = mergeById(personal.notifications, next.notifications, pendingIds("notification")) { it.id }
                     .sortedByDescending { it.createdAt },
-                voltMessages = mergeById(personal.voltMessages, next.voltMessages, pendingIds("volt_message")) { it.id }
-                    .sortedBy { it.createdAt },
+                voltMessages = run {
+                    val clearedIds = pendingMutations
+                        .filterNot { it.permanentFailure }
+                        .filter { it.entityType == "volt_clear" && it.action == "delete" }
+                        .flatMap { it.entityId.split(",") }
+                        .filter { it.isNotBlank() }
+                        .toSet()
+                    mergeById(personal.voltMessages, next.voltMessages, pendingIds("volt_message")) { it.id }
+                        .filterNot { it.id in clearedIds }
+                        .sortedBy { it.createdAt }
+                },
                 voltActionDate = personal.voltActionDate.ifBlank { next.voltActionDate },
                 voltActionsUsedToday = maxOf(personal.voltActionsUsedToday, next.voltActionsUsedToday),
                 questionBank = mergeById(personal.questionBank, next.questionBank, pendingIds("question_bank")) { it.id },

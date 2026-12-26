@@ -12,6 +12,9 @@ data class VoltConfirmationOutcome(
     val message: String,
     val navigationTarget: String? = null,
     val consumesQuota: Boolean = false,
+    val syncStatus: VoltSyncStatus = VoltSyncStatus.LOCAL_ONLY,
+    val localVerified: Boolean = true,
+    val cloudVerified: Boolean = false,
 )
 
 /**

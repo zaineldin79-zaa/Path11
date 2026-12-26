@@ -380,25 +380,49 @@ function createMemoryStore() {
           countUsed: typeof data.countUsedAfter === "number" ? data.countUsedAfter : currentUsed,
           limit: 10,
           quotaEventId: data.quotaEventId ?? null,
+          ...(data.syncStatus ? { syncStatus: data.syncStatus } : {}),
+          ...(typeof data.localVerified === "boolean" ? { localVerified: data.localVerified } : {}),
+          ...(typeof data.cloudVerified === "boolean" ? { cloudVerified: data.cloudVerified } : {}),
         };
       }
       if (data.status !== "executing") {
         return { ok: false, status: 409, errorCode: data.status === "reconciliation_required" ? "RECONCILIATION_REQUIRED" : "INVALID_STATE", actionStatus: data.status, date: quotaDate, countUsed: currentUsed, limit: 10, error: "Not executing." };
       }
+      const normSync = input.outcome === "reconciliation_required" ? "reconciliation_required" : input.syncStatus;
+      const normLocal = typeof input.localVerified === "boolean" ? input.localVerified : input.outcome === "failed" ? false : undefined;
+      const normCloud = input.outcome === "succeeded" && normSync === "synced" ? input.cloudVerified === true : (input.outcome === "failed" || input.outcome === "reconciliation_required" || normSync !== undefined) ? false : undefined;
+      const vPatch = {
+        ...(normSync ? { syncStatus: normSync } : {}),
+        ...(normLocal !== undefined ? { localVerified: normLocal } : {}),
+        ...(normCloud !== undefined ? { cloudVerified: normCloud } : {}),
+      };
       if (input.outcome === "failed" || input.outcome === "reconciliation_required") {
         data.status = input.outcome;
         data.quotaConsumed = false;
         data.countUsedAfter = currentUsed;
         if (input.failureReason) data.failureReason = input.failureReason.slice(0, 240);
+        Object.assign(data, vPatch);
         data.updatedAtMs = nowMs;
-        return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: input.outcome, quotaConsumed: false, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: null };
+        return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: input.outcome, quotaConsumed: false, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: null, ...vPatch };
+      }
+      if (input.localVerified !== true || normSync === "reconciliation_required") {
+        data.status = "reconciliation_required";
+        data.quotaConsumed = false;
+        data.countUsedAfter = currentUsed;
+        data.failureReason = input.localVerified === undefined ? "missing_local_verification" : "unverified_outcome";
+        data.syncStatus = "reconciliation_required";
+        data.localVerified = false;
+        data.cloudVerified = false;
+        data.updatedAtMs = nowMs;
+        return { ok: false, status: 409, errorCode: "RECONCILIATION_REQUIRED", actionStatus: "reconciliation_required", date: quotaDate, countUsed: currentUsed, limit: 10, error: "Unverified outcome." };
       }
       if (!data.consumesQuota) {
         data.status = "succeeded";
         data.quotaConsumed = false;
         data.countUsedAfter = currentUsed;
+        Object.assign(data, vPatch);
         data.updatedAtMs = nowMs;
-        return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: "succeeded", quotaConsumed: false, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: null };
+        return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: "succeeded", quotaConsumed: false, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: null, ...vPatch };
       }
       const evKey = `${input.uid}:${input.actionId}`;
       if (voltUsageEvents.has(evKey)) {
@@ -406,8 +430,9 @@ function createMemoryStore() {
         data.quotaConsumed = true;
         data.quotaEventId = input.actionId;
         data.countUsedAfter = currentUsed;
+        Object.assign(data, vPatch);
         data.updatedAtMs = nowMs;
-        return { ok: true, alreadyCompleted: true, actionId: data.actionId, status: "succeeded", quotaConsumed: true, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: input.actionId };
+        return { ok: true, alreadyCompleted: true, actionId: data.actionId, status: "succeeded", quotaConsumed: true, date: quotaDate, countUsed: currentUsed, limit: 10, quotaEventId: input.actionId, ...vPatch };
       }
       if (currentUsed >= 10) {
         data.status = "reconciliation_required";
@@ -423,8 +448,9 @@ function createMemoryStore() {
       data.quotaConsumed = true;
       data.quotaEventId = data.actionId;
       data.countUsedAfter = nextCount;
+      Object.assign(data, vPatch);
       data.updatedAtMs = nowMs;
-      return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: "succeeded", quotaConsumed: true, date: quotaDate, countUsed: nextCount, limit: 10, quotaEventId: data.actionId };
+      return { ok: true, alreadyCompleted: false, actionId: data.actionId, status: "succeeded", quotaConsumed: true, date: quotaDate, countUsed: nextCount, limit: 10, quotaEventId: data.actionId, ...vPatch };
     },
     async cancelVoltPendingAction(input) {
       const nowMs = input.nowMs ?? Date.now();
@@ -484,6 +510,9 @@ function createMemoryStore() {
           quotaDate: data.quotaDate ?? null,
           countUsedAfter: typeof data.countUsedAfter === "number" ? data.countUsedAfter : null,
           failureReason: data.failureReason ?? null,
+          ...(data.syncStatus ? { syncStatus: data.syncStatus } : {}),
+          ...(typeof data.localVerified === "boolean" ? { localVerified: data.localVerified } : {}),
+          ...(typeof data.cloudVerified === "boolean" ? { cloudVerified: data.cloudVerified } : {}),
         },
       };
     },
@@ -1191,8 +1220,8 @@ test("Full VOLT action catalog enforces role permissions, validates structured p
   );
 });
 
-test("Arabic & mixed-language VOLT audit: all 65 action summaries, theme/language normalization, Arabic errors, and Arabic attachment filename preservation", async () => {
-  assert.equal(VOLT_ACTION_CATALOG.length, 65);
+test("Arabic & mixed-language VOLT audit: all 71 action summaries, theme/language normalization, Arabic errors, and Arabic attachment filename preservation", async () => {
+  assert.equal(VOLT_ACTION_CATALOG.length, 71);
   for (const def of VOLT_ACTION_CATALOG) {
     const ar = localizedActionSummary(def.actionType, {}, "ar");
     const fr = localizedActionSummary(def.actionType, {}, "fr");
@@ -1936,7 +1965,7 @@ test("Stage 2B: Server-side pending-action ledger enforces ownership, role, inte
       const comp1 = await fetch(`${baseUrl}/api/volt/actions/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
-        body: JSON.stringify({ actionId: act1.id, executionToken: winner.executionToken, outcome: "succeeded" }),
+        body: JSON.stringify({ actionId: act1.id, executionToken: winner.executionToken, outcome: "succeeded", localVerified: true }),
       });
       assert.equal(comp1.status, 200);
       const comp1Body = await comp1.json();
@@ -1946,7 +1975,7 @@ test("Stage 2B: Server-side pending-action ledger enforces ownership, role, inte
       const comp2 = await fetch(`${baseUrl}/api/volt/actions/complete`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
-        body: JSON.stringify({ actionId: act1.id, executionToken: winner.executionToken, outcome: "succeeded" }),
+        body: JSON.stringify({ actionId: act1.id, executionToken: winner.executionToken, outcome: "succeeded", localVerified: true }),
       });
       assert.equal(comp2.status, 200);
       const comp2Body = await comp2.json();
@@ -2023,7 +2052,7 @@ test("Stage 2B: Server-side pending-action ledger enforces ownership, role, inte
         await fetch(`${baseUrl}/api/volt/actions/complete`, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
-          body: JSON.stringify({ actionId: actFree.id, executionToken: freeClaim.executionToken, outcome: "succeeded" }),
+          body: JSON.stringify({ actionId: actFree.id, executionToken: freeClaim.executionToken, outcome: "succeeded", localVerified: true }),
         })
       ).json();
       assert.equal(freeComp.quotaConsumed, false);
@@ -2247,6 +2276,329 @@ test("Stage 2C: task/exam durations reject invalid/negative/malformed values wit
   const okSm = validate("create_smartmark_assignment", { classroomId: "cls_1", title: "Essay", totalMarks: 20 }, "teacher");
   assert.equal(okSm.ok, true);
 });
+
+test("Stage 2D: completion verification metadata enforces honesty, rejects invalid sync states, forces cloudVerified=false when unsynced, and preserves exact-once quota", async () => {
+  await withServer({}, async ({ baseUrl, store }) => {
+    const today = new Date().toISOString().slice(0, 10);
+    store.voltProfiles.set("usr_google_1", {
+      role: "student",
+      language: "en",
+      actionDate: today,
+      actionsUsedToday: 0,
+    });
+
+    const propose = async (title) => {
+      const created = await store.createVoltPendingAction({
+        uid: "usr_google_1",
+        role: "student",
+        actionType: "create_task",
+        title,
+        summary: title,
+        paramsJson: JSON.stringify({ title }),
+        consumesQuota: true,
+        sensitive: false,
+      });
+      return { ...created, id: created.actionId };
+    };
+
+    const claim = async (actionId) => {
+      const res = await fetch(`${baseUrl}/api/volt/actions/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+        body: JSON.stringify({ actionId }),
+      });
+      assert.equal(res.status, 200);
+      return res.json();
+    };
+
+    // 1. Invalid syncStatus, non-boolean verification flags, and dishonest succeeded payloads -> 400
+    const actBad = await propose("Validation Target");
+    const claimBad = await claim(actBad.id);
+
+    const invalidSync = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actBad.id,
+        executionToken: claimBad.executionToken,
+        outcome: "succeeded",
+        syncStatus: "magically_synced",
+      }),
+    });
+    assert.equal(invalidSync.status, 400);
+
+    const nonBoolLocal = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actBad.id,
+        executionToken: claimBad.executionToken,
+        outcome: "succeeded",
+        localVerified: "yes",
+      }),
+    });
+    assert.equal(nonBoolLocal.status, 400);
+
+    const unverifiedSuccess = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actBad.id,
+        executionToken: claimBad.executionToken,
+        outcome: "succeeded",
+        syncStatus: "synced",
+        localVerified: false,
+        cloudVerified: true,
+      }),
+    });
+    assert.equal(unverifiedSuccess.status, 400);
+
+    const reconcileSuccess = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actBad.id,
+        executionToken: claimBad.executionToken,
+        outcome: "succeeded",
+        syncStatus: "reconciliation_required",
+        localVerified: true,
+      }),
+    });
+    assert.equal(reconcileSuccess.status, 400);
+
+    // 2. sync_pending forces cloudVerified=false even if caller tries cloudVerified=true
+    const pendingComp = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actBad.id,
+        executionToken: claimBad.executionToken,
+        outcome: "succeeded",
+        syncStatus: "sync_pending",
+        localVerified: true,
+        cloudVerified: true,
+      }),
+    });
+    assert.equal(pendingComp.status, 200);
+    const pendingBody = await pendingComp.json();
+    assert.equal(pendingBody.syncStatus, "sync_pending");
+    assert.equal(pendingBody.localVerified, true);
+    assert.equal(pendingBody.cloudVerified, false);
+    assert.equal(pendingBody.quotaConsumed, true);
+    assert.equal(pendingBody.countUsed, 1);
+
+    // 3. Verified cloud sync persists across complete, idempotent retry, and GET without double-charging quota
+    const actSynced = await propose("Synced Task");
+    const claimSynced = await claim(actSynced.id);
+    const comp1 = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actSynced.id,
+        executionToken: claimSynced.executionToken,
+        outcome: "succeeded",
+        syncStatus: "synced",
+        localVerified: true,
+        cloudVerified: true,
+      }),
+    });
+    assert.equal(comp1.status, 200);
+    const body1 = await comp1.json();
+    assert.equal(body1.syncStatus, "synced");
+    assert.equal(body1.localVerified, true);
+    assert.equal(body1.cloudVerified, true);
+    assert.equal(body1.countUsed, 2);
+
+    const compRetry = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actSynced.id,
+        executionToken: claimSynced.executionToken,
+        outcome: "succeeded",
+        syncStatus: "synced",
+        localVerified: true,
+        cloudVerified: true,
+      }),
+    });
+    assert.equal(compRetry.status, 200);
+    const bodyRetry = await compRetry.json();
+    assert.equal(bodyRetry.alreadyCompleted, true);
+    assert.equal(bodyRetry.syncStatus, "synced");
+    assert.equal(bodyRetry.localVerified, true);
+    assert.equal(bodyRetry.cloudVerified, true);
+    assert.equal(bodyRetry.countUsed, 2);
+
+    const getSynced = await fetch(`${baseUrl}/api/volt/actions/${actSynced.id}`, {
+      headers: { Authorization: "Bearer google_ok" },
+    }).then((r) => r.json());
+    assert.equal(getSynced.action.syncStatus, "synced");
+    assert.equal(getSynced.action.localVerified, true);
+    assert.equal(getSynced.action.cloudVerified, true);
+
+    // 4. Direct store guard rejects unverified succeeded outcome into reconciliation_required with 0 quota
+    const actStore = await propose("Unverified Store Guard");
+    const claimStore = await claim(actStore.id);
+    const guardOut = await store.completeVoltPendingAction({
+      uid: "usr_google_1",
+      actionId: actStore.id,
+      executionToken: claimStore.executionToken,
+      outcome: "succeeded",
+      syncStatus: "synced",
+      localVerified: false,
+      cloudVerified: true,
+    });
+    assert.equal(guardOut.ok, false);
+    assert.equal(guardOut.errorCode, "RECONCILIATION_REQUIRED");
+    const getStore = await store.getVoltPendingAction({ uid: "usr_google_1", actionId: actStore.id });
+    assert.equal(getStore.action.status, "reconciliation_required");
+    assert.equal(getStore.action.syncStatus, "reconciliation_required");
+    assert.equal(getStore.action.localVerified, false);
+    assert.equal(getStore.action.cloudVerified, false);
+    assert.equal(getStore.action.quotaConsumed, false);
+    assert.equal(store.voltUsage.get(`usr_google_1:${today}`), 2);
+
+    // 5. P1 regression: omitted localVerified cannot default to true on HTTP endpoint or direct store call
+    const actMissingLocal = await propose("Missing Local Verified");
+    const claimMissingLocal = await claim(actMissingLocal.id);
+    const missingHttp = await fetch(`${baseUrl}/api/volt/actions/complete`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer google_ok" },
+      body: JSON.stringify({
+        actionId: actMissingLocal.id,
+        executionToken: claimMissingLocal.executionToken,
+        outcome: "succeeded",
+        syncStatus: "synced",
+        cloudVerified: true,
+      }),
+    });
+    assert.equal(missingHttp.status, 400);
+    assert.equal((await missingHttp.json()).errorCode, "INVALID_REQUEST");
+    const missingStoreOut = await store.completeVoltPendingAction({
+      uid: "usr_google_1",
+      actionId: actMissingLocal.id,
+      executionToken: claimMissingLocal.executionToken,
+      outcome: "succeeded",
+      syncStatus: "synced",
+      cloudVerified: true,
+    });
+    assert.equal(missingStoreOut.ok, false);
+    assert.equal(missingStoreOut.errorCode, "RECONCILIATION_REQUIRED");
+    const getMissing = await store.getVoltPendingAction({ uid: "usr_google_1", actionId: actMissingLocal.id });
+    assert.equal(getMissing.action.status, "reconciliation_required");
+    assert.equal(getMissing.action.localVerified, false);
+    assert.equal(getMissing.action.cloudVerified, false);
+    assert.equal(getMissing.action.quotaConsumed, false);
+    assert.equal(store.voltUsage.get(`usr_google_1:${today}`), 2);
+  });
+});
+
+test("Stage 2E: 71 canonical actions, 12 new aliases, role checks, safe metadata filenames, SmartMark sizeBytes, and free actions", async () => {
+  assert.equal(VOLT_ACTION_CATALOG.length, 71);
+  const validate = (actionType, params, role = "student", language = "en") =>
+    buildValidatedPendingActionWithReason({
+      parsed: {
+        hasProposedAction: true,
+        actionType,
+        actionParamsJson: JSON.stringify(params),
+      },
+      role,
+      remainingActions: 5,
+      language,
+    });
+
+  // Free actions stay non-quota-consuming and work across all roles
+  for (const role of ["student", "teacher", "parent"]) {
+    const clr = validate("clear_volt_history", {}, role);
+    assert.equal(clr.ok, true);
+    assert.equal(clr.action.actionType, "clear_volt_history");
+    assert.equal(clr.action.consumesQuota, false);
+    assert.equal(clr.action.sensitive, true);
+
+    const nav = validate("navigate_to_screen", { destination: "settings" }, role);
+    assert.equal(nav.ok, true);
+    assert.equal(nav.action.actionType, "navigate_to_screen");
+    assert.equal(nav.action.consumesQuota, false);
+
+    const q = validate("query_path_summary", { topic: "overview" }, role);
+    assert.equal(q.ok, true);
+    assert.equal(q.action.actionType, "query_path_summary");
+    assert.equal(q.action.consumesQuota, false);
+  }
+
+  // Invalid destinations & topics rejected
+  assert.equal(validate("navigate_to_screen", { destination: "lock_deactivate" }, "student").ok, false);
+  assert.equal(validate("query_path_summary", { topic: "secret_admin_dump" }, "student").ok, false);
+
+  // All 12 new aliases canonicalize properly
+  const aliasCases = [
+    ["submit_smartmark", { assignmentId: "sma_1", studentId: "uid_1" }, "teacher", "add_smartmark_submission"],
+    ["create_smartmark_submission", { assignmentId: "sma_1" }, "student", "add_smartmark_submission"],
+    ["attach_smartmark_file", { assignmentId: "sma_1", fileName: "rubric.pdf", sizeBytes: 1024 }, "teacher", "attach_smartmark_file_metadata"],
+    ["clear_chat_history", {}, "student", "clear_volt_history"],
+    ["clear_conversation", {}, "parent", "clear_volt_history"],
+    ["open_screen", { destination: "home" }, "student", "navigate_to_screen"],
+    ["go_to_screen", { destination: "smartmark" }, "teacher", "navigate_to_screen"],
+    ["open_tab", { destination: "children" }, "parent", "navigate_to_screen"],
+    ["get_summary", { topic: "tasks" }, "student", "query_path_summary"],
+    ["read_summary", { topic: "notifications" }, "parent", "query_path_summary"],
+    ["launch_challenge_template", { templateId: "tpl_week_7" }, "student", "create_challenge_from_template"],
+    ["start_challenge_template", { templateTitle: "3-Day Focus" }, "student", "create_challenge_from_template"],
+  ];
+  for (const [alias, params, role, expected] of aliasCases) {
+    const res = validate(alias, params, role);
+    assert.equal(res.ok, true, `Expected alias ${alias} to succeed for ${role}`);
+    assert.equal(res.action.actionType, expected);
+  }
+
+  // Role isolation
+  assert.equal(validate("create_challenge_from_template", { templateId: "tpl_week_7" }, "teacher").ok, false);
+  assert.equal(validate("create_challenge_from_template", { templateId: "tpl_week_7" }, "parent").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "r.pdf", sizeBytes: 512 }, "student").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "r.pdf", sizeBytes: 512 }, "parent").ok, false);
+  assert.equal(validate("add_smartmark_submission", { assignmentId: "sma_1" }, "parent").ok, false);
+
+  // Placeholder student IDs and unsafe filenames/URLs rejected
+  assert.equal(validate("add_smartmark_submission", { assignmentId: "sma_1", studentId: "stu_fake" }, "teacher").ok, false);
+  assert.equal(validate("add_smartmark_submission", { assignmentId: "sma_1", fileName: "https://evil.example/a.pdf" }, "student").ok, false);
+  assert.equal(validate("add_smartmark_submission", { assignmentId: "sma_1", fileName: "virus.exe" }, "student").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "../secret.pdf", sizeBytes: 512 }, "teacher").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "notes.txt", sizeBytes: 512 }, "teacher").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "rubric.pdf", sizeBytes: 0 }, "teacher").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "rubric.pdf", sizeBytes: 10 * 1024 * 1024 + 1 }, "teacher").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "rubric.pdf", sizeBytes: 123.5 }, "teacher").ok, false);
+  assert.equal(validate("attach_smartmark_file_metadata", { assignmentId: "sma_1", fileName: "rubric.pdf", sizeBytes: 2048, role: "exec_script" }, "teacher").ok, false);
+
+  // Safe attachmentName metadata extensions on send_classroom_message and create_homework
+  const msgWithAtt = validate("send_classroom_message", { classroomId: "cls_1", attachmentName: "worksheet_1.pdf" }, "student");
+  assert.equal(msgWithAtt.ok, true);
+  assert.equal(JSON.parse(msgWithAtt.action.paramsJson).attachmentName, "worksheet_1.pdf");
+  assert.equal(validate("send_classroom_message", { classroomId: "cls_1", attachmentName: "https://evil.example/file.pdf" }, "student").ok, false);
+  assert.equal(validate("send_classroom_message", { classroomId: "cls_1" }, "student").ok, false);
+
+  const hwWithAtt = validate("create_homework", { classroomId: "cls_1", title: "HW 1", attachmentName: "problems.docx" }, "teacher");
+  assert.equal(hwWithAtt.ok, true);
+  assert.equal(JSON.parse(hwWithAtt.action.paramsJson).attachmentName, "problems.docx");
+  assert.equal(validate("create_homework", { classroomId: "cls_1", title: "HW 1", attachmentName: "../../etc/passwd" }, "teacher").ok, false);
+
+  // EN/AR/FR localized summaries exist without raw snake_case
+  for (const type of [
+    "clear_volt_history",
+    "navigate_to_screen",
+    "query_path_summary",
+    "create_challenge_from_template",
+    "add_smartmark_submission",
+    "attach_smartmark_file_metadata",
+  ]) {
+    const en = localizedActionSummary(type, { destination: "settings", topic: "tasks", fileName: "r.pdf", templateTitle: "3-Day Focus" }, "en");
+    const ar = localizedActionSummary(type, { destination: "settings", topic: "tasks", fileName: "r.pdf", templateTitle: "3-Day Focus" }, "ar");
+    const fr = localizedActionSummary(type, { destination: "settings", topic: "tasks", fileName: "r.pdf", templateTitle: "3-Day Focus" }, "fr");
+    assert.ok(en.length > 0 && !en.includes("_"), `Bad EN summary for ${type}: ${en}`);
+    assert.match(ar, /[\u0600-\u06FF]/, `Bad AR summary for ${type}: ${ar}`);
+    assert.ok(fr.length > 0 && !fr.includes("_"), `Bad FR summary for ${type}: ${fr}`);
+  }
+});
+
 
 
 

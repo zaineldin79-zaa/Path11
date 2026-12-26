@@ -53,6 +53,29 @@ service cloud.firestore {
       return lang in ['EN', 'AR', 'FR'];
     }
 
+    function isSafeFileName(name) {
+      return name is string &&
+        name.size() >= 1 &&
+        name.size() <= 255 &&
+        !name.matches('.*(\\.\\.|/|\\\\|:).*');
+    }
+
+    function isOptionalSafeFileName(data, key) {
+      return !(key in data) || data[key] == null || isSafeFileName(data[key]);
+    }
+
+    function isTeacherUser() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'TEACHER';
+    }
+
+    function isParentUser() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'PARENT';
+    }
+
     function isValidStringList(data, key, maxItems) {
       return !(key in data) || (
         data[key] is list &&
@@ -218,6 +241,78 @@ service cloud.firestore {
         data.unlockedMinutes is int && data.unlockedMinutes >= 0 && data.unlockedMinutes <= 180 &&
         data.claimed is bool &&
         (!('createdAtMs' in data) || data.createdAtMs is int);
+    }
+
+    function isValidVoltMessage(data, ownerUid) {
+      return isValidUserOwnedDoc(data, ownerUid) &&
+        data.keys().hasOnly([
+          'userId', 'id', 'role', 'content', 'mood',
+          'attachmentJson', 'pendingActionJson', 'createdAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        data.role in ['user', 'assistant'] &&
+        data.content is string && data.content.size() <= 8000 &&
+        isValidStr(data, 'id', 128) &&
+        isValidStr(data, 'mood', 40) &&
+        isValidStr(data, 'attachmentJson', 8000) &&
+        isValidStr(data, 'pendingActionJson', 8000) &&
+        (!('createdAtMs' in data) || data.createdAtMs is int);
+    }
+
+    function isValidBackupMetadata(data, ownerUid) {
+      return isValidUserOwnedDoc(data, ownerUid) &&
+        data.keys().hasOnly([
+          'userId', 'id', 'fileName', 'sha256', 'sizeBytes',
+          'itemCount', 'createdAtMs', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidStr(data, 'id', 128) &&
+        isSafeFileName(data.fileName) &&
+        isValidStr(data, 'sha256', 128) &&
+        data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 104857600 &&
+        data.itemCount is int && data.itemCount >= 0 && data.itemCount <= 1000000 &&
+        (!('createdAtMs' in data) || data.createdAtMs is int);
+    }
+
+    function isValidHomework(data, expectedClassroomId) {
+      return data.keys().hasOnly([
+          'classroomId', 'title', 'description', 'dueDate',
+          'totalMarks', 'attachmentName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.classroomId == expectedClassroomId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        isValidStr(data, 'description', 2000) &&
+        isValidStr(data, 'dueDate', 40) &&
+        (!('totalMarks' in data) || (data.totalMarks is number && data.totalMarks > 0 && data.totalMarks <= 10000)) &&
+        isOptionalSafeFileName(data, 'attachmentName') &&
+        (!('createdAt' in data) || isValidTs(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTs(data.updatedAt));
+    }
+
+    function isValidExam(data, expectedClassroomId) {
+      return data.keys().hasOnly([
+          'classroomId', 'title', 'dueDate', 'durationMinutes',
+          'totalMarks', 'questions', 'createdAt', 'updatedAt'
+        ]) &&
+        data.classroomId == expectedClassroomId &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        isValidStr(data, 'dueDate', 40) &&
+        (!('durationMinutes' in data) || (data.durationMinutes is int && data.durationMinutes >= 1 && data.durationMinutes <= 600)) &&
+        (!('totalMarks' in data) || (data.totalMarks is number && data.totalMarks > 0 && data.totalMarks <= 10000)) &&
+        (!('questions' in data) || (data.questions is list && data.questions.size() <= 100)) &&
+        (!('createdAt' in data) || isValidTs(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidTs(data.updatedAt));
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasOnly([
+          'senderId', 'senderName', 'senderRole', 'text', 'attachmentName', 'createdAt'
+        ]) &&
+        data.senderId == request.auth.uid &&
+        isValidStr(data, 'senderName', 100) &&
+        (!('senderRole' in data) || isValidRole(data.senderRole)) &&
+        data.text is string && data.text.size() <= 4000 &&
+        isOptionalSafeFileName(data, 'attachmentName') &&
+        (data.text.size() > 0 || ('attachmentName' in data && data.attachmentName != null)) &&
+        isValidTs(data.createdAt);
     }
 
     function isValidPlannerTask(data, ownerUid) {
@@ -397,8 +492,8 @@ service cloud.firestore {
         isOwner(userId) &&
         incoming().userId == existing().userId &&
         incoming().createdAt == existing().createdAt &&
-        // Lock role after onboarding completes to prevent privilege switching.
-        (existing().onboardingCompleted != true || incoming().role == existing().role) &&
+        // Once onboarding completes, neither onboardingCompleted nor role may be reverted/changed.
+        (existing().onboardingCompleted != true || (incoming().onboardingCompleted == true && incoming().role == existing().role)) &&
         // Clients may never directly mutate trusted points, streak, authProviders, or hasPassword.
         incoming().diff(existing()).affectedKeys().hasOnly([
           'username', 'fullName', 'recoveryEmail', 'role', 'language', 'goals',
@@ -407,11 +502,16 @@ service cloud.firestore {
           'personalizationStep', 'onboardingCompleted', 'updatedAt'
         ]);
 
-      allow delete: if isValidId(userId) && isOwner(userId);
+      // Account deletion must be handled server-side (prevents delete-and-recreate role-lock bypass).
+      allow delete: if false;
 
       // Split public directory profile (NO email or private fields allowed)
       match /publicProfile/{docId} {
-        allow get, list: if isSignedIn();
+        allow get: if isOwner(userId) || (
+          isSignedIn() &&
+          (!('profileVisibility' in existing()) || existing().profileVisibility != 'private')
+        );
+        allow list: if isOwner(userId);
         allow create: if isOwner(userId) &&
           isValidId(docId) &&
           incoming().userId == userId &&
@@ -420,24 +520,32 @@ service cloud.firestore {
             'pathPoints', 'streakDays', 'profileVisibility', 'allowFriendRequests', 'updatedAt'
           ]) &&
           isValidPublicProfile(incoming()) &&
+          (
+            !('role' in incoming()) ||
+            incoming().role == null ||
+            !exists(/databases/$(database)/documents/users/$(userId)) ||
+            !('role' in get(/databases/$(database)/documents/users/$(userId)).data) ||
+            incoming().role == get(/databases/$(database)/documents/users/$(userId)).data.role
+          ) &&
           (!('pathPoints' in incoming()) || incoming().pathPoints == 0) &&
           (!('streakDays' in incoming()) || incoming().streakDays == 0);
         allow update: if isValidPublicProfile(incoming()) &&
           isOwner(userId) &&
           isValidId(docId) &&
           incoming().userId == existing().userId &&
-          // Lock public role once private onboarding completes.
+          // Keep public role synchronized with private user profile and immutable after onboarding.
           (
             !exists(/databases/$(database)/documents/users/$(userId)) ||
-            get(/databases/$(database)/documents/users/$(userId)).data.onboardingCompleted != true ||
-            !('role' in existing()) ||
-            incoming().role == existing().role
+            (
+              (!('role' in get(/databases/$(database)/documents/users/$(userId)).data) || incoming().role == get(/databases/$(database)/documents/users/$(userId)).data.role) &&
+              (get(/databases/$(database)/documents/users/$(userId)).data.onboardingCompleted != true || incoming().role == existing().role)
+            )
           ) &&
           incoming().diff(existing()).affectedKeys().hasOnly([
             'username', 'fullName', 'role', 'avatarDataUrl',
             'profileVisibility', 'allowFriendRequests', 'updatedAt'
           ]);
-        allow delete: if isOwner(userId) && isValidId(docId);
+        allow delete: if false;
       }
 
       // Daily planner tasks (strict typed validation)
@@ -469,11 +577,40 @@ service cloud.firestore {
         allow create, update, delete: if false;
       }
 
+      // VOLT pending action ledger (SERVER-ONLY via Auth Broker Admin SDK; NEVER accessible by clients)
+      match /voltPendingActions/{actionId} {
+        allow read, write: if false;
+      }
+
       // Trusted achievements (SERVER-ENFORCED via Auth Broker; read-only for owner)
       match /achievements/{docId} {
         allow get: if isValidId(docId) && isOwner(userId);
         allow list: if isOwner(userId);
         allow create, update, delete: if false;
+      }
+
+      // VOLT message display cache (non-authoritative; server ledger above is authoritative)
+      match /voltMessages/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(docId) && isValidVoltMessage(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(docId) &&
+          isValidVoltMessage(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
+        allow delete: if isValidId(docId) && isOwner(userId);
+      }
+
+      // Backup metadata with safe filename & bounds validation
+      match /backups/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(docId) && isValidBackupMetadata(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(docId) &&
+          isValidBackupMetadata(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
+        allow delete: if isValidId(docId) && isOwner(userId);
       }
 
       // Freedom rewards with strict bounds
@@ -494,16 +631,16 @@ service cloud.firestore {
           subcollection in [
             'settings', 'history', 'focusSessions', 'studyPlans', 'studyPlanSubjects',
             'studyPlanTopics', 'dismissedSuggestions',
-            'notifications', 'voltMessages', 'questionBank',
-            'revisionRecommendations', 'backups', 'blockedUsers', 'friends', 'sessions',
+            'notifications', 'questionBank',
+            'revisionRecommendations', 'blockedUsers', 'friends', 'sessions',
             'pushDeviceTokens', 'syncReceipts'
           ] &&
           isOwner(userId);
         allow list: if subcollection in [
             'settings', 'history', 'focusSessions', 'studyPlans', 'studyPlanSubjects',
             'studyPlanTopics', 'dismissedSuggestions',
-            'notifications', 'voltMessages', 'questionBank',
-            'revisionRecommendations', 'backups', 'blockedUsers', 'friends', 'sessions',
+            'notifications', 'questionBank',
+            'revisionRecommendations', 'blockedUsers', 'friends', 'sessions',
             'pushDeviceTokens', 'syncReceipts'
           ] &&
           isOwner(userId);
@@ -512,8 +649,8 @@ service cloud.firestore {
           subcollection in [
             'settings', 'history', 'focusSessions', 'studyPlans', 'studyPlanSubjects',
             'studyPlanTopics', 'dismissedSuggestions',
-            'notifications', 'voltMessages', 'questionBank',
-            'revisionRecommendations', 'backups', 'blockedUsers', 'friends', 'sessions',
+            'notifications', 'questionBank',
+            'revisionRecommendations', 'blockedUsers', 'friends', 'sessions',
             'pushDeviceTokens', 'syncReceipts'
           ] &&
           isValidUserOwnedDoc(incoming(), userId);
@@ -523,8 +660,8 @@ service cloud.firestore {
           subcollection in [
             'settings', 'history', 'focusSessions', 'studyPlans', 'studyPlanSubjects',
             'studyPlanTopics', 'dismissedSuggestions',
-            'notifications', 'voltMessages', 'questionBank',
-            'revisionRecommendations', 'backups', 'blockedUsers', 'friends', 'sessions',
+            'notifications', 'questionBank',
+            'revisionRecommendations', 'blockedUsers', 'friends', 'sessions',
             'pushDeviceTokens', 'syncReceipts'
           ] &&
           incoming().userId == existing().userId &&
@@ -533,8 +670,8 @@ service cloud.firestore {
           subcollection in [
             'settings', 'history', 'focusSessions', 'studyPlans', 'studyPlanSubjects',
             'studyPlanTopics', 'dismissedSuggestions',
-            'notifications', 'voltMessages', 'questionBank',
-            'revisionRecommendations', 'backups', 'blockedUsers', 'friends', 'sessions',
+            'notifications', 'questionBank',
+            'revisionRecommendations', 'blockedUsers', 'friends', 'sessions',
             'pushDeviceTokens', 'syncReceipts'
           ] &&
           isOwner(userId);
@@ -554,7 +691,7 @@ service cloud.firestore {
         request.auth.uid in resource.data.memberUids
       );
       allow create: if isValidId(classroomId) &&
-        isSignedIn() &&
+        isTeacherUser() &&
         isValidClassroom(incoming()) &&
         incoming().teacherId == request.auth.uid &&
         incoming().memberUids == [request.auth.uid] &&
@@ -597,7 +734,9 @@ service cloud.firestore {
           isValidStr(incoming(), 'username', 24) &&
           isValidStr(incoming(), 'fullName', 100) &&
           incoming().points is number && incoming().points >= 0 &&
+          (!('rank' in incoming()) || (incoming().rank is int && incoming().rank >= 1 && incoming().rank <= 10000)) &&
           (!('joinedAt' in incoming()) || isValidTs(incoming().joinedAt)) &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt)) &&
           (
             // Teacher creating own member doc alongside classroom creation batch
             (
@@ -627,7 +766,8 @@ service cloud.firestore {
           (memberUid == request.auth.uid || isClassroomTeacher(classroomId)) &&
           incoming().diff(existing()).affectedKeys().hasOnly(['username', 'fullName', 'updatedAt']) &&
           isValidStr(incoming(), 'username', 24) &&
-          isValidStr(incoming(), 'fullName', 100);
+          isValidStr(incoming(), 'fullName', 100) &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
         allow delete: if isSignedIn() && (memberUid == request.auth.uid || isClassroomTeacher(classroomId));
       }
 
@@ -636,9 +776,7 @@ service cloud.firestore {
         allow list: if isClassroomMember(classroomId);
         allow create: if isValidId(messageId) &&
           isClassroomMember(classroomId) &&
-          incoming().senderId == request.auth.uid &&
-          incoming().text is string && incoming().text.size() <= 4000 &&
-          isValidTs(incoming().createdAt);
+          isValidChatMessage(incoming());
         allow update: if false;
         allow delete: if isValidId(messageId) && isSignedIn() && (
           existing().senderId == request.auth.uid || isClassroomTeacher(classroomId)
@@ -648,12 +786,14 @@ service cloud.firestore {
       match /homework/{homeworkId} {
         allow get: if isValidId(homeworkId) && isClassroomMember(classroomId);
         allow list: if isClassroomMember(classroomId);
-        allow create: if isValidId(homeworkId) && isClassroomTeacher(classroomId) &&
-          incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 200;
+        allow create: if isValidId(homeworkId) &&
+          isClassroomTeacher(classroomId) &&
+          isValidHomework(incoming(), classroomId);
         allow update: if isValidId(homeworkId) &&
+          isClassroomTeacher(classroomId) &&
+          isValidHomework(incoming(), classroomId) &&
           incoming().classroomId == existing().classroomId &&
-          incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 200 &&
-          isClassroomTeacher(classroomId);
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
         allow delete: if isValidId(homeworkId) && isClassroomTeacher(classroomId);
 
         match /submissions/{studentUid} {
@@ -662,21 +802,45 @@ service cloud.firestore {
           );
           allow list: if isClassroomTeacher(classroomId);
           allow create: if isValidId(studentUid) && isOwner(studentUid) && isClassroomMember(classroomId) &&
+            incoming().keys().hasOnly(['studentId', 'homeworkId', 'graded', 'submittedAt', 'attachmentName', 'notes', 'updatedAt']) &&
             incoming().studentId == request.auth.uid &&
             incoming().homeworkId == homeworkId &&
             !('earnedMarks' in incoming()) &&
             (!('graded' in incoming()) || incoming().graded == false) &&
-            (!('submittedAt' in incoming()) || isValidTs(incoming().submittedAt));
+            isOptionalSafeFileName(incoming(), 'attachmentName') &&
+            isValidStr(incoming(), 'notes', 2000) &&
+            (!('submittedAt' in incoming()) || isValidTs(incoming().submittedAt)) &&
+            (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
           allow update: if isValidId(studentUid) &&
             incoming().studentId == existing().studentId &&
             incoming().homeworkId == existing().homeworkId && (
               (
                 isOwner(studentUid) &&
-                !incoming().diff(existing()).affectedKeys().hasAny(['earnedMarks', 'graded', 'studentId', 'homeworkId'])
+                incoming().diff(existing()).affectedKeys().hasOnly(['submittedAt', 'attachmentName', 'notes', 'updatedAt']) &&
+                isOptionalSafeFileName(incoming(), 'attachmentName') &&
+                isValidStr(incoming(), 'notes', 2000) &&
+                (!('submittedAt' in incoming()) || isValidTs(incoming().submittedAt)) &&
+                (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt))
               ) ||
               (
                 isClassroomTeacher(classroomId) &&
-                (!('earnedMarks' in incoming()) || incoming().earnedMarks == null || (incoming().earnedMarks is number && incoming().earnedMarks >= 0 && incoming().earnedMarks <= 10000))
+                incoming().diff(existing()).affectedKeys().hasOnly(['earnedMarks', 'graded', 'updatedAt']) &&
+                (!('graded' in incoming()) || incoming().graded is bool) &&
+                (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt)) &&
+                (
+                  !('earnedMarks' in incoming()) ||
+                  incoming().earnedMarks == null ||
+                  (
+                    incoming().earnedMarks is number &&
+                    incoming().earnedMarks >= 0 &&
+                    incoming().earnedMarks <= 10000 &&
+                    (
+                      !exists(/databases/$(database)/documents/classrooms/$(classroomId)/homework/$(homeworkId)) ||
+                      !('totalMarks' in get(/databases/$(database)/documents/classrooms/$(classroomId)/homework/$(homeworkId)).data) ||
+                      incoming().earnedMarks <= get(/databases/$(database)/documents/classrooms/$(classroomId)/homework/$(homeworkId)).data.totalMarks
+                    )
+                  )
+                )
               )
             );
           allow delete: if false;
@@ -686,12 +850,14 @@ service cloud.firestore {
       match /exams/{examId} {
         allow get: if isValidId(examId) && isClassroomMember(classroomId);
         allow list: if isClassroomMember(classroomId);
-        allow create: if isValidId(examId) && isClassroomTeacher(classroomId) &&
-          incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 200;
+        allow create: if isValidId(examId) &&
+          isClassroomTeacher(classroomId) &&
+          isValidExam(incoming(), classroomId);
         allow update: if isValidId(examId) &&
+          isClassroomTeacher(classroomId) &&
+          isValidExam(incoming(), classroomId) &&
           incoming().classroomId == existing().classroomId &&
-          incoming().title is string && incoming().title.size() >= 1 && incoming().title.size() <= 200 &&
-          isClassroomTeacher(classroomId);
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
         allow delete: if isValidId(examId) && isClassroomTeacher(classroomId);
 
         // Answer keys strictly locked to the classroom teacher
@@ -706,9 +872,16 @@ service cloud.firestore {
         );
         allow list: if isSignedIn() && (
           resource.data.studentId == request.auth.uid ||
-          resource.data.teacherId == request.auth.uid
+          (resource.data.teacherId == request.auth.uid && isClassroomTeacher(classroomId))
         );
         allow create: if isValidId(submissionId) && isClassroomMember(classroomId) &&
+          incoming().keys().hasOnly([
+            'examId', 'classroomId', 'studentId', 'studentName', 'teacherId',
+            'answers', 'marksEarned', 'totalMarks', 'graded', 'submittedAt'
+          ]) &&
+          isValidId(incoming().examId) &&
+          isValidStr(incoming(), 'studentName', 100) &&
+          (!('answers' in incoming()) || (incoming().answers is map && incoming().answers.size() <= 100)) &&
           incoming().studentId == request.auth.uid &&
           incoming().classroomId == classroomId &&
           incoming().teacherId == classroomDoc(classroomId).teacherId &&
@@ -723,6 +896,9 @@ service cloud.firestore {
           incoming().classroomId == existing().classroomId &&
           incoming().teacherId == existing().teacherId &&
           incoming().totalMarks == existing().totalMarks &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['marksEarned', 'graded', 'updatedAt']) &&
+          (!('graded' in incoming()) || incoming().graded is bool) &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt)) &&
           incoming().marksEarned is number && incoming().marksEarned >= 0 && incoming().marksEarned <= existing().totalMarks;
         allow delete: if false;
       }
@@ -767,7 +943,11 @@ service cloud.firestore {
         incoming().code == existing().code &&
         incoming().targetId == existing().targetId &&
         incoming().createdByUserId == existing().createdByUserId && (
-          existing().createdByUserId == request.auth.uid ||
+          (
+            existing().createdByUserId == request.auth.uid &&
+            (existing().revoked == false || incoming().revoked == true) &&
+            (!('useCount' in existing()) || ('useCount' in incoming() && incoming().useCount >= existing().useCount))
+          ) ||
           (
             isInviteUsable(existing()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['useCount']) &&
@@ -820,22 +1000,29 @@ service cloud.firestore {
         allow get, list: if isGroupMember(groupId);
         allow create: if isSignedIn() && isValidId(memberUid) &&
           memberUid == request.auth.uid &&
+          incoming().keys().hasOnly(['userId', 'username', 'displayName', 'joinedAt', 'updatedAt']) &&
           incoming().userId == memberUid &&
+          isValidStr(incoming(), 'username', 24) &&
+          isValidStr(incoming(), 'displayName', 100) &&
           request.auth.uid in getAfter(/databases/$(database)/documents/groups/$(groupId)).data.memberUids &&
-          (!('joinedAt' in incoming()) || isValidTs(incoming().joinedAt));
+          (!('joinedAt' in incoming()) || isValidTs(incoming().joinedAt)) &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
         allow update: if isSignedIn() && isValidId(memberUid) &&
           memberUid == request.auth.uid &&
           incoming().userId == existing().userId &&
           isGroupMember(groupId) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'updatedAt']) &&
+          isValidStr(incoming(), 'displayName', 100) &&
+          isValidStr(incoming(), 'username', 24) &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
         allow delete: if isSignedIn() && (memberUid == request.auth.uid || isGroupOwner(groupId));
       }
 
       match /messages/{messageId} {
         allow get, list: if isGroupMember(groupId);
-        allow create: if isGroupMember(groupId) && incoming().senderId == request.auth.uid &&
-          incoming().text is string && incoming().text.size() <= 4000 &&
-          isValidTs(incoming().createdAt);
+        allow create: if isValidId(messageId) &&
+          isGroupMember(groupId) &&
+          isValidChatMessage(incoming());
         allow update: if false;
         allow delete: if isSignedIn() && (existing().senderId == request.auth.uid || isGroupOwner(groupId));
       }
@@ -856,7 +1043,11 @@ service cloud.firestore {
         incoming().code == existing().code &&
         incoming().targetId == existing().targetId &&
         incoming().createdByUserId == existing().createdByUserId && (
-          existing().createdByUserId == request.auth.uid ||
+          (
+            existing().createdByUserId == request.auth.uid &&
+            (existing().revoked == false || incoming().revoked == true) &&
+            (!('useCount' in existing()) || ('useCount' in incoming() && incoming().useCount >= existing().useCount))
+          ) ||
           (
             isInviteUsable(existing()) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['useCount']) &&
@@ -900,19 +1091,31 @@ service cloud.firestore {
         allow get, list: if isChallengeMember(challengeId);
         allow create: if isValidId(progressId) &&
           isChallengeMember(challengeId) &&
+          incoming().keys().hasOnly([
+            'userId', 'date', 'requiredTotal', 'requiredCompleted',
+            'onScheduleCompleted', 'completionPercent', 'updatedAt'
+          ]) &&
           incoming().userId == request.auth.uid &&
+          isValidStr(incoming(), 'date', 10) &&
           incoming().requiredTotal is int && incoming().requiredTotal >= 0 && incoming().requiredTotal <= 200 &&
           incoming().requiredCompleted is int && incoming().requiredCompleted >= 0 && incoming().requiredCompleted <= 200 &&
           incoming().onScheduleCompleted is int && incoming().onScheduleCompleted >= 0 && incoming().onScheduleCompleted <= 200 &&
-          incoming().completionPercent is number && incoming().completionPercent >= 0 && incoming().completionPercent <= 100;
+          incoming().completionPercent is number && incoming().completionPercent >= 0 && incoming().completionPercent <= 100 &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
         allow update: if isValidId(progressId) &&
           isChallengeMember(challengeId) &&
+          incoming().keys().hasOnly([
+            'userId', 'date', 'requiredTotal', 'requiredCompleted',
+            'onScheduleCompleted', 'completionPercent', 'updatedAt'
+          ]) &&
           existing().userId == request.auth.uid &&
           incoming().userId == existing().userId &&
+          isValidStr(incoming(), 'date', 10) &&
           incoming().requiredTotal is int && incoming().requiredTotal >= 0 && incoming().requiredTotal <= 200 &&
           incoming().requiredCompleted is int && incoming().requiredCompleted >= 0 && incoming().requiredCompleted <= 200 &&
           incoming().onScheduleCompleted is int && incoming().onScheduleCompleted >= 0 && incoming().onScheduleCompleted <= 200 &&
-          incoming().completionPercent is number && incoming().completionPercent >= 0 && incoming().completionPercent <= 100;
+          incoming().completionPercent is number && incoming().completionPercent >= 0 && incoming().completionPercent <= 100 &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
         allow delete: if false;
       }
     }
@@ -924,6 +1127,7 @@ service cloud.firestore {
       allow get: if isValidId(requestId) && isSignedIn() && request.auth.uid in existing().participantUids;
       allow list: if isSignedIn() && request.auth.uid in resource.data.participantUids;
       allow create: if isValidId(requestId) && isSignedIn() && isValidFriendRequest(incoming()) &&
+        requestId == (incoming().fromUid < incoming().toUid ? incoming().fromUid + '_' + incoming().toUid : incoming().toUid + '_' + incoming().fromUid) &&
         incoming().fromUid == request.auth.uid && incoming().status == 'pending' &&
         isValidTs(incoming().createdAt);
       allow update: if isValidId(requestId) && isValidFriendRequest(incoming()) && isSignedIn() &&
@@ -946,7 +1150,9 @@ service cloud.firestore {
       allow list: if isSignedIn() && (
         resource.data.teacherId == request.auth.uid || request.auth.uid in resource.data.memberUids
       );
-      allow create: if isValidId(assignmentId) && isSignedIn() && isValidSmartMarkAssignment(incoming()) &&
+      allow create: if isValidId(assignmentId) &&
+        isTeacherUser() &&
+        isValidSmartMarkAssignment(incoming()) &&
         incoming().teacherId == request.auth.uid &&
         isClassroomTeacher(incoming().classroomId) &&
         isValidTs(incoming().createdAt);
@@ -959,19 +1165,69 @@ service cloud.firestore {
 
       // Rubrics & answer keys are STRICTLY teacher-only
       match /rubrics/{docId} {
-        allow read, write: if isSmartMarkTeacher(assignmentId);
+        allow read: if isSmartMarkTeacher(assignmentId);
+        allow create, update: if isSmartMarkTeacher(assignmentId) &&
+          isValidId(docId) &&
+          incoming().keys().hasOnly(['userId', 'summary', 'questions', 'updatedAt']) &&
+          isValidStr(incoming(), 'summary', 4000) &&
+          (!('questions' in incoming()) || (incoming().questions is list && incoming().questions.size() <= 100)) &&
+          (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
+        allow delete: if isSmartMarkTeacher(assignmentId);
       }
       match /files/{fileId} {
-        allow read, write: if isSmartMarkTeacher(assignmentId);
+        allow read: if isSmartMarkTeacher(assignmentId);
+        allow create: if isSmartMarkTeacher(assignmentId) &&
+          isValidId(fileId) &&
+          incoming().keys().hasOnly(['id', 'assignmentId', 'role', 'fileName', 'mimeType', 'sizeBytes', 'createdAt']) &&
+          isValidStr(incoming(), 'role', 60) &&
+          isSafeFileName(incoming().fileName) &&
+          isValidStr(incoming(), 'mimeType', 120) &&
+          incoming().sizeBytes is int && incoming().sizeBytes >= 0 && incoming().sizeBytes <= 10485760 &&
+          (!('createdAt' in incoming()) || isValidTs(incoming().createdAt));
+        allow update: if isSmartMarkTeacher(assignmentId) &&
+          isValidId(fileId) &&
+          incoming().keys().hasOnly(['id', 'assignmentId', 'role', 'fileName', 'mimeType', 'sizeBytes', 'createdAt']) &&
+          isValidStr(incoming(), 'role', 60) &&
+          isSafeFileName(incoming().fileName) &&
+          isValidStr(incoming(), 'mimeType', 120) &&
+          incoming().sizeBytes is int && incoming().sizeBytes >= 0 && incoming().sizeBytes <= 10485760 &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
+        allow delete: if isSmartMarkTeacher(assignmentId);
       }
       match /scanOriginals/{scanId} {
-        allow read, write: if isSmartMarkTeacher(assignmentId);
+        allow read: if isSmartMarkTeacher(assignmentId);
+        allow create: if isSmartMarkTeacher(assignmentId) &&
+          isValidId(scanId) &&
+          incoming().keys().hasOnly(['id', 'assignmentId', 'submissionId', 'pageIndex', 'fileName', 'sha256', 'createdAt']) &&
+          isValidStr(incoming(), 'submissionId', 128) &&
+          incoming().pageIndex is int && incoming().pageIndex >= 0 && incoming().pageIndex <= 500 &&
+          isSafeFileName(incoming().fileName) &&
+          isValidStr(incoming(), 'sha256', 128) &&
+          (!('createdAt' in incoming()) || isValidTs(incoming().createdAt));
+        allow update: if isSmartMarkTeacher(assignmentId) &&
+          isValidId(scanId) &&
+          incoming().keys().hasOnly(['id', 'assignmentId', 'submissionId', 'pageIndex', 'fileName', 'sha256', 'createdAt']) &&
+          isValidStr(incoming(), 'submissionId', 128) &&
+          incoming().pageIndex is int && incoming().pageIndex >= 0 && incoming().pageIndex <= 500 &&
+          isSafeFileName(incoming().fileName) &&
+          isValidStr(incoming(), 'sha256', 128) &&
+          (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
+        allow delete: if isSmartMarkTeacher(assignmentId);
       }
       match /auditLog/{auditId} {
         allow get, list: if isSmartMarkTeacher(assignmentId);
         allow create: if isSmartMarkTeacher(assignmentId) &&
+          isValidId(auditId) &&
+          incoming().keys().hasOnly([
+            'assignmentId', 'submissionId', 'actorId', 'actorName',
+            'action', 'previousMarks', 'newMarks', 'note', 'createdAt'
+          ]) &&
           incoming().actorId == request.auth.uid &&
           incoming().assignmentId == assignmentId &&
+          isValidStr(incoming(), 'submissionId', 128) &&
+          isValidStr(incoming(), 'actorName', 100) &&
+          isValidStr(incoming(), 'action', 80) &&
+          isValidStr(incoming(), 'note', 1000) &&
           isValidTs(incoming().createdAt);
         allow update, delete: if false;
       }
@@ -985,13 +1241,20 @@ service cloud.firestore {
           (resource.data.studentId == request.auth.uid && resource.data.status == 'RELEASED')
         );
         allow create: if isValidId(submissionId) && isValidSmartMarkSubmission(incoming()) && isSignedIn() &&
+          isOptionalSafeFileName(incoming(), 'fileName') &&
           incoming().assignmentId == assignmentId &&
           incoming().teacherId == smartMarkTeacherId(assignmentId) && (
             isSmartMarkTeacher(assignmentId) ||
             (
+              incoming().keys().hasOnly([
+                'assignmentId', 'studentId', 'studentName', 'teacherId', 'fileName',
+                'status', 'totalMarks', 'aiTotalMarks', 'finalTotalMarks',
+                'teacherNote', 'createdAt', 'updatedAt'
+              ]) &&
               request.auth.uid in get(/databases/$(database)/documents/smartMarkAssignments/$(assignmentId)).data.memberUids &&
               incoming().studentId == request.auth.uid &&
               incoming().status == 'PENDING' &&
+              (!('totalMarks' in incoming()) || incoming().totalMarks == get(/databases/$(database)/documents/smartMarkAssignments/$(assignmentId)).data.totalMarks) &&
               (!('aiTotalMarks' in incoming()) || incoming().aiTotalMarks == null) &&
               (!('finalTotalMarks' in incoming()) || incoming().finalTotalMarks == null) &&
               (!('teacherNote' in incoming()) || incoming().teacherNote == null || incoming().teacherNote == '') &&
@@ -999,9 +1262,13 @@ service cloud.firestore {
             )
           );
         allow update: if isValidId(submissionId) && isValidSmartMarkSubmission(incoming()) && isSmartMarkTeacher(assignmentId) &&
+          isOptionalSafeFileName(incoming(), 'fileName') &&
           incoming().assignmentId == existing().assignmentId &&
           incoming().studentId == existing().studentId &&
           incoming().teacherId == existing().teacherId &&
+          (!('totalMarks' in existing()) || incoming().totalMarks == existing().totalMarks) &&
+          (!('aiTotalMarks' in incoming()) || incoming().aiTotalMarks == null || !('totalMarks' in incoming()) || incoming().aiTotalMarks <= incoming().totalMarks) &&
+          (!('finalTotalMarks' in incoming()) || incoming().finalTotalMarks == null || !('totalMarks' in incoming()) || incoming().finalTotalMarks <= incoming().totalMarks) &&
           (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt);
         allow delete: if false;
       }
@@ -1017,7 +1284,9 @@ service cloud.firestore {
         isIntendedParentInviteStudent(existing())
       );
       allow list: if false;
-      allow create: if isValidCode(code) && isSignedIn() && isValidInvite(incoming()) &&
+      allow create: if isValidCode(code) &&
+        isParentUser() &&
+        isValidInvite(incoming()) &&
         incoming().code == code &&
         incoming().createdByUserId == request.auth.uid &&
         incoming().targetId == request.auth.uid &&
@@ -1072,8 +1341,20 @@ service cloud.firestore {
             isNotExpired(get(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data) &&
             getAfter(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data.status == 'accepted'
           ) ||
-          // Parent may ONLY create a PENDING request (never self-activate)
-          (incoming().parentId == request.auth.uid && incoming().status == 'pending')
+          // Parent may ONLY create a PENDING request backed by a valid matching pending invitation (never self-activate or spam arbitrary students)
+          (
+            isParentUser() &&
+            incoming().parentId == request.auth.uid &&
+            incoming().status == 'pending' &&
+            'inviteCode' in incoming() &&
+            isValidCode(incoming().inviteCode) &&
+            exists(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)) &&
+            get(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data.createdByUserId == request.auth.uid &&
+            get(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data.status == 'pending' &&
+            get(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data.revoked == false &&
+            isNotExpired(get(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data) &&
+            isValidInviteStudentRef(get(/databases/$(database)/documents/parentInvitations/$(incoming().inviteCode)).data, incoming().studentId)
+          )
         );
       allow update: if isValidId(linkId) && isValidParentLink(incoming()) && isSignedIn() &&
         existing().status != 'revoked' &&
@@ -1216,13 +1497,35 @@ service cloud.firestore {
     match /storageAttachments/{attachmentId} {
       allow get: if isValidId(attachmentId) && isSignedIn() && existing().ownerId == request.auth.uid;
       allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
-      allow create: if isValidId(attachmentId) && isSignedIn() && incoming().ownerId == request.auth.uid &&
+      allow create: if isValidId(attachmentId) && isSignedIn() &&
+        incoming().keys().hasOnly([
+          'id', 'ownerId', 'fileName', 'mimeType', 'sizeBytes',
+          'entityType', 'entityId', 'sha256', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().ownerId == request.auth.uid &&
+        isOptionalSafeFileName(incoming(), 'fileName') &&
+        isValidStr(incoming(), 'mimeType', 120) &&
+        isValidStr(incoming(), 'entityType', 60) &&
+        isValidStr(incoming(), 'entityId', 128) &&
+        isValidStr(incoming(), 'sha256', 128) &&
         incoming().sizeBytes is int && incoming().sizeBytes >= 0 && incoming().sizeBytes <= 10485760 &&
-        (!('createdAt' in incoming()) || isValidTs(incoming().createdAt));
+        (!('createdAt' in incoming()) || isValidTs(incoming().createdAt)) &&
+        (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
       allow update: if isValidId(attachmentId) && isSignedIn() &&
+        incoming().keys().hasOnly([
+          'id', 'ownerId', 'fileName', 'mimeType', 'sizeBytes',
+          'entityType', 'entityId', 'sha256', 'createdAt', 'updatedAt'
+        ]) &&
         existing().ownerId == request.auth.uid &&
         incoming().ownerId == existing().ownerId &&
-        incoming().sizeBytes is int && incoming().sizeBytes >= 0 && incoming().sizeBytes <= 10485760;
+        isOptionalSafeFileName(incoming(), 'fileName') &&
+        isValidStr(incoming(), 'mimeType', 120) &&
+        isValidStr(incoming(), 'entityType', 60) &&
+        isValidStr(incoming(), 'entityId', 128) &&
+        isValidStr(incoming(), 'sha256', 128) &&
+        incoming().sizeBytes is int && incoming().sizeBytes >= 0 && incoming().sizeBytes <= 10485760 &&
+        (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt) &&
+        (!('updatedAt' in incoming()) || isValidTs(incoming().updatedAt));
       allow delete: if isValidId(attachmentId) && isSignedIn() && existing().ownerId == request.auth.uid;
     }
   }

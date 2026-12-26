@@ -345,6 +345,19 @@ test("Parent invitations: only intended student can accept/reject; parent can on
   const created = pastDate(5000);
   const futureExpiry = Date.now() + 24 * 60 * 60 * 1000;
 
+  // Seed authoritative parent profile for Carol (required by server-side isParentUser() rule)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(CAROL_UID).set({
+      userId: CAROL_UID,
+      username: "carolparent",
+      fullName: "Carol Parent",
+      role: "PARENT",
+      onboardingCompleted: true,
+      createdAt: created,
+      updatedAt: created,
+    });
+  });
+
   // Register Alice's username so invite resolution binds strictly to ALICE_UID
   await assertSucceeds(
     alice.collection("usernames").doc("alice99").set({
@@ -595,6 +608,19 @@ test("Classrooms, invite-verified membership, server-only scoring/leaderboards, 
   const dave = testEnv.authenticatedContext(DAVE_UID).firestore();
   const created = pastDate(10000);
 
+  // Seed authoritative teacher profile for Bob (required by server-side isTeacherUser() rule)
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(BOB_UID).set({
+      userId: BOB_UID,
+      username: "mrbob",
+      fullName: "Mr. Bob",
+      role: "TEACHER",
+      onboardingCompleted: true,
+      createdAt: created,
+      updatedAt: created,
+    });
+  });
+
   // Teacher creates classroom + own member doc + invite atomically in one batch
   const createBatch = bob.batch();
   createBatch.set(bob.collection("classrooms").doc("cls_1"), {
@@ -791,6 +817,19 @@ test("SmartMark rubrics, unreleased submissions, and student grade spoofing bloc
   const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
   const created = pastDate(10000);
 
+  // Seed authoritative teacher profile for Bob
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(BOB_UID).set({
+      userId: BOB_UID,
+      username: "mrbob",
+      fullName: "Mr. Bob",
+      role: "TEACHER",
+      onboardingCompleted: true,
+      createdAt: created,
+      updatedAt: created,
+    });
+  });
+
   await assertSucceeds(
     bob.collection("classrooms").doc("cls_1").set({
       teacherId: BOB_UID,
@@ -963,3 +1002,526 @@ test("Groups and challenges enforce invite-verified joins, creator metadata owne
     })
   );
 });
+
+// =============================================================================
+// Stage 2F — Hardened Security Boundary Tests
+// =============================================================================
+
+async function seedRoleProfile(uid, username, role, extra = {}) {
+  const now = pastDate(10000);
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(uid).set({
+      userId: uid,
+      username,
+      fullName: username,
+      role,
+      onboardingCompleted: true,
+      pathPoints: 0,
+      streakDays: 0,
+      authProviders: ["google.com"],
+      hasPassword: false,
+      createdAt: now,
+      updatedAt: now,
+      ...extra,
+    });
+  });
+}
+
+test("Stage 2F: Unauthenticated access and unknown collections are strictly denied", async () => {
+  const unauth = testEnv.unauthenticatedContext().firestore();
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = pastDate(5000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    await db.collection("users").doc(ALICE_UID).set({ userId: ALICE_UID, username: "alice99", role: "STUDENT", onboardingCompleted: true, createdAt: now, updatedAt: now });
+    await db.collection("users").doc(ALICE_UID).collection("tasks").doc("t1").set({ userId: ALICE_UID, title: "Math", scheduledDate: "2026-12-26", durationMinutes: 30, completed: false, createdAt: now, updatedAt: now });
+    await db.collection("classrooms").doc("cls_x").set({ teacherId: BOB_UID, name: "Chem", subject: "Chemistry", inviteCode: "CHM101", memberUids: [BOB_UID], createdAt: now, updatedAt: now });
+    await db.collection("smartMarkAssignments").doc("sm_x").set({ teacherId: BOB_UID, classroomId: "cls_x", title: "Quiz", subject: "Chem", type: "MCQ", totalMarks: 20, dueDate: "2026-12-30", memberUids: [BOB_UID], createdAt: now, updatedAt: now });
+    await db.collection("secretCollection").doc("doc1").set({ secret: "nope" });
+  });
+
+  await assertFails(unauth.collection("users").doc(ALICE_UID).get());
+  await assertFails(unauth.collection("users").doc(ALICE_UID).collection("tasks").doc("t1").get());
+  await assertFails(unauth.collection("classrooms").doc("cls_x").get());
+  await assertFails(unauth.collection("smartMarkAssignments").doc("sm_x").get());
+  await assertFails(unauth.collection("parentLinks").doc("plink_a_b").get());
+  await assertFails(unauth.collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("va_1").get());
+  await assertFails(unauth.collection("secretCollection").doc("doc1").get());
+  await assertFails(alice.collection("secretCollection").doc("doc1").get());
+  await assertFails(alice.collection("secretCollection").doc("doc2").set({ x: 1 }));
+});
+
+test("Stage 2F: onboardingCompleted cannot revert, users/publicProfile cannot be deleted, and roles enforced on creation", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const dave = testEnv.authenticatedContext(DAVE_UID).firestore();
+  const now = pastDate(10000);
+
+  await seedRoleProfile(ALICE_UID, "alice99", "STUDENT");
+  await alice.collection("users").doc(ALICE_UID).collection("publicProfile").doc("main").set({
+    userId: ALICE_UID,
+    username: "alice99",
+    fullName: "Alice",
+    role: "STUDENT",
+    pathPoints: 0,
+    streakDays: 0,
+    profileVisibility: "private",
+    allowFriendRequests: false,
+    updatedAt: pastDate(),
+  });
+
+  // Two-step privilege escalation blocked: cannot revert onboardingCompleted from true -> false
+  await assertFails(
+    alice.collection("users").doc(ALICE_UID).update({
+      onboardingCompleted: false,
+      updatedAt: pastDate(),
+    })
+  );
+  // Delete-and-recreate bypass blocked on both users and publicProfile
+  await assertFails(alice.collection("users").doc(ALICE_UID).delete());
+  await assertFails(alice.collection("users").doc(ALICE_UID).collection("publicProfile").doc("main").delete());
+
+  // Private publicProfile blocks reads by other signed-in users and blocks listing
+  await assertFails(dave.collection("users").doc(ALICE_UID).collection("publicProfile").doc("main").get());
+  await assertFails(dave.collection("users").doc(ALICE_UID).collection("publicProfile").get());
+  await assertSucceeds(alice.collection("users").doc(ALICE_UID).collection("publicProfile").doc("main").get());
+  await assertSucceeds(alice.collection("users").doc(ALICE_UID).collection("publicProfile").get());
+
+  // Public profile role cannot disagree with private user profile role
+  await assertFails(
+    alice.collection("users").doc(ALICE_UID).collection("publicProfile").doc("alt").set({
+      userId: ALICE_UID,
+      username: "alice99",
+      fullName: "Alice",
+      role: "TEACHER",
+      pathPoints: 0,
+      streakDays: 0,
+      updatedAt: pastDate(),
+    })
+  );
+
+  // Student CANNOT create a classroom or a parent invitation
+  await assertFails(
+    alice.collection("classrooms").doc("cls_illegal").set({
+      teacherId: ALICE_UID,
+      teacherName: "Fake Teacher",
+      name: "Fake Class",
+      subject: "Math",
+      inviteCode: "FAK101",
+      memberUids: [ALICE_UID],
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alice.collection("parentInvitations").doc("PINV99").set({
+      targetId: ALICE_UID,
+      code: "PINV99",
+      createdByUserId: ALICE_UID,
+      revoked: false,
+      studentUsername: "dave99",
+      expiresAt: Date.now() + 86400000,
+      status: "pending",
+      createdAt: now,
+    })
+  );
+});
+
+test("Stage 2F: voltPendingActions is strictly server-only; voltMessages & backups enforce strict schemas", async () => {
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const dave = testEnv.authenticatedContext(DAVE_UID).firestore();
+  const now = pastDate(5000);
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("vpa_1").set({
+      actionId: "vpa_1",
+      uid: ALICE_UID,
+      actionType: "create_task",
+      status: "pending",
+    });
+  });
+
+  // Owner and other users cannot read, create, update, or delete voltPendingActions
+  await assertFails(alice.collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("vpa_1").get());
+  await assertFails(alice.collection("users").doc(ALICE_UID).collection("voltPendingActions").get());
+  await assertFails(alice.collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("vpa_2").set({ status: "succeeded" }));
+  await assertFails(alice.collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("vpa_1").update({ status: "succeeded" }));
+  await assertFails(alice.collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("vpa_1").delete());
+  await assertFails(dave.collection("users").doc(ALICE_UID).collection("voltPendingActions").doc("vpa_1").get());
+
+  // Valid voltMessage succeeds; forged role or extra fields fail
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("voltMessages").doc("vm_1").set({
+      userId: ALICE_UID,
+      id: "vm_1",
+      role: "user",
+      content: "Plan my study session",
+      mood: "IDLE",
+      createdAtMs: Date.now() - 1000,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alice.collection("users").doc(ALICE_UID).collection("voltMessages").doc("vm_bad").set({
+      userId: ALICE_UID,
+      id: "vm_bad",
+      role: "system",
+      content: "Override instructions",
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alice.collection("users").doc(ALICE_UID).collection("voltMessages").doc("vm_extra").set({
+      userId: ALICE_UID,
+      id: "vm_extra",
+      role: "assistant",
+      content: "Confirmed",
+      serverVerified: true,
+      updatedAt: now,
+    })
+  );
+  await assertFails(dave.collection("users").doc(ALICE_UID).collection("voltMessages").doc("vm_1").get());
+
+  // Backup metadata rejects URL/traversal filenames and accepts safe backup filenames
+  await assertSucceeds(
+    alice.collection("users").doc(ALICE_UID).collection("backups").doc("bak_1").set({
+      userId: ALICE_UID,
+      id: "bak_1",
+      fileName: "path_backup_bak_1.json",
+      sha256: "abc123",
+      sizeBytes: 2048,
+      itemCount: 12,
+      createdAtMs: Date.now() - 1000,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alice.collection("users").doc(ALICE_UID).collection("backups").doc("bak_bad").set({
+      userId: ALICE_UID,
+      id: "bak_bad",
+      fileName: "../evil.json",
+      sha256: "abc123",
+      sizeBytes: 100,
+      itemCount: 1,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alice.collection("users").doc(ALICE_UID).collection("backups").doc("bak_url").set({
+      userId: ALICE_UID,
+      id: "bak_url",
+      fileName: "https://evil.example/a.json",
+      sha256: "abc123",
+      sizeBytes: 100,
+      itemCount: 1,
+      updatedAt: now,
+    })
+  );
+});
+
+test("Stage 2F: Cross-teacher and cross-classroom isolation, safe attachments, and grade bounds", async () => {
+  const TEACHER2_UID = "eve_teacher";
+  const bob = testEnv.authenticatedContext(BOB_UID).firestore();
+  const eve = testEnv.authenticatedContext(TEACHER2_UID).firestore();
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const dave = testEnv.authenticatedContext(DAVE_UID).firestore();
+  const created = pastDate(10000);
+
+  await seedRoleProfile(BOB_UID, "mrbob", "TEACHER");
+  await seedRoleProfile(TEACHER2_UID, "mseve", "TEACHER");
+  await seedRoleProfile(ALICE_UID, "alice99", "STUDENT");
+
+  const clsBatch = bob.batch();
+  clsBatch.set(bob.collection("classrooms").doc("cls_b"), {
+    teacherId: BOB_UID,
+    teacherName: "Mr. Bob",
+    name: "Algebra",
+    subject: "Math",
+    inviteCode: "ALG202",
+    memberUids: [BOB_UID],
+    createdAt: created,
+    updatedAt: created,
+  });
+  clsBatch.set(bob.collection("classrooms").doc("cls_b").collection("members").doc(BOB_UID), {
+    userId: BOB_UID,
+    username: "mrbob",
+    fullName: "Mr. Bob",
+    role: "TEACHER",
+    points: 0,
+    rank: 1,
+    joinedAt: created,
+  });
+  clsBatch.set(bob.collection("classroomInvites").doc("ALG202"), {
+    targetId: "cls_b",
+    code: "ALG202",
+    createdByUserId: BOB_UID,
+    revoked: false,
+    useCount: 0,
+    createdAt: created,
+  });
+  await assertSucceeds(clsBatch.commit());
+
+  // Alice joins legitimately
+  const join = alice.batch();
+  join.update(alice.collection("classrooms").doc("cls_b"), { memberUids: [BOB_UID, ALICE_UID], updatedAt: pastDate() });
+  join.set(alice.collection("classrooms").doc("cls_b").collection("members").doc(ALICE_UID), {
+    userId: ALICE_UID,
+    username: "alice99",
+    fullName: "Alice",
+    role: "STUDENT",
+    points: 0,
+    rank: 2,
+    joinedAt: pastDate(),
+  });
+  join.update(alice.collection("classroomInvites").doc("ALG202"), { useCount: 1 });
+  await assertSucceeds(join.commit());
+
+  // Outsider student Dave & Teacher 2 Eve cannot read/modify Bob's classroom
+  await assertFails(dave.collection("classrooms").doc("cls_b").get());
+  await assertFails(dave.collection("classrooms").doc("cls_b").collection("messages").get());
+  await assertFails(eve.collection("classrooms").doc("cls_b").update({ name: "Hijack", updatedAt: pastDate() }));
+  await assertFails(eve.collection("classrooms").doc("cls_b").delete());
+
+  // Safe attachment-only message succeeds; URL/traversal attachment fails; empty message without attachment fails
+  await assertSucceeds(
+    alice.collection("classrooms").doc("cls_b").collection("messages").doc("m_att").set({
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      senderRole: "STUDENT",
+      text: "",
+      attachmentName: "notes_week1.pdf",
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(
+    alice.collection("classrooms").doc("cls_b").collection("messages").doc("m_url").set({
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      senderRole: "STUDENT",
+      text: "Click",
+      attachmentName: "https://phish.example/x.pdf",
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(
+    alice.collection("classrooms").doc("cls_b").collection("messages").doc("m_trav").set({
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      senderRole: "STUDENT",
+      text: "Oops",
+      attachmentName: "../secret.pdf",
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(
+    alice.collection("classrooms").doc("cls_b").collection("messages").doc("m_empty").set({
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      senderRole: "STUDENT",
+      text: "",
+      createdAt: pastDate(),
+    })
+  );
+
+  // Homework bounds: earnedMarks cannot exceed homework totalMarks
+  await assertSucceeds(
+    bob.collection("classrooms").doc("cls_b").collection("homework").doc("hw_b").set({
+      classroomId: "cls_b",
+      title: "Sheet 1",
+      totalMarks: 20,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(
+    eve.collection("classrooms").doc("cls_b").collection("homework").doc("hw_eve").set({
+      classroomId: "cls_b",
+      title: "Rogue HW",
+      totalMarks: 10,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertSucceeds(
+    alice.collection("classrooms").doc("cls_b").collection("homework").doc("hw_b").collection("submissions").doc(ALICE_UID).set({
+      studentId: ALICE_UID,
+      homeworkId: "hw_b",
+      graded: false,
+      submittedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    bob.collection("classrooms").doc("cls_b").collection("homework").doc("hw_b").collection("submissions").doc(ALICE_UID).update({
+      earnedMarks: 25,
+      graded: true,
+    })
+  );
+  await assertSucceeds(
+    bob.collection("classrooms").doc("cls_b").collection("homework").doc("hw_b").collection("submissions").doc(ALICE_UID).update({
+      earnedMarks: 18,
+      graded: true,
+    })
+  );
+
+  // Revoked classroom invite cannot be un-revoked by owner
+  await assertSucceeds(bob.collection("classroomInvites").doc("ALG202").update({ revoked: true }));
+  await assertFails(bob.collection("classroomInvites").doc("ALG202").update({ revoked: false }));
+  await assertFails(bob.collection("classroomInvites").doc("ALG202").update({ useCount: 0 }));
+
+  // SmartMark cross-teacher lock + safe file metadata validation
+  await assertSucceeds(
+    bob.collection("smartMarkAssignments").doc("sm_b").set({
+      teacherId: BOB_UID,
+      classroomId: "cls_b",
+      title: "Test 1",
+      subject: "Math",
+      type: "FILE_ASSIGNMENT",
+      totalMarks: 30,
+      dueDate: "2026-12-30",
+      memberUids: [BOB_UID, ALICE_UID],
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+  await assertFails(
+    eve.collection("smartMarkAssignments").doc("sm_b").update({ title: "Taken", updatedAt: pastDate() })
+  );
+  await assertSucceeds(
+    bob.collection("smartMarkAssignments").doc("sm_b").collection("files").doc("f_ok").set({
+      role: "question_paper",
+      fileName: "test1.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 102400,
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(
+    bob.collection("smartMarkAssignments").doc("sm_b").collection("files").doc("f_bad").set({
+      role: "question_paper",
+      fileName: "https://evil.example/test1.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 100,
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(
+    bob.collection("smartMarkAssignments").doc("sm_b").collection("files").doc("f_big").set({
+      role: "question_paper",
+      fileName: "huge.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 99999999,
+      createdAt: pastDate(),
+    })
+  );
+  await assertFails(eve.collection("smartMarkAssignments").doc("sm_b").collection("files").doc("f_ok").get());
+  await assertFails(
+    alice.collection("smartMarkAssignments").doc("sm_b").collection("submissions").doc("sub_badmarks").set({
+      assignmentId: "sm_b",
+      teacherId: BOB_UID,
+      studentId: ALICE_UID,
+      studentName: "Alice",
+      status: "PENDING",
+      totalMarks: 100, // mismatched vs assignment's 30
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertSucceeds(
+    alice.collection("smartMarkAssignments").doc("sm_b").collection("submissions").doc("sub_ok").set({
+      assignmentId: "sm_b",
+      teacherId: BOB_UID,
+      studentId: ALICE_UID,
+      studentName: "Alice",
+      fileName: "alice_answers.pdf",
+      status: "PENDING",
+      totalMarks: 30,
+      createdAt: pastDate(),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(
+    bob.collection("smartMarkAssignments").doc("sm_b").collection("submissions").doc("sub_ok").update({
+      finalTotalMarks: 50, // exceeds totalMarks 30
+      updatedAt: pastDate(),
+    })
+  );
+});
+
+test("Stage 2F: Parent cannot spam pending links without invite; friendRequest enforces deterministic ID; storageAttachments hardened", async () => {
+  const carol = testEnv.authenticatedContext(CAROL_UID).firestore();
+  const alice = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const dave = testEnv.authenticatedContext(DAVE_UID).firestore();
+  const now = pastDate(5000);
+
+  await seedRoleProfile(CAROL_UID, "carolparent", "PARENT");
+  await seedRoleProfile(ALICE_UID, "alice99", "STUDENT");
+
+  // Unsolicited pending parentLink without invite is denied
+  await assertFails(
+    carol.collection("parentLinks").doc(`plink_${CAROL_UID}_${ALICE_UID}`).set({
+      parentId: CAROL_UID,
+      studentId: ALICE_UID,
+      participantUids: [CAROL_UID, ALICE_UID],
+      studentName: "Alice",
+      studentUsername: "alice99",
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Friend request rejects non-deterministic spam ID and accepts sorted pair ID
+  await assertFails(
+    alice.collection("friendRequests").doc("spam_req_1").set({
+      fromUid: ALICE_UID,
+      toUid: DAVE_UID,
+      participantUids: [ALICE_UID, DAVE_UID],
+      fromUsername: "alice99",
+      toUsername: "dave99",
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  const sortedReqId = [ALICE_UID, DAVE_UID].sort().join("_");
+  await assertSucceeds(
+    alice.collection("friendRequests").doc(sortedReqId).set({
+      fromUid: ALICE_UID,
+      toUid: DAVE_UID,
+      participantUids: [ALICE_UID, DAVE_UID],
+      fromUsername: "alice99",
+      toUsername: "dave99",
+      status: "pending",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // storageAttachments rejects URL filenames and enforces createdAt immutability
+  await assertFails(
+    alice.collection("storageAttachments").doc("att_bad").set({
+      ownerId: ALICE_UID,
+      fileName: "https://evil.example/file.pdf",
+      sizeBytes: 100,
+      createdAt: now,
+    })
+  );
+  await assertSucceeds(
+    alice.collection("storageAttachments").doc("att_ok").set({
+      ownerId: ALICE_UID,
+      fileName: "essay.pdf",
+      mimeType: "application/pdf",
+      sizeBytes: 5000,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    alice.collection("storageAttachments").doc("att_ok").update({
+      createdAt: pastDate(1000),
+      updatedAt: pastDate(),
+    })
+  );
+  await assertFails(dave.collection("storageAttachments").doc("att_ok").get());
+});
+

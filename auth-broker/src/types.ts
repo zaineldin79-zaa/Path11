@@ -225,6 +225,9 @@ export interface AuthBrokerStore {
     executionToken: string;
     outcome: "succeeded" | "failed" | "reconciliation_required";
     failureReason?: string;
+    syncStatus?: import("./voltLedger.ts").VoltSyncStatus;
+    localVerified?: boolean;
+    cloudVerified?: boolean;
     nowMs?: number;
   }): Promise<CompleteLedgerOutcome>;
   cancelVoltPendingAction?(input: {

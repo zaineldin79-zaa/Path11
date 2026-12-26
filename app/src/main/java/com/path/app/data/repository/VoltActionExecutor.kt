@@ -19,6 +19,9 @@ import java.util.UUID
 object VoltNavigationTargets {
     const val LOCK_DEACTIVATE_OVERLAY = "lock_deactivate_overlay"
     const val LOCK_ACCESSIBILITY_SETTINGS = "lock_accessibility_settings"
+    const val SCREEN_PREFIX = "screen:"
+
+    fun screenTarget(destination: String): String = "$SCREEN_PREFIX${destination.trim().lowercase()}"
 }
 
 data class VoltActionSpec(
@@ -32,6 +35,8 @@ data class VoltExecutionResult(
     val message: String,
     val consumesQuota: Boolean = true,
     val navigationTarget: String? = null,
+    val localVerified: Boolean = true,
+    val syncStatusOverride: VoltSyncStatus? = null,
 )
 
 /**
@@ -64,6 +69,9 @@ object VoltActionCatalog {
         VoltActionSpec("sync_now", ALL, consumesQuota = false),
         VoltActionSpec("block_user", ALL, sensitive = true),
         VoltActionSpec("unblock_user", ALL),
+        VoltActionSpec("clear_volt_history", ALL, consumesQuota = false, sensitive = true),
+        VoltActionSpec("navigate_to_screen", ALL, consumesQuota = false),
+        VoltActionSpec("query_path_summary", ALL, consumesQuota = false),
 
         // Student planner, task notes, focus timer & study plans
         VoltActionSpec("create_task", STUDENT),
@@ -103,8 +111,9 @@ object VoltActionCatalog {
         VoltActionSpec("join_group_by_code", STU_TEACHER),
         VoltActionSpec("regenerate_group_invite", STU_TEACHER),
         VoltActionSpec("create_challenge", STUDENT),
+        VoltActionSpec("create_challenge_from_template", STUDENT),
 
-        // Teacher-only
+        // Teacher-only & collaborative SmartMark
         VoltActionSpec("create_classroom", TEACHER),
         VoltActionSpec("regenerate_classroom_invite", TEACHER),
         VoltActionSpec("revoke_classroom_invite", TEACHER, sensitive = true),
@@ -116,6 +125,8 @@ object VoltActionCatalog {
         VoltActionSpec("run_smartmark_ai_grade", TEACHER),
         VoltActionSpec("override_smartmark_score", TEACHER, sensitive = true),
         VoltActionSpec("release_smartmark_submission", TEACHER, sensitive = true),
+        VoltActionSpec("add_smartmark_submission", STU_TEACHER),
+        VoltActionSpec("attach_smartmark_file_metadata", TEACHER),
         VoltActionSpec("add_question_bank_entry", TEACHER),
 
         // Parent / Student linking & Parent monitoring (read-only over student academics)
@@ -136,6 +147,18 @@ object VoltActionCatalog {
         "disable_path_lock" to "open_path_lock_deactivate",
         "turn_off_path_lock" to "open_path_lock_deactivate",
         "mark_all_read" to "mark_all_notifications_read",
+        "submit_smartmark" to "add_smartmark_submission",
+        "create_smartmark_submission" to "add_smartmark_submission",
+        "attach_smartmark_file" to "attach_smartmark_file_metadata",
+        "clear_chat_history" to "clear_volt_history",
+        "clear_conversation" to "clear_volt_history",
+        "open_screen" to "navigate_to_screen",
+        "go_to_screen" to "navigate_to_screen",
+        "open_tab" to "navigate_to_screen",
+        "get_summary" to "query_path_summary",
+        "read_summary" to "query_path_summary",
+        "launch_challenge_template" to "create_challenge_from_template",
+        "start_challenge_template" to "create_challenge_from_template",
     )
 
     fun canonicalize(rawType: String): String {
@@ -150,6 +173,131 @@ object VoltActionCatalog {
     fun isAuthorized(spec: VoltActionSpec, role: UserRole?): Boolean {
         if (role == null) return false
         return role in spec.roles
+    }
+
+    sealed interface SingleTargetResolution<out T> {
+        data class Found<T>(val value: T) : SingleTargetResolution<T>
+        data class Missing(val targetNameEn: String, val targetNameAr: String, val targetNameFr: String) : SingleTargetResolution<Nothing>
+        data class NotFound(val detail: String) : SingleTargetResolution<Nothing>
+        data class Ambiguous(val candidates: List<String>) : SingleTargetResolution<Nothing>
+    }
+
+    fun resolveWeeklyParentReportTarget(
+        snapshot: PathAppSnapshot,
+        studentId: String?,
+        studentName: String?,
+    ): SingleTargetResolution<ParentChildLink> {
+        val activeLinks = snapshot.parentLinks.filter { it.status == "active" }
+        val explicitId = studentId?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitName = studentName?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            explicitId != null -> {
+                activeLinks.firstOrNull { it.studentId == explicitId }
+                    ?.let { SingleTargetResolution.Found(it) }
+                    ?: SingleTargetResolution.NotFound("That student is not actively linked to this parent account.")
+            }
+            explicitName != null -> {
+                val matches = activeLinks.filter { it.studentName.equals(explicitName, true) }
+                    .ifEmpty { activeLinks.filter { it.studentName.contains(explicitName, true) } }
+                when {
+                    matches.isEmpty() -> SingleTargetResolution.NotFound("No active linked student matched \"$explicitName\".")
+                    matches.size > 1 -> SingleTargetResolution.Ambiguous(matches.map { it.studentName.ifBlank { it.studentId } })
+                    else -> SingleTargetResolution.Found(matches.single())
+                }
+            }
+            activeLinks.isEmpty() -> SingleTargetResolution.Missing(
+                "active linked student",
+                "طالب مرتبط نشط",
+                "élève lié actif",
+            )
+            activeLinks.size > 1 -> SingleTargetResolution.Ambiguous(
+                activeLinks.map { it.studentName.ifBlank { it.studentId } },
+            )
+            else -> SingleTargetResolution.Found(activeLinks.single())
+        }
+    }
+
+    fun resolveFreedomRewardTarget(
+        snapshot: PathAppSnapshot,
+        rewardId: String?,
+        date: String?,
+    ): SingleTargetResolution<PlannerFreedomReward> {
+        val unclaimed = snapshot.plannerFreedomRewards.filter { !it.claimed }
+        val explicitId = rewardId?.trim()?.takeIf { it.isNotEmpty() }
+        val explicitDate = date?.trim()?.takeIf { it.isNotEmpty() }
+        return when {
+            explicitId != null -> {
+                snapshot.plannerFreedomRewards.firstOrNull { it.id == explicitId }
+                    ?.takeIf { !it.claimed }
+                    ?.let { SingleTargetResolution.Found(it) }
+                    ?: SingleTargetResolution.NotFound("No unclaimed freedom reward found with ID \"$explicitId\".")
+            }
+            explicitDate != null -> {
+                val matches = unclaimed.filter { it.date == explicitDate }
+                when {
+                    matches.isEmpty() -> SingleTargetResolution.NotFound("No unclaimed freedom reward found for date $explicitDate.")
+                    matches.size > 1 -> SingleTargetResolution.Ambiguous(matches.map { "${it.date} (${it.unlockedMinutes}m)" })
+                    else -> SingleTargetResolution.Found(matches.single())
+                }
+            }
+            unclaimed.isEmpty() -> SingleTargetResolution.Missing(
+                "unclaimed freedom reward",
+                "مكافأة وقت حر غير مستلمة",
+                "récompense non réclamée",
+            )
+            unclaimed.size > 1 -> SingleTargetResolution.Ambiguous(
+                unclaimed.map { "${it.date} (${it.unlockedMinutes}m)" },
+            )
+            else -> SingleTargetResolution.Found(unclaimed.single())
+        }
+    }
+
+    val smartMarkFileRoles: Set<String> = setOf("mark_scheme", "assignment_brief", "question_paper", "rubric", "reference")
+
+    val navDestinationsByRole: Map<UserRole, Set<String>> = mapOf(
+        UserRole.STUDENT to setOf(
+            "home", "insights", "lock", "groups", "profile", "settings",
+            "planner", "study_plan", "classrooms", "challenges",
+            "notifications", "search", "scanner", "achievements",
+        ),
+        UserRole.TEACHER to setOf(
+            "home", "classes", "assignments", "profile", "settings",
+            "classrooms", "smartmark", "question_bank", "notifications", "search",
+        ),
+        UserRole.PARENT to setOf(
+            "home", "children", "progress", "notifications", "profile", "settings",
+        ),
+    )
+
+    val queryTopicsByRole: Map<UserRole, Set<String>> = mapOf(
+        UserRole.STUDENT to setOf(
+            "overview", "notifications", "settings", "sync_status",
+            "tasks", "focus_progress", "study_plans", "challenges",
+            "classrooms", "friends", "groups", "path_lock",
+        ),
+        UserRole.TEACHER to setOf(
+            "overview", "notifications", "settings", "sync_status",
+            "classrooms", "friends", "groups", "smartmark", "question_bank", "pending_grading",
+        ),
+        UserRole.PARENT to setOf(
+            "overview", "notifications", "settings", "sync_status",
+            "linked_children", "low_mark_alerts", "weekly_reports",
+        ),
+    )
+
+    fun sanitizeSafeFileName(raw: String?, requireSmartMarkExt: Boolean): String? {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.length > 200) return null
+        if (Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(trimmed) || trimmed.contains(":") || trimmed.contains("..")) return null
+        val base = trimmed.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (base.isEmpty() || base == "." || base == "..") return null
+        if (requireSmartMarkExt) {
+            val dot = base.lastIndexOf('.')
+            if (dot <= 0 || dot == base.length - 1) return null
+            val ext = base.substring(dot + 1).lowercase()
+            if (ext !in PathConstants.SMARTMARK_ALLOWED_EXTENSIONS) return null
+        }
+        return base.take(120)
     }
 }
 
@@ -459,6 +607,19 @@ object VoltContextBuilder {
                             put("days", ch.durationDays)
                             put("active", ch.isActive)
                             put("participants", ch.participants.size)
+                        }
+                    }
+                }
+                if (role == UserRole.STUDENT && snapshot.challengeTemplates.isNotEmpty()) {
+                    putJsonArray("challengeTemplates") {
+                        snapshot.challengeTemplates.take(8).forEach { tpl ->
+                            addJsonObject {
+                                put("id", tpl.id)
+                                put("title", tpl.title.take(50))
+                                put("format", tpl.defaultFormat)
+                                put("days", tpl.defaultDurationDays)
+                                put("category", tpl.category)
+                            }
                         }
                     }
                 }
@@ -813,15 +974,29 @@ class VoltActionExecutor(
             "mark_notification_read" -> executeMarkNotificationRead(params, snapshot, repository)
             "mark_all_notifications_read" -> {
                 repository.markAllNotificationsRead()
+                if (!repository.snapshot.value.notifications.all { it.read }) {
+                    return PathResult.Error("Could not verify that all notifications were marked as read.")
+                }
                 PathResult.Success(VoltExecutionResult("Marked all notifications as read."))
             }
             "revoke_session" -> executeRevokeSession(params, snapshot, repository)
             "revoke_other_sessions" -> {
                 repository.revokeOtherSessions()
+                if (!repository.snapshot.value.sessions.all { it.isCurrent }) {
+                    return PathResult.Error("Could not verify that other sessions were revoked.")
+                }
                 PathResult.Success(VoltExecutionResult("Revoked all other sessions."))
             }
             "create_local_backup" -> when (val r = repository.createLocalBackup()) {
-                is PathResult.Success -> PathResult.Success(VoltExecutionResult("Backup saved: ${r.value.fileName}"))
+                is PathResult.Success -> {
+                    val saved = repository.snapshot.value.backups.any { it.id == r.value.id }
+                    val verified = repository.verifyBackup(r.value)
+                    if (!saved || verified !is PathResult.Success || !verified.value) {
+                        PathResult.Error("Backup could not be verified on disk.")
+                    } else {
+                        PathResult.Success(VoltExecutionResult("Backup saved and SHA-256 verified: ${r.value.fileName}"))
+                    }
+                }
                 is PathResult.Error -> r
             }
             "verify_backup" -> executeVerifyBackup(params, snapshot, repository)
@@ -841,6 +1016,9 @@ class VoltActionExecutor(
             "dismiss_planner_suggestion" -> {
                 val key = params.str("suggestionKey") ?: return PathResult.Error("Missing suggestionKey.")
                 repository.dismissPlannerSuggestion(key)
+                if (repository.snapshot.value.plannerDismissedSuggestions.none { it.suggestionKey == key }) {
+                    return PathResult.Error("Could not verify dismissed planner suggestion.")
+                }
                 PathResult.Success(VoltExecutionResult("Dismissed planner suggestion."))
             }
             "claim_freedom_reward" -> executeClaimFreedomReward(params, snapshot, repository)
@@ -848,21 +1026,41 @@ class VoltActionExecutor(
             "start_planner_day" -> {
                 val task = resolveTask(params, snapshot)
                 repository.startPlannerDay(task?.id)
+                val timer = repository.snapshot.value.dailyPlannerTimer
+                if (!timer.running) {
+                    return PathResult.Error("No incomplete task is available to start today's planner timer.")
+                }
                 val label = task?.let { " focusing on \"${it.title}\"" }.orEmpty()
                 PathResult.Success(VoltExecutionResult("Started daily planner timer$label."))
             }
             "toggle_planner_timer_pause" -> {
+                val wasRunning = repository.snapshot.value.dailyPlannerTimer.running
+                val hadTask = repository.snapshot.value.dailyPlannerTimer.activeTaskId != null
                 repository.togglePlannerTimerPause()
-                PathResult.Success(VoltExecutionResult("Toggled planner timer pause/resume."))
+                val afterTimer = repository.snapshot.value.dailyPlannerTimer
+                if (hadTask && afterTimer.running == wasRunning) {
+                    return PathResult.Error("Could not verify planner timer state change.")
+                }
+                PathResult.Success(
+                    VoltExecutionResult(
+                        if (afterTimer.running) "Resumed planner timer." else "Paused planner timer.",
+                    ),
+                )
             }
             "reset_planner_timer" -> {
                 repository.resetPlannerTimer()
+                if (repository.snapshot.value.dailyPlannerTimer.running) {
+                    return PathResult.Error("Could not verify planner timer reset.")
+                }
                 PathResult.Success(VoltExecutionResult("Reset planner timer."))
             }
             "select_focus_task" -> {
                 val task = resolveTask(params, snapshot)
                     ?: return PathResult.Error("Could not find that planner task.")
                 repository.selectPlannerFocusTask(task.id)
+                if (repository.snapshot.value.dailyPlannerTimer.activeTaskId != task.id) {
+                    return PathResult.Error("Could not verify focus task selection for \"${task.title}\".")
+                }
                 PathResult.Success(VoltExecutionResult("Selected \"${task.title}\" as focus task."))
             }
             "create_study_plan" -> executeCreateStudyPlan(params, effectiveDate, repository)
@@ -879,6 +1077,7 @@ class VoltActionExecutor(
                     message = "Opening the PATH LOCK deactivation challenge. You must complete the verification paragraph and 10-second countdown.",
                     consumesQuota = false,
                     navigationTarget = VoltNavigationTargets.LOCK_DEACTIVATE_OVERLAY,
+                    syncStatusOverride = VoltSyncStatus.NOT_APPLICABLE,
                 ),
             )
             "open_path_lock_permissions" -> PathResult.Success(
@@ -886,6 +1085,7 @@ class VoltActionExecutor(
                     message = "Opening Android Accessibility settings so you can grant PATH LOCK permission.",
                     consumesQuota = false,
                     navigationTarget = VoltNavigationTargets.LOCK_ACCESSIBILITY_SETTINGS,
+                    syncStatusOverride = VoltSyncStatus.NOT_APPLICABLE,
                 ),
             )
 
@@ -893,7 +1093,13 @@ class VoltActionExecutor(
             "join_classroom_by_code" -> {
                 val code = params.str("code") ?: return PathResult.Error("Classroom invite code is required.")
                 when (val r = repository.joinClassroomByCode(code)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Joined classroom \"${r.value.name}\"."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.classrooms.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify classroom membership for \"${r.value.name}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Joined classroom \"${r.value.name}\"."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -903,9 +1109,26 @@ class VoltActionExecutor(
                     is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("classroom", r.labels, lang))
                     ResolveResult.NotFound -> return PathResult.Error("Could not find that classroom.")
                 }
-                val text = params.str("text") ?: return PathResult.Error("Message text is required.")
-                repository.sendClassroomMessage(cls.id, text)
-                PathResult.Success(VoltExecutionResult("Sent message to \"${cls.name}\"."))
+                val rawText = params.str("text").orEmpty()
+                val rawAttachment = params.str("attachmentName")
+                val safeAttachment = if (rawAttachment != null) {
+                    sanitizeSafeFileName(rawAttachment, requireSmartMarkExt = false)
+                        ?: return PathResult.Error("Invalid attachment filename. URLs and path traversal are not allowed.")
+                } else null
+                if (rawText.isEmpty() && safeAttachment == null) {
+                    return PathResult.Error("Message text or attachment filename is required.")
+                }
+                val beforeCount = cls.messages.size
+                repository.sendClassroomMessage(cls.id, rawText, safeAttachment)
+                val afterMsgs = repository.snapshot.value.classrooms.firstOrNull { it.id == cls.id }?.messages.orEmpty()
+                val matched = afterMsgs.size > beforeCount && afterMsgs.any {
+                    it.text == rawText.trim() && it.attachmentName == safeAttachment
+                }
+                if (!matched) {
+                    return PathResult.Error("Could not verify that message was added to \"${cls.name}\".")
+                }
+                val attNote = safeAttachment?.let { " (attachment metadata: $it)" }.orEmpty()
+                PathResult.Success(VoltExecutionResult("Sent message to \"${cls.name}\"$attNote."))
             }
             "submit_homework" -> {
                 val cls = when (val r = resolveClassroomStrict(params, snapshot)) {
@@ -918,9 +1141,17 @@ class VoltActionExecutor(
                     is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("homework", r.labels, lang))
                     ResolveResult.NotFound -> return PathResult.Error("Could not find that homework assignment.")
                 }
+                val beforeSubmittedCount = hw.submittedCount
                 val isFirst = hw.submittedCount == 0
                 // Never pass model/client-supplied marks — grading stays strictly teacher-side.
                 repository.submitHomework(cls.id, hw.id, earnedMarks = null, isFirstSubmission = isFirst)
+                val afterHw = repository.snapshot.value.classrooms
+                    .firstOrNull { it.id == cls.id }
+                    ?.homework
+                    ?.firstOrNull { it.id == hw.id }
+                if (afterHw == null || (!afterHw.mySubmitted && afterHw.submittedCount <= beforeSubmittedCount)) {
+                    return PathResult.Error("Could not verify homework submission for \"${hw.title}\".")
+                }
                 PathResult.Success(VoltExecutionResult("Submitted homework \"${hw.title}\" in ${cls.name}."))
             }
             "submit_exam" -> {
@@ -939,19 +1170,34 @@ class VoltActionExecutor(
                     ?.associate { (k, v) -> k to (v.jsonPrimitive.contentOrNull ?: "") }
                     ?: emptyMap()
                 when (val r = repository.submitExam(cls.id, exam.id, answers)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Submitted exam \"${exam.title}\"."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.examSubmissions.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify exam submission for \"${exam.title}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Submitted exam \"${exam.title}\"."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
             "mark_rank_event_viewed" -> {
                 val eventId = params.str("eventId") ?: return PathResult.Error("Missing rank eventId.")
                 repository.markRankEventViewed(eventId)
+                if (repository.snapshot.value.classroomRankEventViews.none { it.eventId == eventId && it.viewerUserId == userId }) {
+                    return PathResult.Error("Could not verify rank event view state.")
+                }
                 PathResult.Success(VoltExecutionResult("Marked rank event as viewed."))
             }
             "add_friend" -> {
                 val username = params.str("username") ?: return PathResult.Error("Username is required.")
                 when (val r = repository.addFriend(username)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Sent friend request to ${r.value.username}."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.friends.none { it.userId == r.value.userId }) {
+                            PathResult.Error("Could not verify friend request for ${r.value.username}.")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Sent friend request to ${r.value.username}."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -963,6 +1209,11 @@ class VoltActionExecutor(
                 }
                 val accept = params.bool("accept") ?: return PathResult.Error("Specify accept=true or false.")
                 repository.respondFriendRequest(friend.userId, accept)
+                val afterFriend = repository.snapshot.value.friends.firstOrNull { it.userId == friend.userId }
+                val verified = if (accept) afterFriend?.status == "accepted" else afterFriend == null
+                if (!verified) {
+                    return PathResult.Error("Could not verify friend request response for ${friend.username}.")
+                }
                 PathResult.Success(VoltExecutionResult("${if (accept) "Accepted" else "Declined"} friend request from ${friend.username}."))
             }
             "remove_friend" -> {
@@ -972,19 +1223,34 @@ class VoltActionExecutor(
                     ResolveResult.NotFound -> return PathResult.Error("Could not find that friend.")
                 }
                 repository.removeFriend(friend.userId)
+                if (repository.snapshot.value.friends.any { it.userId == friend.userId }) {
+                    return PathResult.Error("Could not verify friend removal for ${friend.username}.")
+                }
                 PathResult.Success(VoltExecutionResult("Removed ${friend.username} from friends."))
             }
             "create_group" -> {
                 val name = params.str("name") ?: return PathResult.Error("Group name is required.")
                 when (val r = repository.createGroup(name, params.str("description").orEmpty())) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Created study group \"${r.value.name}\" (code ${r.value.inviteCode})."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.groups.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify study group \"${r.value.name}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Created study group \"${r.value.name}\" (code ${r.value.inviteCode})."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
             "join_group_by_code" -> {
                 val code = params.str("code") ?: return PathResult.Error("Group invite code is required.")
                 when (val r = repository.joinGroupByCode(code)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Joined study group \"${r.value.name}\"."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.groups.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify membership in study group \"${r.value.name}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Joined study group \"${r.value.name}\"."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -995,7 +1261,13 @@ class VoltActionExecutor(
                     ResolveResult.NotFound -> return PathResult.Error("Could not find that study group.")
                 }
                 when (val r = repository.regenerateGroupInvite(group.id)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("New invite code for \"${group.name}\": ${r.value.code}"))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.groupInvitations.none { it.id == r.value.id && it.code == r.value.code }) {
+                            PathResult.Error("Could not verify new invite code for \"${group.name}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("New invite code for \"${group.name}\": ${r.value.code}"))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -1007,7 +1279,13 @@ class VoltActionExecutor(
                 val subject = params.str("subject") ?: "General"
                 val grade = params.str("gradeLevel").orEmpty()
                 when (val r = repository.createClassroom(name, subject, grade)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Created classroom \"${r.value.name}\" (code ${r.value.inviteCode})."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.classrooms.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify classroom \"${r.value.name}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Created classroom \"${r.value.name}\" (code ${r.value.inviteCode})."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -1021,7 +1299,13 @@ class VoltActionExecutor(
                     return PathResult.Error("Only the classroom owner can regenerate invite codes.")
                 }
                 when (val r = repository.regenerateClassroomInvite(cls.id)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("New classroom invite code for \"${cls.name}\": ${r.value.code}"))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.classroomInvitations.none { it.id == r.value.id && it.code == r.value.code }) {
+                            PathResult.Error("Could not verify new invite code for \"${cls.name}\".")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("New classroom invite code for \"${cls.name}\": ${r.value.code}"))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -1039,6 +1323,9 @@ class VoltActionExecutor(
                     return PathResult.Error("Only the classroom owner can revoke invite codes.")
                 }
                 repository.revokeClassroomInvite(inv.id)
+                if (repository.snapshot.value.classroomInvitations.firstOrNull { it.id == inv.id }?.revoked != true) {
+                    return PathResult.Error("Could not verify classroom invitation revocation.")
+                }
                 PathResult.Success(VoltExecutionResult("Revoked classroom invitation."))
             }
             "create_homework" -> {
@@ -1053,15 +1340,34 @@ class VoltActionExecutor(
                 val title = params.str("title") ?: return PathResult.Error("Homework title is required.")
                 val dueDate = params.str("dueDate") ?: effectiveDate
                 val totalMarks = (params.double("totalMarks") ?: 100.0).coerceIn(1.0, 1000.0)
-                repository.createHomework(cls.id, title, params.str("description").orEmpty(), dueDate, totalMarks)
-                PathResult.Success(VoltExecutionResult("Assigned homework \"$title\" in ${cls.name}."))
+                val rawAttachment = params.str("attachmentName")
+                val safeAttachment = if (rawAttachment != null) {
+                    sanitizeSafeFileName(rawAttachment, requireSmartMarkExt = false)
+                        ?: return PathResult.Error("Invalid attachment filename. URLs and path traversal are not allowed.")
+                } else null
+                val beforeCount = cls.homework.size
+                repository.createHomework(cls.id, title, params.str("description").orEmpty(), dueDate, totalMarks, safeAttachment)
+                val afterHw = repository.snapshot.value.classrooms.firstOrNull { it.id == cls.id }?.homework.orEmpty()
+                val created = afterHw.firstOrNull { it.title == title.trim() && it.attachmentName == safeAttachment }
+                if (afterHw.size <= beforeCount || created == null) {
+                    return PathResult.Error("Could not verify homework \"$title\" in ${cls.name}.")
+                }
+                val attNote = safeAttachment?.let { " (attachment metadata: $it)" }.orEmpty()
+                PathResult.Success(VoltExecutionResult("Assigned homework \"$title\" in ${cls.name}$attNote."))
             }
             "create_exam" -> executeCreateExam(params, snapshot, userId, effectiveDate, repository)
             "grade_exam_submission" -> {
                 val subId = params.str("submissionId") ?: return PathResult.Error("Missing submissionId.")
                 val marks = params.double("manualMarks") ?: return PathResult.Error("Missing manualMarks.")
                 when (val r = repository.gradeExamSubmission(subId, marks)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Graded exam submission: $marks marks."))
+                    is PathResult.Success -> {
+                        val saved = repository.snapshot.value.examSubmissions.firstOrNull { it.id == subId }
+                        if (saved == null || saved.marksEarned != r.value.marksEarned) {
+                            PathResult.Error("Could not verify graded exam marks.")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Graded exam submission: ${r.value.marksEarned} marks."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -1070,21 +1376,39 @@ class VoltActionExecutor(
             "run_smartmark_ai_grade" -> executeRunSmartMarkGrade(params, snapshot, userId, repository)
             "override_smartmark_score" -> executeOverrideSmartMarkScore(params, snapshot, userId, repository)
             "release_smartmark_submission" -> executeReleaseSmartMark(params, snapshot, userId, repository)
+            "add_smartmark_submission" -> executeAddSmartMarkSubmission(params, snapshot, userId, role, lang, repository)
+            "attach_smartmark_file_metadata" -> executeAttachSmartMarkFileMetadata(params, snapshot, userId, role, lang, repository)
             "add_question_bank_entry" -> executeAddQuestionBank(params, repository)
+            "clear_volt_history" -> executeClearVoltHistory(lang, repository)
+            "navigate_to_screen" -> executeNavigateToScreen(params, role, lang)
+            "query_path_summary" -> executeQueryPathSummary(params, snapshot, role, lang)
+            "create_challenge_from_template" -> executeCreateChallengeFromTemplate(params, snapshot, lang, repository)
 
             // Parent & Linking
             "create_parent_invite" -> {
                 val studentUsername = params.str("studentUsername")
                     ?: return PathResult.Error("Student username is required.")
                 when (val r = repository.createParentInvite(studentUsername)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Parent invite code generated: ${r.value.code} (expires in 24h)."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.parentInvitations.none { it.code == r.value.code }) {
+                            PathResult.Error("Could not verify generated parent invite code.")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Parent invite code generated: ${r.value.code} (expires in 24h)."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
             "approve_parent_invite" -> {
                 val code = params.str("code") ?: return PathResult.Error("Invite code is required.")
                 when (val r = repository.approveParentInvite(code)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult("Approved parent link."))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.parentLinks.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify approved parent link.")
+                        } else {
+                            PathResult.Success(VoltExecutionResult("Approved parent link."))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -1095,6 +1419,10 @@ class VoltActionExecutor(
                     ResolveResult.NotFound -> return PathResult.Error("Parent link not found.")
                 }
                 repository.revokeParentLink(link.id)
+                val afterLink = repository.snapshot.value.parentLinks.firstOrNull { it.id == link.id }
+                if (afterLink != null && afterLink.status != "revoked") {
+                    return PathResult.Error("Could not verify parent link revocation.")
+                }
                 PathResult.Success(VoltExecutionResult("Revoked parent link for ${link.studentName}."))
             }
             "acknowledge_low_mark_alert" -> {
@@ -1103,38 +1431,34 @@ class VoltActionExecutor(
                     return PathResult.Error("Low-mark alert not found.")
                 }
                 repository.acknowledgeLowMarkAlert(alertId)
+                if (repository.snapshot.value.parentLowMarkAlerts.firstOrNull { it.id == alertId }?.acknowledged != true) {
+                    return PathResult.Error("Could not verify low-mark alert acknowledgement.")
+                }
                 PathResult.Success(VoltExecutionResult("Acknowledged low-mark alert."))
             }
             "generate_weekly_parent_report" -> {
-                val activeLinks = snapshot.parentLinks.filter { it.status == "active" }
-                val explicitId = params.str("studentId")
-                val explicitName = params.str("studentName")
-                val studentId = when {
-                    explicitId != null -> {
-                        activeLinks.firstOrNull { it.studentId == explicitId }?.studentId
-                            ?: return PathResult.Error("That student is not actively linked to this parent account.")
-                    }
-                    explicitName != null -> {
-                        val matches = activeLinks.filter { it.studentName.equals(explicitName, true) }
-                            .ifEmpty { activeLinks.filter { it.studentName.contains(explicitName, true) } }
-                        when {
-                            matches.isEmpty() -> return PathResult.Error("No active linked student matched \"$explicitName\".")
-                            matches.size > 1 -> return PathResult.Error(ambiguousMessage("linked student", matches.map { it.studentName }, lang))
-                            else -> matches.single().studentId
-                        }
-                    }
-                    activeLinks.isEmpty() -> return PathResult.Error("No active linked student found.")
-                    activeLinks.size > 1 -> return PathResult.Error(ambiguousMessage("linked student", activeLinks.map { it.studentName.ifBlank { it.studentId } }, lang))
-                    else -> return PathResult.Error(
-                        lang.tx(
-                            "Specify which linked student to generate the weekly report for.",
-                            "حدد الطالب المرتبط المطلوب إنشاء التقرير الأسبوعي له.",
-                            "Précisez l'élève lié pour lequel générer le rapport hebdomadaire.",
-                        ),
+                val studentId = when (
+                    val target = VoltActionCatalog.resolveWeeklyParentReportTarget(
+                        snapshot = snapshot,
+                        studentId = params.str("studentId"),
+                        studentName = params.str("studentName"),
+                    )
+                ) {
+                    is VoltActionCatalog.SingleTargetResolution.Found -> target.value.studentId
+                    is VoltActionCatalog.SingleTargetResolution.Missing -> return PathResult.Error("No active linked student found.")
+                    is VoltActionCatalog.SingleTargetResolution.NotFound -> return PathResult.Error(target.detail)
+                    is VoltActionCatalog.SingleTargetResolution.Ambiguous -> return PathResult.Error(
+                        ambiguousMessage("linked student", target.candidates, lang),
                     )
                 }
                 when (val r = repository.generateWeeklyParentReport(studentId)) {
-                    is PathResult.Success -> PathResult.Success(VoltExecutionResult(r.value.summaryText))
+                    is PathResult.Success -> {
+                        if (repository.snapshot.value.parentWeeklyReports.none { it.id == r.value.id }) {
+                            PathResult.Error("Could not verify saved weekly parent report.")
+                        } else {
+                            PathResult.Success(VoltExecutionResult(r.value.summaryText))
+                        }
+                    }
                     is PathResult.Error -> r
                 }
             }
@@ -1160,6 +1484,11 @@ class VoltActionExecutor(
                 ),
             )
         repository.updateSettings { it.copy(themeMode = mode) }
+        if (repository.snapshot.value.settings.themeMode != mode) {
+            return PathResult.Error(
+                lang.tx("Could not verify theme change.", "تعذر التحقق من تغيير المظهر.", "Impossible de vérifier le changement de thème."),
+            )
+        }
         val label = localizedThemeName(mode, lang)
         return PathResult.Success(
             VoltExecutionResult(
@@ -1233,6 +1562,28 @@ class VoltActionExecutor(
                 breakTimerMinutes = breakMin ?: s.breakTimerMinutes,
             )
         }
+        val after = repository.snapshot.value.settings
+        val verified = (theme == null || after.themeMode == theme) &&
+            (contrast == null || after.contrast == contrast) &&
+            (density == null || after.density == density) &&
+            (motion == null || after.motion == motion) &&
+            (lang == null || after.language == lang) &&
+            (soundFx == null || after.soundEffectsEnabled == soundFx) &&
+            (soundAch == null || after.achievementSoundEnabled == soundAch) &&
+            (soundFocus == null || after.focusSoundEnabled == soundFocus) &&
+            (push == null || after.pushNotificationsEnabled == push) &&
+            (hwAlert == null || after.homeworkAlertsEnabled == hwAlert) &&
+            (lowAlert == null || after.lowMarkAlertsEnabled == lowAlert) &&
+            (digest == null || after.weeklyParentDigestEnabled == digest) &&
+            (offline == null || after.offlineModeEnabled == offline) &&
+            (dailyGoal == null || after.dailyGoalMinutes == dailyGoal) &&
+            (focusMin == null || after.focusTimerMinutes == focusMin) &&
+            (breakMin == null || after.breakTimerMinutes == breakMin)
+        if (!verified) {
+            return PathResult.Error(
+                currentLang.tx("Could not verify updated settings.", "تعذر التحقق من تحديث الإعدادات.", "Impossible de vérifier les paramètres mis à jour."),
+            )
+        }
         val effectiveLang = lang ?: currentLang
         return PathResult.Success(
             VoltExecutionResult(
@@ -1256,6 +1607,10 @@ class VoltActionExecutor(
         val weekStart = params.str("weekStartsOn")?.lowercase()?.takeIf { it in setOf("saturday", "sunday", "monday") }
             ?: snapshot.weekStartsOn
         repository.updatePrivacy(vis, allow, weekStart)
+        val afterSnap = repository.snapshot.value
+        if (afterSnap.profileVisibility != vis || afterSnap.allowFriendRequests != allow || afterSnap.weekStartsOn != weekStart) {
+            return PathResult.Error("Could not verify updated privacy settings.")
+        }
         return PathResult.Success(VoltExecutionResult("Updated privacy settings ($vis, week starts $weekStart)."))
     }
 
@@ -1271,6 +1626,10 @@ class VoltActionExecutor(
             return PathResult.Error("No profile changes specified.")
         }
         repository.updateProfile(fullName, email, u.avatarDataUrl)
+        val afterUser = repository.snapshot.value.currentUser
+        if (afterUser == null || afterUser.fullName != fullName.trim().ifBlank { u.fullName } || afterUser.email != email.trim()) {
+            return PathResult.Error("Could not verify updated profile.")
+        }
         return PathResult.Success(VoltExecutionResult("Updated profile for $fullName."))
     }
 
@@ -1298,6 +1657,9 @@ class VoltActionExecutor(
             quietEnd = params.str("quietEnd") ?: cur.quietEnd,
         )
         repository.updateNotificationPreferences(next)
+        if (repository.snapshot.value.notificationPreferences != next) {
+            return PathResult.Error("Could not verify updated notification preferences.")
+        }
         return PathResult.Success(VoltExecutionResult("Updated notification preferences."))
     }
 
@@ -1310,6 +1672,9 @@ class VoltActionExecutor(
             ?: params.str("matchTitle")?.let { t -> snapshot.notifications.firstOrNull { it.title.contains(t, true) } }
             ?: return PathResult.Error("Notification not found.")
         repository.markNotificationRead(notif.id)
+        if (repository.snapshot.value.notifications.firstOrNull { it.id == notif.id }?.read != true) {
+            return PathResult.Error("Could not verify notification read state.")
+        }
         return PathResult.Success(VoltExecutionResult("Marked \"${notif.title}\" as read."))
     }
 
@@ -1321,6 +1686,9 @@ class VoltActionExecutor(
         val id = params.str("sessionId") ?: return PathResult.Error("Session ID is required.")
         if (snapshot.sessions.none { it.id == id }) return PathResult.Error("Session not found.")
         repository.revokeSession(id)
+        if (repository.snapshot.value.sessions.any { it.id == id }) {
+            return PathResult.Error("Could not verify session revocation for $id.")
+        }
         return PathResult.Success(VoltExecutionResult("Revoked session $id."))
     }
 
@@ -1348,7 +1716,11 @@ class VoltActionExecutor(
             else -> return PathResult.Error("Specify which backup (backupId or fileName) to verify.")
         }
         return when (val r = repository.verifyBackup(backup)) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult(if (r.value) "Backup ${backup.fileName} passed SHA-256 verification." else "Backup ${backup.fileName} verification failed."))
+            is PathResult.Success -> if (r.value) {
+                PathResult.Success(VoltExecutionResult("Backup ${backup.fileName} passed SHA-256 verification."))
+            } else {
+                PathResult.Error("Backup ${backup.fileName} failed SHA-256 verification.")
+            }
             is PathResult.Error -> r
         }
     }
@@ -1384,6 +1756,9 @@ class VoltActionExecutor(
             ?: return PathResult.Error("Could not find a real user matching that ID or username to block.")
         val username = friend?.username ?: classMember?.username ?: userId
         repository.blockUser(userId, username, params.str("reason").orEmpty())
+        if (repository.snapshot.value.blockedUsers.none { it.blockedUserId == userId }) {
+            return PathResult.Error("Could not verify that $username was blocked.")
+        }
         return PathResult.Success(VoltExecutionResult("Blocked $username."))
     }
 
@@ -1396,6 +1771,9 @@ class VoltActionExecutor(
             ?: params.str("username")?.let { un -> snapshot.blockedUsers.firstOrNull { it.blockedUsername.equals(un, true) } }
             ?: return PathResult.Error("Blocked user not found.")
         repository.unblockUser(blocked.blockedUserId)
+        if (repository.snapshot.value.blockedUsers.any { it.blockedUserId == blocked.blockedUserId }) {
+            return PathResult.Error("Could not verify that ${blocked.blockedUsername} was unblocked.")
+        }
         return PathResult.Success(VoltExecutionResult("Unblocked ${blocked.blockedUsername}."))
     }
 
@@ -1431,6 +1809,10 @@ class VoltActionExecutor(
             notes = params.str("notes").orEmpty(),
         )
         repository.upsertTask(task)
+        val saved = repository.snapshot.value.tasks.firstOrNull { it.id == task.id }
+        if (saved == null || saved.title != task.title || saved.durationMinutes != task.durationMinutes) {
+            return PathResult.Error("Could not verify created task \"$title\".")
+        }
         return PathResult.Success(VoltExecutionResult("Added \"$title\" to your planner (${task.scheduledDate}, ${task.durationMinutes} min)."))
     }
 
@@ -1467,6 +1849,10 @@ class VoltActionExecutor(
             notes = if (params.containsKey("notes")) params.str("notes").orEmpty() else existing.notes,
         )
         repository.upsertTask(updated)
+        val after = repository.snapshot.value.tasks.firstOrNull { it.id == updated.id }
+        if (after == null || after.title != updated.title || after.durationMinutes != updated.durationMinutes || after.scheduledDate != updated.scheduledDate) {
+            return PathResult.Error("Could not verify updates to task \"${updated.title}\".")
+        }
         return PathResult.Success(VoltExecutionResult("Updated task \"${updated.title}\"."))
     }
 
@@ -1533,6 +1919,11 @@ class VoltActionExecutor(
             )
         }
         repository.deleteTask(existing.id)
+        if (repository.snapshot.value.tasks.any { it.id == existing.id }) {
+            return PathResult.Error(
+                lang.tx("Could not verify deletion of \"${existing.title}\".", "تعذر التحقق من حذف المهمة \"${existing.title}\".", "Impossible de vérifier la suppression de « ${existing.title} »."),
+            )
+        }
         return PathResult.Success(
             VoltExecutionResult(
                 lang.tx("Deleted task \"${existing.title}\".", "تم حذف المهمة \"${existing.title}\".", "Tâche « ${existing.title} » supprimée."),
@@ -1546,26 +1937,24 @@ class VoltActionExecutor(
         repository: PathDataRepository,
     ): PathResult<VoltExecutionResult> {
         val lang = snapshot.settings.language
-        val unclaimed = snapshot.plannerFreedomRewards.filter { !it.claimed }
-        val rewardId = params.str("rewardId")
-        val date = params.str("date")
-        val reward = when {
-            rewardId != null -> snapshot.plannerFreedomRewards.firstOrNull { it.id == rewardId }
-                ?.takeIf { !it.claimed }
-                ?: return PathResult.Error("No unclaimed freedom reward found with ID \"$rewardId\".")
-            date != null -> {
-                val matches = unclaimed.filter { it.date == date }
-                when {
-                    matches.isEmpty() -> return PathResult.Error("No unclaimed freedom reward found for date $date.")
-                    matches.size > 1 -> return PathResult.Error(ambiguousMessage("freedom reward", matches.map { "${it.date} (${it.unlockedMinutes}m)" }, lang))
-                    else -> matches.single()
-                }
-            }
-            unclaimed.isEmpty() -> return PathResult.Error("No unclaimed freedom reward available.")
-            unclaimed.size > 1 -> return PathResult.Error(ambiguousMessage("freedom reward", unclaimed.map { "${it.date} (${it.unlockedMinutes}m)" }, lang))
-            else -> return PathResult.Error("Specify which freedom reward (rewardId or date) to claim.")
+        val reward = when (
+            val target = VoltActionCatalog.resolveFreedomRewardTarget(
+                snapshot = snapshot,
+                rewardId = params.str("rewardId"),
+                date = params.str("date"),
+            )
+        ) {
+            is VoltActionCatalog.SingleTargetResolution.Found -> target.value
+            is VoltActionCatalog.SingleTargetResolution.Missing -> return PathResult.Error("No unclaimed freedom reward available.")
+            is VoltActionCatalog.SingleTargetResolution.NotFound -> return PathResult.Error(target.detail)
+            is VoltActionCatalog.SingleTargetResolution.Ambiguous -> return PathResult.Error(
+                ambiguousMessage("freedom reward", target.candidates, lang),
+            )
         }
         repository.claimFreedomReward(reward.id)
+        if (repository.snapshot.value.plannerFreedomRewards.firstOrNull { it.id == reward.id }?.claimed != true) {
+            return PathResult.Error("Could not verify freedom reward claim.")
+        }
         return PathResult.Success(VoltExecutionResult("Claimed freedom reward (${reward.unlockedMinutes} min)."))
     }
 
@@ -1577,7 +1966,12 @@ class VoltActionExecutor(
             ?: return PathResult.Error("completedMinutes is required.")
         val plannedMin = params.int("plannedMinutes")?.coerceIn(1, 360) ?: completedMin
         val subject = params.str("subject") ?: "Focus Session"
+        val beforeCount = repository.snapshot.value.focusSessions.size
         repository.recordFocusSession(subject, plannedMin, completedMin, params.bool("completed") ?: true)
+        val after = repository.snapshot.value.focusSessions
+        if (after.size <= beforeCount || after.none { it.subject == subject && it.completedMinutes == completedMin }) {
+            return PathResult.Error("Could not verify recorded focus session.")
+        }
         return PathResult.Success(VoltExecutionResult("Logged ${completedMin}m focus session for $subject."))
     }
 
@@ -1593,7 +1987,12 @@ class VoltActionExecutor(
             ?.takeIf { it.isNotEmpty() }
             ?: listOf("General")
         val dailyMinutes = (params.int("dailyMinutes") ?: 60).coerceIn(15, 600)
+        val beforeCount = repository.snapshot.value.studyPlans.size
         repository.createStudyPlan(title, examDate, subjects, dailyMinutes)
+        val afterPlans = repository.snapshot.value.studyPlans
+        if (afterPlans.size <= beforeCount || afterPlans.none { it.title == title && it.examDate == examDate }) {
+            return PathResult.Error("Could not verify created study plan \"$title\".")
+        }
         return PathResult.Success(VoltExecutionResult("Created study plan \"$title\" until $examDate."))
     }
 
@@ -1612,6 +2011,13 @@ class VoltActionExecutor(
             }
             if (item != null) {
                 repository.toggleStudyPlanItem(plan.id, item.id)
+                val afterItem = repository.snapshot.value.studyPlans
+                    .firstOrNull { it.id == plan.id }
+                    ?.items
+                    ?.firstOrNull { it.id == item.id }
+                if (afterItem == null || afterItem.completed == item.completed) {
+                    return PathResult.Error("Could not verify study plan item update for \"${item.topic}\".")
+                }
                 return PathResult.Success(VoltExecutionResult("Toggled study plan item \"${item.topic}\"."))
             }
         }
@@ -1627,6 +2033,10 @@ class VoltActionExecutor(
             ?: params.str("matchTitle")?.let { t -> snapshot.studyPlanTopics.firstOrNull { it.title.contains(t, true) } }
             ?: return PathResult.Error("Study plan topic not found.")
         repository.toggleStudyPlanTopic(topic.id)
+        val after = repository.snapshot.value.studyPlanTopics.firstOrNull { it.id == topic.id }
+        if (after == null || after.completed == topic.completed) {
+            return PathResult.Error("Could not verify study plan topic update for \"${topic.title}\".")
+        }
         return PathResult.Success(VoltExecutionResult("Toggled study plan topic \"${topic.title}\"."))
     }
 
@@ -1639,6 +2049,10 @@ class VoltActionExecutor(
             ?: params.str("matchTitle")?.let { t -> snapshot.revisionRecommendations.firstOrNull { it.topic.contains(t, true) } }
             ?: return PathResult.Error("Revision recommendation not found.")
         repository.toggleRevisionRecommendation(rec.id)
+        val after = repository.snapshot.value.revisionRecommendations.firstOrNull { it.id == rec.id }
+        if (after == null || after.completed == rec.completed) {
+            return PathResult.Error("Could not verify revision recommendation update for \"${rec.topic}\".")
+        }
         return PathResult.Success(VoltExecutionResult("Toggled revision recommendation \"${rec.topic}\"."))
     }
 
@@ -1666,9 +2080,12 @@ class VoltActionExecutor(
         val blocked = (params["blockedFeatures"] as? JsonArray)
             ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
             ?: existing.blockedFeatures
-        repository.updateAppRestriction(
-            existing.copy(enabled = nextEnabled, mode = mode, blockedFeatures = blocked, keepAllowed = nextKeepAllowed),
-        )
+        val nextConfig = existing.copy(enabled = nextEnabled, mode = mode, blockedFeatures = blocked, keepAllowed = nextKeepAllowed)
+        repository.updateAppRestriction(nextConfig)
+        val persisted = repository.snapshot.value.pathLock.configs[appId]
+        if (persisted == null || persisted.enabled != nextEnabled || persisted.mode != mode || persisted.keepAllowed != nextKeepAllowed) {
+            return PathResult.Error(lang.tx("Could not verify PATH LOCK restriction update for $appId.", "تعذر التحقق من تحديث قيد PATH LOCK.", "Impossible de vérifier la restriction PATH LOCK."))
+        }
         return PathResult.Success(
             VoltExecutionResult(
                 lang.tx("Updated PATH LOCK restriction for $appId.", "تم تحديث قيد PATH LOCK لتطبيق $appId.", "Restriction PATH LOCK mise à jour pour $appId."),
@@ -1744,6 +2161,10 @@ class VoltActionExecutor(
         val start = params.str("start") ?: cur.scheduleStart
         val end = params.str("end") ?: cur.scheduleEnd
         repository.updatePathLockSchedule(nextEnabled, start, end)
+        val afterLock = repository.snapshot.value.pathLock
+        if (afterLock.scheduleEnabled != nextEnabled || afterLock.scheduleStart != start || afterLock.scheduleEnd != end) {
+            return PathResult.Error(lang.tx("Could not verify PATH LOCK schedule update.", "تعذر التحقق من تحديث جدول PATH LOCK.", "Impossible de vérifier la mise à jour du planning."))
+        }
         return PathResult.Success(
             VoltExecutionResult(
                 lang.tx(
@@ -1766,7 +2187,13 @@ class VoltActionExecutor(
             ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
             ?: emptyList()
         return when (val r = repository.createChallenge(title, format, days, participants)) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult("Created challenge \"${r.value.title}\" ($format, ${days}d)."))
+            is PathResult.Success -> {
+                if (repository.snapshot.value.challenges.none { it.id == r.value.id }) {
+                    PathResult.Error("Could not verify created challenge \"${r.value.title}\".")
+                } else {
+                    PathResult.Success(VoltExecutionResult("Created challenge \"${r.value.title}\" ($format, ${days}d)."))
+                }
+            }
             is PathResult.Error -> r
         }
     }
@@ -1810,7 +2237,12 @@ class VoltActionExecutor(
                 isMcq = obj.bool("isMcq") ?: true,
             )
         }.orEmpty()
+        val beforeCount = cls.exams.size
         repository.createExam(cls.id, title, dueDate, duration, questions)
+        val afterExams = repository.snapshot.value.classrooms.firstOrNull { it.id == cls.id }?.exams.orEmpty()
+        if (afterExams.size <= beforeCount || afterExams.none { it.title == title.trim() }) {
+            return PathResult.Error("Could not verify created exam \"$title\" in ${cls.name}.")
+        }
         return PathResult.Success(VoltExecutionResult("Created exam \"$title\" in ${cls.name}."))
     }
 
@@ -1845,7 +2277,13 @@ class VoltActionExecutor(
             markSchemeSummary = params.str("markSchemeSummary").orEmpty(),
         )
         return when (val r = repository.createSmartMarkAssignment(assignment)) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult("Created SmartMark assignment \"${r.value.title}\"."))
+            is PathResult.Success -> {
+                if (repository.snapshot.value.smartMarkAssignments.none { it.id == r.value.id }) {
+                    PathResult.Error("Could not verify created SmartMark assignment \"${r.value.title}\".")
+                } else {
+                    PathResult.Success(VoltExecutionResult("Created SmartMark assignment \"${r.value.title}\"."))
+                }
+            }
             is PathResult.Error -> r
         }
     }
@@ -1878,7 +2316,14 @@ class VoltActionExecutor(
             )
         }.orEmpty()
         return when (val r = repository.saveSmartMarkMarkScheme(assignment.id, questions, params.str("summary").orEmpty())) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult("Saved mark scheme for \"${assignment.title}\"."))
+            is PathResult.Success -> {
+                val saved = repository.snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignment.id }
+                if (saved == null || saved.questions.size != questions.size) {
+                    PathResult.Error("Could not verify saved mark scheme for \"${assignment.title}\".")
+                } else {
+                    PathResult.Success(VoltExecutionResult("Saved mark scheme for \"${assignment.title}\"."))
+                }
+            }
             is PathResult.Error -> r
         }
     }
@@ -1904,7 +2349,17 @@ class VoltActionExecutor(
             ResolveResult.NotFound -> return PathResult.Error("Submission not found.")
         }
         return when (val r = repository.runSmartMarkAiGrade(assignment.id, sub.id, params.str("extractedText").orEmpty())) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult("Completed SmartMark AI grading for ${sub.studentName}."))
+            is PathResult.Success -> {
+                val afterSub = repository.snapshot.value.smartMarkAssignments
+                    .firstOrNull { it.id == assignment.id }
+                    ?.submissions
+                    ?.firstOrNull { it.id == sub.id }
+                if (afterSub == null || afterSub.status != r.value.status) {
+                    PathResult.Error("Could not verify SmartMark AI grading result for ${sub.studentName}.")
+                } else {
+                    PathResult.Success(VoltExecutionResult("Completed SmartMark AI grading for ${sub.studentName}."))
+                }
+            }
             is PathResult.Error -> r
         }
     }
@@ -1931,7 +2386,17 @@ class VoltActionExecutor(
         }
         val newMarks = params.double("newMarks") ?: return PathResult.Error("newMarks is required.")
         return when (val r = repository.overrideSmartMarkScore(assignment.id, sub.id, newMarks, params.str("teacherNote").orEmpty())) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult("Updated ${sub.studentName}'s mark to $newMarks."))
+            is PathResult.Success -> {
+                val afterSub = repository.snapshot.value.smartMarkAssignments
+                    .firstOrNull { it.id == assignment.id }
+                    ?.submissions
+                    ?.firstOrNull { it.id == sub.id }
+                if (afterSub == null || afterSub.finalTotalMarks != r.value.finalTotalMarks) {
+                    PathResult.Error("Could not verify score override for ${sub.studentName}.")
+                } else {
+                    PathResult.Success(VoltExecutionResult("Updated ${sub.studentName}'s mark to ${r.value.finalTotalMarks}."))
+                }
+            }
             is PathResult.Error -> r
         }
     }
@@ -1957,7 +2422,17 @@ class VoltActionExecutor(
             ResolveResult.NotFound -> return PathResult.Error("Submission not found.")
         }
         return when (val r = repository.releaseSmartMarkSubmission(assignment.id, sub.id)) {
-            is PathResult.Success -> PathResult.Success(VoltExecutionResult("Released SmartMark result for ${sub.studentName}."))
+            is PathResult.Success -> {
+                val afterSub = repository.snapshot.value.smartMarkAssignments
+                    .firstOrNull { it.id == assignment.id }
+                    ?.submissions
+                    ?.firstOrNull { it.id == sub.id }
+                if (afterSub == null || afterSub.status != SmartMarkSubmissionStatus.RELEASED) {
+                    PathResult.Error("Could not verify release status for ${sub.studentName}.")
+                } else {
+                    PathResult.Success(VoltExecutionResult("Released SmartMark result for ${sub.studentName}."))
+                }
+            }
             is PathResult.Error -> r
         }
     }
@@ -1979,7 +2454,397 @@ class VoltActionExecutor(
             marks = (params.double("marks") ?: 2.0).coerceIn(0.5, 100.0),
         )
         repository.addQuestionBankEntry(entry)
+        if (repository.snapshot.value.questionBank.none { it.id == entry.id }) {
+            return PathResult.Error("Could not verify question bank entry.")
+        }
         return PathResult.Success(VoltExecutionResult("Added question to Question Bank (${entry.subject})."))
+    }
+
+    // --- Stage 2E canonical handlers ---
+
+    private fun sanitizeSafeFileName(raw: String?, requireSmartMarkExt: Boolean): String? =
+        VoltActionCatalog.sanitizeSafeFileName(raw, requireSmartMarkExt)
+
+    private suspend fun executeClearVoltHistory(
+        lang: AppLanguage,
+        repository: PathDataRepository,
+    ): PathResult<VoltExecutionResult> {
+        repository.clearVoltHistory()
+        if (repository.snapshot.value.voltMessages.isNotEmpty()) {
+            return PathResult.Error(
+                lang.tx(
+                    "Could not verify that VOLT chat history was cleared.",
+                    "تعذر التحقق من مسح سجل محادثة VOLT.",
+                    "Impossible de vérifier la suppression de l'historique VOLT.",
+                ),
+            )
+        }
+        return PathResult.Success(
+            VoltExecutionResult(
+                message = lang.tx(
+                    "Cleared your VOLT conversation history.",
+                    "تم مسح سجل محادثة VOLT.",
+                    "Historique de conversation VOLT effacé.",
+                ),
+                consumesQuota = false,
+                localVerified = true,
+            ),
+        )
+    }
+
+    private fun executeNavigateToScreen(
+        params: JsonObject,
+        role: UserRole,
+        lang: AppLanguage,
+    ): PathResult<VoltExecutionResult> {
+        val dest = params.str("destination")?.lowercase()?.replace('-', '_')?.replace(' ', '_')
+            ?: return PathResult.Error(
+                lang.tx(
+                    "Destination screen is required.",
+                    "اسم الشاشة المطلوبة غير محدد.",
+                    "La destination est requise.",
+                ),
+            )
+        val allowed = VoltActionCatalog.navDestinationsByRole[role].orEmpty()
+        if (dest !in allowed) {
+            return PathResult.Error(
+                lang.tx(
+                    "That screen is not available for your role.",
+                    "هذه الشاشة غير متاحة لدور حسابك.",
+                    "Cet écran n'est pas disponible pour votre rôle.",
+                ),
+            )
+        }
+        val label = dest.replace('_', ' ')
+        return PathResult.Success(
+            VoltExecutionResult(
+                message = lang.tx(
+                    "Opening $label.",
+                    "جارٍ فتح شاشة $label.",
+                    "Ouverture de $label.",
+                ),
+                consumesQuota = false,
+                navigationTarget = VoltNavigationTargets.screenTarget(dest),
+                localVerified = true,
+                syncStatusOverride = VoltSyncStatus.NOT_APPLICABLE,
+            ),
+        )
+    }
+
+    private fun executeQueryPathSummary(
+        params: JsonObject,
+        snapshot: PathAppSnapshot,
+        role: UserRole,
+        lang: AppLanguage,
+    ): PathResult<VoltExecutionResult> {
+        val topic = params.str("topic")?.lowercase()?.replace('-', '_')?.replace(' ', '_') ?: "overview"
+        val allowed = VoltActionCatalog.queryTopicsByRole[role].orEmpty()
+        if (topic !in allowed) {
+            return PathResult.Error(
+                lang.tx(
+                    "That summary topic is not available for your role.",
+                    "هذا الملخص غير متاح لدور حسابك.",
+                    "Ce résumé n'est pas disponible pour votre rôle.",
+                ),
+            )
+        }
+        val u = snapshot.currentUser
+        val summary = when (topic) {
+            "overview" -> when (role) {
+                UserRole.STUDENT -> lang.tx(
+                    "Overview: ${snapshot.tasks.count { !it.completed }} open tasks, ${snapshot.classrooms.size} classrooms, ${u?.pathPoints?.toInt() ?: 0} pts, ${u?.streakDays ?: 0}-day streak.",
+                    "ملخص سريع: ${snapshot.tasks.count { !it.completed }} مهام مفتوحة، ${snapshot.classrooms.size} فصول، ${u?.pathPoints?.toInt() ?: 0} نقطة، سلسلة ${u?.streakDays ?: 0} أيام.",
+                    "Aperçu : ${snapshot.tasks.count { !it.completed }} tâches ouvertes, ${snapshot.classrooms.size} classes, ${u?.pathPoints?.toInt() ?: 0} pts, série ${u?.streakDays ?: 0} j.",
+                )
+                UserRole.TEACHER -> {
+                    val pending = snapshot.smartMarkAssignments.sumOf { a -> a.submissions.count { it.status == SmartMarkSubmissionStatus.PENDING } }
+                    lang.tx(
+                        "Overview: ${snapshot.classrooms.size} classrooms, ${snapshot.smartMarkAssignments.size} SmartMark assignments, $pending pending submissions, ${snapshot.questionBank.size} question bank entries.",
+                        "ملخص سريع: ${snapshot.classrooms.size} فصول، ${snapshot.smartMarkAssignments.size} مهام SmartMark، $pending تسليمات قيد المراجعة، ${snapshot.questionBank.size} أسئلة.",
+                        "Aperçu : ${snapshot.classrooms.size} classes, ${snapshot.smartMarkAssignments.size} devoirs SmartMark, $pending copies en attente, ${snapshot.questionBank.size} questions.",
+                    )
+                }
+                UserRole.PARENT -> lang.tx(
+                    "Overview: ${snapshot.parentLinks.count { it.status == "active" }} linked children, ${snapshot.parentLowMarkAlerts.count { !it.acknowledged }} unread low-mark alerts, ${snapshot.parentWeeklyReports.size} weekly reports.",
+                    "ملخص سريع: ${snapshot.parentLinks.count { it.status == "active" }} طلاب مرتبطون، ${snapshot.parentLowMarkAlerts.count { !it.acknowledged }} تنبيهات غير مقروءة، ${snapshot.parentWeeklyReports.size} تقارير أسبوعية.",
+                    "Aperçu : ${snapshot.parentLinks.count { it.status == "active" }} élèves liés, ${snapshot.parentLowMarkAlerts.count { !it.acknowledged }} alertes non lues, ${snapshot.parentWeeklyReports.size} rapports hebdo.",
+                )
+            }
+            "notifications" -> lang.tx(
+                "Notifications: ${snapshot.notifications.count { !it.read }} unread out of ${snapshot.notifications.size}.",
+                "الإشعارات: ${snapshot.notifications.count { !it.read }} غير مقروءة من أصل ${snapshot.notifications.size}.",
+                "Notifications : ${snapshot.notifications.count { !it.read }} non lues sur ${snapshot.notifications.size}.",
+            )
+            "settings" -> lang.tx(
+                "Settings: theme=${snapshot.settings.themeMode.name}, language=${snapshot.settings.language.name}, daily goal=${snapshot.settings.dailyGoalMinutes}m, focus=${snapshot.settings.focusTimerMinutes}m.",
+                "الإعدادات: المظهر=${snapshot.settings.themeMode.name}، اللغة=${snapshot.settings.language.name}، الهدف اليومي=${snapshot.settings.dailyGoalMinutes} د، التركيز=${snapshot.settings.focusTimerMinutes} د.",
+                "Paramètres : thème=${snapshot.settings.themeMode.name}, langue=${snapshot.settings.language.name}, objectif=${snapshot.settings.dailyGoalMinutes} min, focus=${snapshot.settings.focusTimerMinutes} min.",
+            )
+            "sync_status" -> lang.tx(
+                "Sync status: ${snapshot.pendingSyncCount} pending changes, ${snapshot.backups.size} local backups.",
+                "حالة المزامنة: ${snapshot.pendingSyncCount} تغييرات معلّقة، ${snapshot.backups.size} نسخ احتياطية محلية.",
+                "Synchronisation : ${snapshot.pendingSyncCount} modifications en attente, ${snapshot.backups.size} sauvegardes locales.",
+            )
+            "tasks" -> {
+                val open = snapshot.tasks.count { !it.completed }
+                val done = snapshot.tasks.count { it.completed }
+                lang.tx(
+                    "Tasks: $open open, $done completed (${snapshot.tasks.size} total).",
+                    "المهام: $open مفتوحة، $done مكتملة (الإجمالي ${snapshot.tasks.size}).",
+                    "Tâches : $open ouvertes, $done terminées (${snapshot.tasks.size} au total).",
+                )
+            }
+            "focus_progress" -> {
+                val mins = snapshot.focusSessions.sumOf { it.completedMinutes }
+                lang.tx(
+                    "Focus progress: ${snapshot.focusSessions.size} sessions totaling $mins minutes.",
+                    "تقدم التركيز: ${snapshot.focusSessions.size} جلسات بإجمالي $mins دقيقة.",
+                    "Focus : ${snapshot.focusSessions.size} sessions pour $mins minutes.",
+                )
+            }
+            "study_plans" -> lang.tx(
+                "Study plans: ${snapshot.studyPlans.size} active plans, ${snapshot.revisionRecommendations.count { !it.completed }} open revision suggestions.",
+                "الخطط الدراسية: ${snapshot.studyPlans.size} خطط، ${snapshot.revisionRecommendations.count { !it.completed }} توصيات مراجعة مفتوحة.",
+                "Plans d'étude : ${snapshot.studyPlans.size} plans, ${snapshot.revisionRecommendations.count { !it.completed }} révisions ouvertes.",
+            )
+            "challenges" -> lang.tx(
+                "Challenges: ${snapshot.challenges.count { it.isActive }} active challenges, ${snapshot.challengeTemplates.size} templates available.",
+                "التحديات: ${snapshot.challenges.count { it.isActive }} تحديات نشطة، ${snapshot.challengeTemplates.size} قوالب جاهزة.",
+                "Défis : ${snapshot.challenges.count { it.isActive }} défis actifs, ${snapshot.challengeTemplates.size} modèles disponibles.",
+            )
+            "classrooms" -> lang.tx(
+                "Classrooms: ${snapshot.classrooms.size} classrooms, ${snapshot.classrooms.sumOf { it.homework.size }} homework items, ${snapshot.classrooms.sumOf { it.exams.size }} exams.",
+                "الفصول: ${snapshot.classrooms.size} فصول، ${snapshot.classrooms.sumOf { it.homework.size }} واجبات، ${snapshot.classrooms.sumOf { it.exams.size }} امتحانات.",
+                "Classes : ${snapshot.classrooms.size} classes, ${snapshot.classrooms.sumOf { it.homework.size }} devoirs, ${snapshot.classrooms.sumOf { it.exams.size }} examens.",
+            )
+            "friends" -> lang.tx(
+                "Friends: ${snapshot.friends.count { it.status == "accepted" }} accepted, ${snapshot.friends.count { it.status == "pending" }} pending.",
+                "الأصدقاء: ${snapshot.friends.count { it.status == "accepted" }} مقبولين، ${snapshot.friends.count { it.status == "pending" }} معلّقين.",
+                "Amis : ${snapshot.friends.count { it.status == "accepted" }} acceptés, ${snapshot.friends.count { it.status == "pending" }} en attente.",
+            )
+            "groups" -> lang.tx(
+                "Study groups: ${snapshot.groups.size} groups.",
+                "المجموعات الدراسية: ${snapshot.groups.size} مجموعات.",
+                "Groupes d'étude : ${snapshot.groups.size} groupes.",
+            )
+            "path_lock" -> lang.tx(
+                "PATH LOCK: status=${snapshot.pathLock.status.name}, scheduleEnabled=${snapshot.pathLock.scheduleEnabled} (${snapshot.pathLock.scheduleStart}–${snapshot.pathLock.scheduleEnd}).",
+                "PATH LOCK: الحالة=${snapshot.pathLock.status.name}، الجدول مفعّل=${snapshot.pathLock.scheduleEnabled} (${snapshot.pathLock.scheduleStart}–${snapshot.pathLock.scheduleEnd}).",
+                "PATH LOCK : statut=${snapshot.pathLock.status.name}, planning=${snapshot.pathLock.scheduleEnabled} (${snapshot.pathLock.scheduleStart}–${snapshot.pathLock.scheduleEnd}).",
+            )
+            "smartmark" -> {
+                val totalSubs = snapshot.smartMarkAssignments.sumOf { it.submissions.size }
+                val released = snapshot.smartMarkAssignments.sumOf { a -> a.submissions.count { it.status == SmartMarkSubmissionStatus.RELEASED } }
+                lang.tx(
+                    "SmartMark: ${snapshot.smartMarkAssignments.size} assignments, $totalSubs submissions ($released released), ${snapshot.smartMarkFiles.size} file records.",
+                    "SmartMark: ${snapshot.smartMarkAssignments.size} مهام، $totalSubs تسليمات ($released منشورة)، ${snapshot.smartMarkFiles.size} ملفات.",
+                    "SmartMark : ${snapshot.smartMarkAssignments.size} devoirs, $totalSubs copies ($released publiées), ${snapshot.smartMarkFiles.size} fichiers.",
+                )
+            }
+            "question_bank" -> lang.tx(
+                "Question bank: ${snapshot.questionBank.size} entries.",
+                "بنك الأسئلة: ${snapshot.questionBank.size} أسئلة.",
+                "Banque de questions : ${snapshot.questionBank.size} entrées.",
+            )
+            "pending_grading" -> {
+                val pendingSm = snapshot.smartMarkAssignments.sumOf { a -> a.submissions.count { it.status == SmartMarkSubmissionStatus.PENDING } }
+                val pendingExams = snapshot.examSubmissions.count { !it.graded }
+                lang.tx(
+                    "Pending grading: $pendingSm SmartMark submissions and $pendingExams exam submissions.",
+                    "بانتظار التصحيح: $pendingSm تسليمات SmartMark و$pendingExams تسليمات امتحانات.",
+                    "À corriger : $pendingSm copies SmartMark et $pendingExams copies d'examen.",
+                )
+            }
+            "linked_children" -> {
+                val active = snapshot.parentLinks.filter { it.status == "active" }
+                val names = active.joinToString(", ") { it.studentName.ifBlank { it.studentId } }
+                lang.tx(
+                    "Linked children (${active.size}): ${names.ifBlank { "none" }}.",
+                    "الأبناء المرتبطون (${active.size}): ${names.ifBlank { "لا يوجد" }}.",
+                    "Élèves liés (${active.size}) : ${names.ifBlank { "aucun" }}.",
+                )
+            }
+            "low_mark_alerts" -> lang.tx(
+                "Low-mark alerts: ${snapshot.parentLowMarkAlerts.count { !it.acknowledged }} unread of ${snapshot.parentLowMarkAlerts.size}.",
+                "تنبيهات الدرجات المنخفضة: ${snapshot.parentLowMarkAlerts.count { !it.acknowledged }} غير مقروءة من أصل ${snapshot.parentLowMarkAlerts.size}.",
+                "Alertes notes basses : ${snapshot.parentLowMarkAlerts.count { !it.acknowledged }} non lues sur ${snapshot.parentLowMarkAlerts.size}.",
+            )
+            "weekly_reports" -> lang.tx(
+                "Weekly reports: ${snapshot.parentWeeklyReports.size} saved reports.",
+                "التقارير الأسبوعية: ${snapshot.parentWeeklyReports.size} تقارير محفوظة.",
+                "Rapports hebdomadaires : ${snapshot.parentWeeklyReports.size} rapports enregistrés.",
+            )
+            else -> return PathResult.Error("Unsupported summary topic.")
+        }
+        return PathResult.Success(
+            VoltExecutionResult(
+                message = summary,
+                consumesQuota = false,
+                localVerified = true,
+                syncStatusOverride = VoltSyncStatus.NOT_APPLICABLE,
+            ),
+        )
+    }
+
+    private suspend fun executeCreateChallengeFromTemplate(
+        params: JsonObject,
+        snapshot: PathAppSnapshot,
+        lang: AppLanguage,
+        repository: PathDataRepository,
+    ): PathResult<VoltExecutionResult> {
+        val template = when (val r = resolveChallengeTemplateStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("challenge template", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("Challenge template not found.")
+        }
+        val title = params.str("title") ?: template.title
+        val participants = (params["participantNames"] as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitive.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+            ?: emptyList()
+        return when (val r = repository.createChallenge(title, template.defaultFormat, template.defaultDurationDays, participants)) {
+            is PathResult.Success -> {
+                if (repository.snapshot.value.challenges.none { it.id == r.value.id }) {
+                    PathResult.Error("Could not verify created challenge \"${r.value.title}\".")
+                } else {
+                    PathResult.Success(
+                        VoltExecutionResult(
+                            "Created challenge \"${r.value.title}\" from template \"${template.title}\" (${template.defaultFormat}, ${template.defaultDurationDays}d).",
+                        ),
+                    )
+                }
+            }
+            is PathResult.Error -> r
+        }
+    }
+
+    private suspend fun executeAddSmartMarkSubmission(
+        params: JsonObject,
+        snapshot: PathAppSnapshot,
+        userId: String,
+        role: UserRole,
+        lang: AppLanguage,
+        repository: PathDataRepository,
+    ): PathResult<VoltExecutionResult> {
+        val assignment = when (val r = resolveSmartMarkStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("SmartMark assignment", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("SmartMark assignment not found.")
+        }
+        val cls = snapshot.classrooms.firstOrNull { it.id == assignment.classroomId }
+            ?: return PathResult.Error("Classroom not found for this SmartMark assignment.")
+        val rawFile = params.str("fileName")
+        val safeFile = if (rawFile != null) {
+            sanitizeSafeFileName(rawFile, requireSmartMarkExt = true)
+                ?: return PathResult.Error("Invalid SmartMark file name. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX (no URLs).")
+        } else null
+
+        val explicitId = params.str("studentId")
+        if (explicitId != null && explicitId.lowercase().startsWith("stu_")) {
+            return PathResult.Error("Select a real student who belongs to this classroom.")
+        }
+        val targetMember = when (role) {
+            UserRole.STUDENT -> {
+                if (explicitId != null && explicitId != userId) {
+                    return PathResult.Error("Students can only submit SmartMark work for themselves.")
+                }
+                cls.members.firstOrNull { it.userId == userId }
+                    ?: return PathResult.Error("You are not a member of this classroom.")
+            }
+            UserRole.TEACHER -> {
+                if (assignment.teacherId != userId || cls.teacherId != userId) {
+                    return PathResult.Error("Only the assignment owner can add submissions for students.")
+                }
+                when {
+                    explicitId != null -> cls.members.firstOrNull { it.userId == explicitId }
+                        ?: return PathResult.Error("Student is not a member of this classroom.")
+                    params.str("studentName") != null -> {
+                        val needle = params.str("studentName")!!
+                        when (val m = resolveExactOrContains(cls.members, needle, label = { it.fullName.ifBlank { it.username } }, altContains = { mem, q -> mem.username.contains(q, true) })) {
+                            is ResolveResult.Found -> m.value
+                            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("student", m.labels, lang))
+                            ResolveResult.NotFound -> return PathResult.Error("Student is not a member of this classroom.")
+                        }
+                    }
+                    else -> return PathResult.Error("Specify which classroom student this submission belongs to.")
+                }
+            }
+            UserRole.PARENT -> return PathResult.Error("Parents cannot add SmartMark submissions.")
+        }
+        val displayName = targetMember.fullName.ifBlank { targetMember.username }
+        return when (val r = repository.addSmartMarkSubmission(assignment.id, targetMember.userId, displayName, safeFile)) {
+            is PathResult.Success -> {
+                val verified = repository.snapshot.value.smartMarkAssignments
+                    .firstOrNull { it.id == assignment.id }
+                    ?.submissions
+                    ?.any { it.id == r.value.id } == true
+                if (!verified) {
+                    PathResult.Error("Could not verify SmartMark submission for $displayName.")
+                } else {
+                    val fileNote = safeFile?.let { " (file metadata: $it)" }.orEmpty()
+                    PathResult.Success(VoltExecutionResult("Added SmartMark submission for $displayName in \"${assignment.title}\"$fileNote."))
+                }
+            }
+            is PathResult.Error -> r
+        }
+    }
+
+    private suspend fun executeAttachSmartMarkFileMetadata(
+        params: JsonObject,
+        snapshot: PathAppSnapshot,
+        userId: String,
+        role: UserRole,
+        lang: AppLanguage,
+        repository: PathDataRepository,
+    ): PathResult<VoltExecutionResult> {
+        if (role != UserRole.TEACHER) {
+            return PathResult.Error("Only teachers can attach SmartMark file metadata.")
+        }
+        val assignment = when (val r = resolveSmartMarkStrict(params, snapshot)) {
+            is ResolveResult.Found -> r.value
+            is ResolveResult.Ambiguous -> return PathResult.Error(ambiguousMessage("SmartMark assignment", r.labels, lang))
+            ResolveResult.NotFound -> return PathResult.Error("SmartMark assignment not found.")
+        }
+        if (assignment.teacherId != userId) {
+            return PathResult.Error("Only the assignment owner can attach SmartMark file metadata.")
+        }
+        val safeFile = sanitizeSafeFileName(params.str("fileName"), requireSmartMarkExt = true)
+            ?: return PathResult.Error("Invalid SmartMark file name. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX (no URLs).")
+        val fileRole = (params.str("role") ?: "mark_scheme").lowercase()
+        if (fileRole !in VoltActionCatalog.smartMarkFileRoles) {
+            return PathResult.Error("Unsupported SmartMark file role.")
+        }
+        val sizeElem = params["sizeBytes"] as? JsonPrimitive
+        val sizeBytes = when {
+            sizeElem == null || sizeElem is JsonNull || sizeElem.booleanOrNull != null -> null
+            sizeElem.isString -> sizeElem.content.trim().takeIf { it.isNotEmpty() && !it.contains('.') }?.toLongOrNull()
+            else -> sizeElem.longOrNull?.takeIf { sizeElem.doubleOrNull == it.toDouble() }
+        }
+        if (sizeBytes == null || sizeBytes !in 1L..PathConstants.SMARTMARK_MAX_FILE_BYTES) {
+            return PathResult.Error("SmartMark file size must be between 1 byte and 10 MB.")
+        }
+        val mimeType = params.str("mimeType")?.take(100) ?: "application/octet-stream"
+        return when (val r = repository.attachSmartMarkFile(assignment.id, fileRole, safeFile, mimeType, sizeBytes)) {
+            is PathResult.Success -> {
+                val verified = repository.snapshot.value.smartMarkFiles.any { it.id == r.value.id }
+                if (!verified) {
+                    PathResult.Error("Could not verify SmartMark file metadata \"$safeFile\".")
+                } else {
+                    PathResult.Success(
+                        VoltExecutionResult("Recorded SmartMark file metadata \"$safeFile\" ($fileRole) for \"${assignment.title}\". No binary file was uploaded."),
+                    )
+                }
+            }
+            is PathResult.Error -> r
+        }
+    }
+
+    private fun resolveChallengeTemplateStrict(params: JsonObject, snapshot: PathAppSnapshot): ResolveResult<ChallengeTemplateRecord> {
+        params.str("templateId")?.let { id ->
+            val found = snapshot.challengeTemplates.firstOrNull { it.id == id }
+            return if (found != null) ResolveResult.Found(found) else ResolveResult.NotFound
+        }
+        val needle = params.str("templateTitle") ?: return ResolveResult.NotFound
+        return resolveExactOrContains(snapshot.challengeTemplates, needle, label = { it.title })
     }
 
     private sealed class ResolveResult<out T> {
