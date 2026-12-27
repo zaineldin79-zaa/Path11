@@ -22,6 +22,7 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.auth
 import com.path.app.BuildConfig
 import com.path.app.R
+import com.path.app.domain.model.PathConstants
 import com.path.app.domain.model.UserProfile
 import com.path.app.domain.repository.PathResult
 import kotlinx.coroutines.CancellationException
@@ -528,7 +529,7 @@ class PathAuthBrokerClient(
                             allowed = json.boolOpt("allowed", true),
                             date = json.stringOpt("date"),
                             countUsed = json.intOpt("countUsed", 0),
-                            limit = json.intOpt("limit", 10),
+                            limit = json.intOpt("limit", PathConstants.VOLT_ACTION_DAILY_LIMIT),
                         )
                     )
                 } else {
@@ -559,7 +560,7 @@ class PathAuthBrokerClient(
                 val json = parseJson(resp.body?.string().orEmpty())
                 if (resp.isSuccessful) {
                     val used = json.intOpt("countUsed", 0)
-                    val limit = json.intOpt("limit", 10)
+                    val limit = json.intOpt("limit", PathConstants.VOLT_ACTION_DAILY_LIMIT)
                     PathResult.Success(
                         VoltActionConsumePayload(
                             allowed = used < limit,
@@ -686,7 +687,7 @@ class PathAuthBrokerClient(
                             quotaConsumed = json.boolOpt("quotaConsumed", false),
                             date = json.stringOpt("date"),
                             countUsed = json.intOpt("countUsed", 0),
-                            limit = json.intOpt("limit", 10),
+                            limit = json.intOpt("limit", PathConstants.VOLT_ACTION_DAILY_LIMIT),
                             quotaEventId = json.stringOpt("quotaEventId").takeIf { it.isNotBlank() },
                             syncStatus = json.stringOpt("syncStatus").takeIf { it.isNotBlank() },
                             localVerified = (json["localVerified"] as? JsonPrimitive)?.booleanOrNull,

@@ -18,7 +18,6 @@ import com.path.app.data.local.AuthTokenStore
 import com.path.app.data.local.DailyPlannerTimerCheckpointStore
 import com.path.app.data.local.LocalPathStore
 import com.path.app.data.local.MobileTokenBundle
-import com.path.app.data.local.MutationReplayOutcome
 import com.path.app.data.local.PathSyncOutbox
 import com.path.app.data.remote.MobileRefreshResponse
 import com.path.app.data.remote.RemoteAuthResponse
@@ -32,10 +31,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.util.UUID
-import kotlin.coroutines.coroutineContext
 
 /**
  * Clean Firebase-agnostic repository combining atomic local persistence of all 66 entities
@@ -76,7 +73,6 @@ class DefaultPathRepository(
     private val mutex = Mutex()
     private val refreshMutex = Mutex()
     private val voltConfirmMutex = Mutex()
-    private val clearVoltHistoryMutex = Mutex()
     private val inFlightVoltActionIds = mutableSetOf<String>()
     private val _snapshot = MutableStateFlow(
         PathAppSnapshot(
@@ -781,15 +777,26 @@ class DefaultPathRepository(
     private var lastTimerDiskPersistMs: Long = 0L
 
     override suspend fun upsertTask(task: PlannerTask) {
-        if (task.durationMinutes <= 0 || task.durationMinutes > 720) {
+        upsertTaskInternal(task, preserveExistingDuration = false)
+    }
+
+    override suspend fun updateTaskPreservingDuration(task: PlannerTask) {
+        upsertTaskInternal(task, preserveExistingDuration = true)
+    }
+
+    private suspend fun upsertTaskInternal(task: PlannerTask, preserveExistingDuration: Boolean) {
+        if (!preserveExistingDuration && (task.durationMinutes <= 0 || task.durationMinutes > 720)) {
             return
         }
         var savedTask: PlannerTask? = null
         mutate { snap ->
             val existing = snap.tasks.firstOrNull { it.id == task.id }
-            val normalizedDuration = DailyPlannerTimerEngine.normalizeDurationMinutes(task.durationMinutes)
+            if (preserveExistingDuration && existing == null) {
+                return@mutate snap
+            }
             val normalized = if (existing == null) {
                 // Creating a task must never mark it completed. Duration is 1h..4h in 1-hour increments.
+                val normalizedDuration = DailyPlannerTimerEngine.normalizeDurationMinutes(task.durationMinutes)
                 task.copy(
                     durationMinutes = normalizedDuration,
                     focusedSeconds = 0,
@@ -798,8 +805,13 @@ class DefaultPathRepository(
                 )
             } else {
                 val safeFocused = existing.focusedSeconds.coerceAtLeast(0)
+                val nextDuration = if (preserveExistingDuration) {
+                    existing.durationMinutes
+                } else {
+                    DailyPlannerTimerEngine.normalizeDurationMinutes(task.durationMinutes)
+                }
                 val draft = task.copy(
-                    durationMinutes = normalizedDuration,
+                    durationMinutes = nextDuration,
                     focusedSeconds = safeFocused,
                 )
                 val isDone = DailyPlannerTimerEngine.hasCompletedRequiredFocus(draft)
@@ -1304,7 +1316,6 @@ class DefaultPathRepository(
         if (hasFirebaseSession() && collabSync != null) {
             when (val remoteJoin = collabSync.joinClassroomByCode(normalized, user)) {
                 is PathResult.Success -> {
-                    coroutineContext[VoltSyncCollector]?.recordSuccess()
                     val joined = remoteJoin.value
                     mutate { snap ->
                         snap.copy(
@@ -1313,10 +1324,7 @@ class DefaultPathRepository(
                     }
                     return PathResult.Success(joined)
                 }
-                is PathResult.Error -> {
-                    if (!remoteJoin.isOffline) return remoteJoin
-                    coroutineContext[VoltSyncCollector]?.recordQueuedOffline(remoteJoin.message)
-                }
+                is PathResult.Error -> if (!remoteJoin.isOffline) return remoteJoin
             }
         }
         val validInvite = _snapshot.value.classroomInvitations.firstOrNull { it.code.equals(normalized, true) && !it.revoked }
@@ -1703,17 +1711,13 @@ class DefaultPathRepository(
         if (hasFirebaseSession() && collabSync != null) {
             when (val remoteRes = collabSync.joinGroupByCode(norm, user)) {
                 is PathResult.Success -> {
-                    coroutineContext[VoltSyncCollector]?.recordSuccess()
                     val joined = remoteRes.value
                     mutate { snap ->
                         snap.copy(groups = listOf(joined) + snap.groups.filterNot { it.id == joined.id })
                     }
                     return PathResult.Success(joined)
                 }
-                is PathResult.Error -> {
-                    if (!remoteRes.isOffline) return remoteRes
-                    coroutineContext[VoltSyncCollector]?.recordQueuedOffline(remoteRes.message)
-                }
+                is PathResult.Error -> if (!remoteRes.isOffline) return remoteRes
             }
         }
         val inv = _snapshot.value.groupInvitations.firstOrNull { it.code.equals(norm, true) && !it.revoked }
@@ -1825,44 +1829,22 @@ class DefaultPathRepository(
     }
 
     override suspend fun attachSmartMarkFile(assignmentId: String, role: String, fileName: String, mimeType: String, sizeBytes: Long, localPath: String?): PathResult<SmartMarkFileRecord> {
-        val u = _snapshot.value.currentUser ?: return PathResult.Error("Sign in required.")
-        if (u.role != UserRole.TEACHER) {
-            return PathResult.Error("Only teachers can attach SmartMark files.")
-        }
-        val assignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId }
-            ?: return PathResult.Error("Assignment not found.")
-        if (assignment.teacherId != u.id) {
-            return PathResult.Error("Only the assignment owner can attach SmartMark files.")
-        }
-        if (sizeBytes < 0L || sizeBytes > PathConstants.SMARTMARK_MAX_FILE_BYTES) {
-            return PathResult.Error("File exceeds the 10 MB SmartMark limit.")
-        }
-        val rawName = fileName.trim()
-        if (rawName.isEmpty() ||
-            Regex("^[a-zA-Z][a-zA-Z0-9+.-]*://").containsMatchIn(rawName) ||
-            rawName.contains(":") ||
-            rawName.contains("..")
-        ) {
-            return PathResult.Error("Invalid file name. URLs and path traversal are not allowed.")
-        }
-        val cleanName = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
-        if (cleanName.isEmpty() || cleanName == "." || cleanName == "..") {
-            return PathResult.Error("Invalid file name.")
-        }
-        val ext = cleanName.substringAfterLast('.', "").lowercase()
+        if (sizeBytes > PathConstants.SMARTMARK_MAX_FILE_BYTES) return PathResult.Error("File exceeds the 10 MB SmartMark limit.")
+        val ext = fileName.substringAfterLast('.', "").lowercase()
         if (ext.isNotEmpty() && ext !in PathConstants.SMARTMARK_ALLOWED_EXTENSIONS) {
             return PathResult.Error("Unsupported file type .$ext. Allowed: PDF, PNG, JPG, JPEG, DOC, DOCX.")
         }
-        val rec = SmartMarkFileRecord("smf_${uid()}", assignmentId, role, cleanName, mimeType, sizeBytes, localPath = localPath)
+        val rec = SmartMarkFileRecord("smf_${uid()}", assignmentId, role, fileName, mimeType, sizeBytes, localPath = localPath)
         mutate { snap ->
             snap.copy(
                 smartMarkFiles = listOf(rec) + snap.smartMarkFiles,
                 smartMarkAssignments = snap.smartMarkAssignments.map {
-                    if (it.id == assignmentId) it.copy(attachedFileNames = it.attachedFileNames + cleanName) else it
+                    if (it.id == assignmentId) it.copy(attachedFileNames = it.attachedFileNames + fileName) else it
                 },
             )
         }
-        if (hasFirebaseSession()) {
+        val ownsAssignment = _snapshot.value.smartMarkAssignments.firstOrNull { it.id == assignmentId }?.teacherId == _snapshot.value.currentUser?.id
+        if (hasFirebaseSession() && ownsAssignment) {
             syncOrEnqueue("smartmark_file", rec.id, "create") {
                 collabSync?.recordSmartMarkFileMetadata(rec) ?: PathResult.Success(Unit)
             }
@@ -2085,15 +2067,11 @@ class DefaultPathRepository(
         if (hasFirebaseSession() && collabSync != null) {
             when (val remoteRes = collabSync.approveParentInvite(code, u)) {
                 is PathResult.Success -> {
-                    coroutineContext[VoltSyncCollector]?.recordSuccess()
                     val link = remoteRes.value
                     mutate { snap -> snap.copy(parentLinks = listOf(link) + snap.parentLinks.filterNot { it.id == link.id }) }
                     return PathResult.Success(link)
                 }
-                is PathResult.Error -> {
-                    if (!remoteRes.isOffline) return remoteRes
-                    coroutineContext[VoltSyncCollector]?.recordQueuedOffline(remoteRes.message)
-                }
+                is PathResult.Error -> if (!remoteRes.isOffline) return remoteRes
             }
         }
         val inv = _snapshot.value.parentInvitations.firstOrNull { it.code.equals(code.trim(), true) } ?: return PathResult.Error("Invite code not found.")
@@ -2174,18 +2152,14 @@ class DefaultPathRepository(
             summaryText = "Weekly summary: $focusMin focus min · ${"%.0f".format(avgComp)}% task completion · ${"%.0f".format(avgMark)}% avg mark.",
         )
         if (hasFirebaseSession() && brokerClient.isConfigured) {
-            val idToken = firebaseIdTokenProvider()?.takeIf { it.isNotBlank() }
+            val idToken = GoogleCredentialHelper.currentIdToken()
             if (!idToken.isNullOrBlank()) {
                 when (val brokerRes = brokerClient.generateWeeklyParentReport(idToken, effectiveStudentId)) {
                     is PathResult.Success -> {
-                        coroutineContext[VoltSyncCollector]?.recordSuccess()
                         mutate { it.copy(parentWeeklyReports = listOf(brokerRes.value) + it.parentWeeklyReports.filterNot { r -> r.id == brokerRes.value.id }) }
                         return brokerRes
                     }
-                    is PathResult.Error -> {
-                        if (!brokerRes.isOffline) return brokerRes
-                        coroutineContext[VoltSyncCollector]?.recordQueuedOffline(brokerRes.message)
-                    }
+                    is PathResult.Error -> if (!brokerRes.isOffline) return brokerRes
                 }
             }
         }
@@ -2397,7 +2371,7 @@ class DefaultPathRepository(
             val consumesQuota = spec.consumesQuota
             val requiresInternet = consumesQuota
 
-            // Stage 2A/2B offline policy: all quota-consuming actions strictly require internet and server authorization.
+            // Stage 2A/2B offline policy: paid data-modifying actions strictly require internet.
             if (requiresInternet && networkAvailableProvider != null && !networkAvailableProvider.invoke()) {
                 _isOnline.value = false
                 return PathResult.Error(voltInternetRequiredMessage(lang), isOffline = true)
@@ -2502,11 +2476,19 @@ class DefaultPathRepository(
                     )
                 }
 
-                // Execute strictly using the server-verified canonical actionType and paramsJson
-                // while capturing real cloud write evidence for Stage 2D verification.
-                val syncCollector = VoltSyncCollector()
-                val execOutcome = withContext(syncCollector) {
-                    voltExecutor.execute(executingAction, snap, this@DefaultPathRepository, serverDate)
+                // Execute strictly using the server-verified canonical actionType and paramsJson.
+                val execOutcome = try {
+                    voltExecutor.execute(executingAction, snap, this, serverDate)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    PathResult.Error(
+                        t.message?.takeIf { it.isNotBlank() } ?: lang.tx(
+                            "Action failed unexpectedly (0 quota used).",
+                            "فشل الإجراء بشكل غير متوقع (0 رصيد مستخدم).",
+                            "L'action a échoué de façon inattendue (0 quota utilisé).",
+                        ),
+                    )
                 }
                 if (execOutcome is PathResult.Error) {
                     val failReport = brokerClient.completeVoltAction(
@@ -2515,9 +2497,6 @@ class DefaultPathRepository(
                         executionToken = claim.executionToken,
                         outcome = "failed",
                         failureReason = execOutcome.message,
-                        syncStatus = VoltSyncStatus.LOCAL_ONLY.toWireValue(),
-                        localVerified = false,
-                        cloudVerified = false,
                     )
                     when (failReport) {
                         is com.path.app.data.firebase.VoltBrokerResult.Success -> {
@@ -2534,9 +2513,6 @@ class DefaultPathRepository(
                                                     serverStatus = "failed",
                                                     executionToken = null,
                                                     confirmed = false,
-                                                    syncStatus = VoltSyncStatus.LOCAL_ONLY,
-                                                    localVerified = false,
-                                                    cloudVerified = false,
                                                 ),
                                             )
                                         } else m
@@ -2554,9 +2530,6 @@ class DefaultPathRepository(
                                                 pendingAction = executingAction.copy(
                                                     serverStatus = "reconciliation_required",
                                                     confirmed = false,
-                                                    syncStatus = VoltSyncStatus.RECONCILIATION_REQUIRED,
-                                                    localVerified = false,
-                                                    cloudVerified = false,
                                                 ),
                                             )
                                         } else m
@@ -2569,24 +2542,12 @@ class DefaultPathRepository(
                 }
 
                 val execRes = (execOutcome as PathResult.Success).value
-                val syncEvidence = syncCollector.snapshot()
-                val resolvedSyncStatus = VoltActionVerificationPolicy.resolveSyncStatus(
-                    actionType = claim.actionType,
-                    localVerified = execRes.localVerified,
-                    hasCloudSession = hasFirebaseSession(),
-                    snapshot = syncEvidence,
-                    overrideStatus = execRes.syncStatusOverride,
-                )
-                val cloudVerified = resolvedSyncStatus == VoltSyncStatus.SYNCED
-                val ledgerOutcome = if (execRes.localVerified) "succeeded" else "reconciliation_required"
                 val completeRes = brokerClient.completeVoltAction(
                     firebaseIdToken = activeToken,
                     actionId = claim.actionId,
                     executionToken = claim.executionToken,
-                    outcome = ledgerOutcome,
-                    syncStatus = resolvedSyncStatus.toWireValue(),
-                    localVerified = execRes.localVerified,
-                    cloudVerified = cloudVerified,
+                    outcome = "succeeded",
+                    localVerified = true,
                 )
                 return when (completeRes) {
                     is com.path.app.data.firebase.VoltBrokerResult.Success -> {
@@ -2595,19 +2556,13 @@ class DefaultPathRepository(
                         val resolvedDate = done.date.ifBlank { serverDate }
                         val resolvedUsed = done.countUsed
                         val charged = done.quotaConsumed
-                        val finalSyncStatus = VoltSyncStatus.fromWireValue(done.syncStatus) ?: resolvedSyncStatus
-                        val finalCloudVerified = finalSyncStatus == VoltSyncStatus.SYNCED && (done.cloudVerified ?: cloudVerified)
                         val updatedMsg = msg.copy(
                             pendingAction = executingAction.copy(
-                                confirmed = done.status == "succeeded",
+                                confirmed = true,
                                 serverStatus = done.status.ifBlank { "succeeded" },
                                 executionToken = null,
-                                syncStatus = finalSyncStatus,
-                                localVerified = execRes.localVerified,
-                                cloudVerified = finalCloudVerified,
-                                lastSyncError = syncEvidence.lastError,
                             ),
-                            mood = if (done.status == "succeeded") VoltMood.CELEBRATING else msg.mood,
+                            mood = VoltMood.CELEBRATING,
                         )
                         val usageRec = if (charged && !done.alreadyCompleted) {
                             VoltActionUsageRecord(
@@ -2626,16 +2581,12 @@ class DefaultPathRepository(
                                 voltMessages = cur.voltMessages.map { if (it.id == messageId) updatedMsg else it },
                             )
                         }
-                        if (hasFirebaseSession() &&
-                            claim.actionType != "clear_volt_history" &&
-                            _snapshot.value.voltMessages.any { it.id == messageId }
-                        ) {
+                        if (hasFirebaseSession()) {
                             val safeSyncMsg = updatedMsg.copy(pendingAction = updatedMsg.pendingAction?.copy(executionToken = null))
                             syncOrEnqueue("volt_message", safeSyncMsg.id, "upsert") {
                                 firestoreSync?.syncVoltMessageFull(safeSyncMsg) ?: PathResult.Success(Unit)
                             }
                         }
-                        val syncSuffix = VoltActionVerificationPolicy.localizedSyncSuffix(lang, finalSyncStatus)
                         val quotaSuffix = if (charged) {
                             lang.tx(
                                 " ($resolvedUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used).",
@@ -2647,12 +2598,9 @@ class DefaultPathRepository(
                         }
                         PathResult.Success(
                             VoltConfirmationOutcome(
-                                message = "${execRes.message}$syncSuffix$quotaSuffix",
+                                message = "${execRes.message}$quotaSuffix",
                                 navigationTarget = execRes.navigationTarget,
                                 consumesQuota = charged,
-                                syncStatus = finalSyncStatus,
-                                localVerified = execRes.localVerified,
-                                cloudVerified = finalCloudVerified,
                             ),
                         )
                     }
@@ -2669,10 +2617,6 @@ class DefaultPathRepository(
                                                 confirmed = false,
                                                 serverStatus = uncertainStatus,
                                                 executionToken = if (completeRes.isOffline) claim.executionToken else null,
-                                                syncStatus = VoltSyncStatus.RECONCILIATION_REQUIRED,
-                                                localVerified = execRes.localVerified,
-                                                cloudVerified = false,
-                                                lastSyncError = syncEvidence.lastError ?: completeRes.message,
                                             ),
                                         )
                                     } else m
@@ -2722,27 +2666,15 @@ class DefaultPathRepository(
                 }
             }
 
-            // Execute the validated, typed action FIRST while capturing real sync evidence.
-            val legacyCollector = VoltSyncCollector()
-            val execOutcome = withContext(legacyCollector) {
-                voltExecutor.execute(action, snap, this@DefaultPathRepository, effectiveDate)
-            }
+            // Execute the validated, typed action FIRST. Failed executions NEVER deduct quota.
+            val execOutcome = voltExecutor.execute(action, snap, this, effectiveDate)
             val execRes = when (execOutcome) {
                 is PathResult.Success -> execOutcome.value
                 is PathResult.Error -> return execOutcome
             }
-            val legacyEvidence = legacyCollector.snapshot()
-            val legacySyncStatus = VoltActionVerificationPolicy.resolveSyncStatus(
-                actionType = spec.actionType,
-                localVerified = execRes.localVerified,
-                hasCloudSession = hasFirebaseSession(),
-                snapshot = legacyEvidence,
-                overrideStatus = execRes.syncStatusOverride,
-            )
-            val legacyCloudVerified = legacySyncStatus == VoltSyncStatus.SYNCED
 
             // Deduct quota strictly AFTER successful execution, and only for quota-consuming actions.
-            val chargeQuota = consumesQuota && execRes.consumesQuota && execRes.localVerified
+            val chargeQuota = consumesQuota && execRes.consumesQuota
             var finalUsed = currentUsed
             if (chargeQuota) {
                 finalUsed = currentUsed + 1
@@ -2754,32 +2686,13 @@ class DefaultPathRepository(
                             finalUsed = qRes.value.countUsed
                         }
                         is PathResult.Error -> {
-                            if (qRes.isOffline) _isOnline.value = false
-                            // Mark reconciliation_required so retries never duplicate the already-applied local mutation.
-                            mutate { cur ->
-                                cur.copy(
-                                    voltMessages = cur.voltMessages.map { m ->
-                                        if (m.id == messageId && m.pendingAction != null) {
-                                            m.copy(
-                                                pendingAction = m.pendingAction.copy(
-                                                    confirmed = false,
-                                                    serverStatus = "reconciliation_required",
-                                                    syncStatus = VoltSyncStatus.RECONCILIATION_REQUIRED,
-                                                    localVerified = execRes.localVerified,
-                                                    cloudVerified = false,
-                                                    lastSyncError = qRes.message,
-                                                ),
-                                            )
-                                        } else m
-                                    },
-                                )
-                            }
                             if (qRes.isOffline) {
+                                _isOnline.value = false
                                 return PathResult.Error(
                                     lang.tx(
-                                        "Action applied locally, but connection dropped while recording quota. Do not re-run until status is verified.",
-                                        "تم تطبيق الإجراء محلياً، لكن انقطع الاتصال أثناء تسجيل الرصيد. لا تعِد التنفيذ قبل التحقق من الحالة.",
-                                        "Action appliquée localement, mais connexion perdue pendant le quota. Ne relancez pas avant vérification.",
+                                        "Connection dropped while recording daily action quota. Please reconnect and verify the result.",
+                                        "انقطع الاتصال أثناء تسجيل رصيد الإجراءات اليومي. يرجى إعادة الاتصال والتحقق من النتيجة.",
+                                        "Connexion interrompue pendant la validation du quota quotidien. Reconnectez-vous et vérifiez le résultat.",
                                     ),
                                     isOffline = true,
                                 )
@@ -2790,16 +2703,7 @@ class DefaultPathRepository(
                 }
             }
 
-            val updatedMsg = msg.copy(
-                pendingAction = action.copy(
-                    confirmed = execRes.localVerified,
-                    syncStatus = legacySyncStatus,
-                    localVerified = execRes.localVerified,
-                    cloudVerified = legacyCloudVerified,
-                    lastSyncError = legacyEvidence.lastError,
-                ),
-                mood = if (execRes.localVerified) VoltMood.CELEBRATING else msg.mood,
-            )
+            val updatedMsg = msg.copy(pendingAction = action.copy(confirmed = true), mood = VoltMood.CELEBRATING)
             val usageRec = if (chargeQuota) {
                 VoltActionUsageRecord("vau_${uid()}", snap.currentUser?.id ?: "local", effectiveDate, spec.actionType, finalUsed)
             } else null
@@ -2811,13 +2715,9 @@ class DefaultPathRepository(
                     voltMessages = cur.voltMessages.map { if (it.id == messageId) updatedMsg else it },
                 )
             }
-            if (hasFirebaseSession() &&
-                spec.actionType != "clear_volt_history" &&
-                _snapshot.value.voltMessages.any { it.id == messageId }
-            ) {
+            if (hasFirebaseSession()) {
                 syncOrEnqueue("volt_message", updatedMsg.id, "upsert") { firestoreSync?.syncVoltMessageFull(updatedMsg) ?: PathResult.Success(Unit) }
             }
-            val syncSuffix = VoltActionVerificationPolicy.localizedSyncSuffix(lang, legacySyncStatus)
             val quotaSuffix = if (chargeQuota) {
                 lang.tx(
                     " ($finalUsed/${PathConstants.VOLT_ACTION_DAILY_LIMIT} actions used).",
@@ -2829,12 +2729,9 @@ class DefaultPathRepository(
             }
             return PathResult.Success(
                 VoltConfirmationOutcome(
-                    message = "${execRes.message}$syncSuffix$quotaSuffix",
+                    message = "${execRes.message}$quotaSuffix",
                     navigationTarget = execRes.navigationTarget,
                     consumesQuota = chargeQuota,
-                    syncStatus = legacySyncStatus,
-                    localVerified = execRes.localVerified,
-                    cloudVerified = legacyCloudVerified,
                 ),
             )
         } finally {
@@ -2845,16 +2742,48 @@ class DefaultPathRepository(
     }
 
     override suspend fun cancelVoltPendingAction(messageId: String) {
-        val canCancel = voltConfirmMutex.withLock { messageId !in inFlightVoltActionIds }
-        if (!canCancel) return
+        cancelVoltPendingActionWithOutcome(messageId)
+    }
+
+    override suspend fun cancelVoltPendingActionWithOutcome(messageId: String): PathResult<String> {
         val snap = _snapshot.value
-        val msg = snap.voltMessages.firstOrNull { it.id == messageId } ?: return
-        val action = msg.pendingAction ?: return
-        if (action.confirmed) return
-        if (action.serverStatus in setOf("executing", "reconciliation_required", "succeeded")) return
+        val lang = snap.settings.language
+        val canCancel = voltConfirmMutex.withLock { messageId !in inFlightVoltActionIds }
+        if (!canCancel) {
+            return PathResult.Error(
+                lang.tx(
+                    "This action is currently executing and cannot be cancelled.",
+                    "هذا الإجراء قيد التنفيذ حالياً ولا يمكن إلغاؤه.",
+                    "Cette action est en cours d'exécution et ne peut pas être annulée.",
+                ),
+            )
+        }
+        val msg = snap.voltMessages.firstOrNull { it.id == messageId }
+            ?: return PathResult.Error(lang.tx("Action not found.", "تعذر العثور على الإجراء.", "Action introuvable."))
+        val action = msg.pendingAction
+            ?: return PathResult.Error(lang.tx("No pending action to cancel.", "لا يوجد إجراء معلق لإلغائه.", "Aucune action en attente à annuler."))
+        if (action.confirmed) {
+            return PathResult.Error(lang.tx("This action was already executed.", "تم تنفيذ هذا الإجراء بالفعل.", "Cette action a déjà été exécutée."))
+        }
+        if (action.serverStatus in setOf("executing", "reconciliation_required", "succeeded")) {
+            return PathResult.Error(
+                lang.tx(
+                    "This action can no longer be cancelled. Please check its status.",
+                    "لم يعد بالإمكان إلغاء هذا الإجراء. يرجى التحقق من حالته.",
+                    "Cette action ne peut plus être annulée. Veuillez vérifier son statut.",
+                ),
+            )
+        }
 
         if (action.serverManaged && hasFirebaseSession() && brokerClient.isConfigured) {
-            val idToken = firebaseIdTokenProvider()?.takeIf { it.isNotBlank() } ?: return
+            val idToken = firebaseIdTokenProvider()?.takeIf { it.isNotBlank() }
+                ?: return PathResult.Error(
+                    lang.tx(
+                        "Sign in required to cancel this action.",
+                        "يجب تسجيل الدخول لإلغاء هذا الإجراء.",
+                        "Connexion requise pour annuler cette action.",
+                    ),
+                )
             when (val res = brokerClient.cancelVoltAction(idToken, action.id)) {
                 is com.path.app.data.firebase.VoltBrokerResult.Success -> {
                     _isOnline.value = true
@@ -2862,7 +2791,14 @@ class DefaultPathRepository(
                 is com.path.app.data.firebase.VoltBrokerResult.Error -> {
                     if (res.isOffline) {
                         _isOnline.value = false
-                        return
+                        return PathResult.Error(
+                            lang.tx(
+                                "You're offline. Reconnect to cancel this action.",
+                                "أنت غير متصل. أعد الاتصال لإلغاء هذا الإجراء.",
+                                "Vous êtes hors ligne. Reconnectez-vous pour annuler cette action.",
+                            ),
+                            isOffline = true,
+                        )
                     }
                     when (res.errorCode) {
                         "ACTION_CANCELLED" -> Unit
@@ -2876,7 +2812,13 @@ class DefaultPathRepository(
                                     },
                                 )
                             }
-                            return
+                            return PathResult.Success(
+                                lang.tx(
+                                    "Action already expired (0 quota used).",
+                                    "انتهت صلاحية الإجراء بالفعل (0 رصيد مستخدم).",
+                                    "Action déjà expirée (0 quota utilisé).",
+                                ),
+                            )
                         }
                         "ACTION_IN_PROGRESS", "RECONCILIATION_REQUIRED", "ACTION_ALREADY_USED" -> {
                             val st = mapServerErrorToStatus(res.errorCode, res.actionStatus)
@@ -2891,9 +2833,25 @@ class DefaultPathRepository(
                                     )
                                 }
                             }
-                            return
+                            return PathResult.Error(
+                                res.message.ifBlank {
+                                    lang.tx(
+                                        "This action can no longer be cancelled.",
+                                        "لم يعد بالإمكان إلغاء هذا الإجراء.",
+                                        "Cette action ne peut plus être annulée.",
+                                    )
+                                },
+                            )
                         }
-                        else -> return
+                        else -> return PathResult.Error(
+                            res.message.ifBlank {
+                                lang.tx(
+                                    "Could not cancel this action. Please try again.",
+                                    "تعذر إلغاء هذا الإجراء. يرجى المحاولة مرة أخرى.",
+                                    "Impossible d'annuler cette action. Veuillez réessayer.",
+                                )
+                            },
+                        )
                     }
                 }
             }
@@ -2910,6 +2868,13 @@ class DefaultPathRepository(
         if (hasFirebaseSession()) updatedMsg?.let { m ->
             syncOrEnqueue("volt_message", m.id, "upsert") { firestoreSync?.syncVoltMessageFull(m) ?: PathResult.Success(Unit) }
         }
+        return PathResult.Success(
+            lang.tx(
+                "Action cancelled (0 quota used).",
+                "تم إلغاء الإجراء (0 رصيد مستخدم).",
+                "Action annulée (0 quota utilisé).",
+            ),
+        )
     }
 
     override suspend fun reconcileVoltAction(messageId: String): PathResult<VoltConfirmationOutcome> {
@@ -2936,21 +2901,11 @@ class DefaultPathRepository(
                 _isOnline.value = true
                 val remote = res.value
                 val terminal = remote.status in setOf("succeeded", "failed", "cancelled", "expired")
-                val resolvedSyncStatus = VoltSyncStatus.fromWireValue(remote.syncStatus) ?: when (remote.status) {
-                    "succeeded" -> action.syncStatus ?: VoltSyncStatus.LOCAL_ONLY
-                    "reconciliation_required", "executing" -> VoltSyncStatus.RECONCILIATION_REQUIRED
-                    else -> VoltSyncStatus.LOCAL_ONLY
-                }
-                val resolvedLocalVerified = remote.localVerified ?: (remote.status == "succeeded" || action.localVerified)
-                val resolvedCloudVerified = resolvedSyncStatus == VoltSyncStatus.SYNCED && (remote.cloudVerified ?: action.cloudVerified)
                 val updatedMsg = msg.copy(
                     pendingAction = action.copy(
                         serverStatus = remote.status,
                         confirmed = remote.status == "succeeded",
                         executionToken = if (terminal) null else action.executionToken,
-                        syncStatus = resolvedSyncStatus,
-                        localVerified = resolvedLocalVerified,
-                        cloudVerified = resolvedCloudVerified,
                     ),
                     mood = if (remote.status == "succeeded") VoltMood.CELEBRATING else msg.mood,
                 )
@@ -2961,10 +2916,7 @@ class DefaultPathRepository(
                         voltMessages = cur.voltMessages.map { if (it.id == messageId) updatedMsg else it },
                     )
                 }
-                if (terminal &&
-                    hasFirebaseSession() &&
-                    _snapshot.value.voltMessages.any { it.id == messageId }
-                ) {
+                if (terminal && hasFirebaseSession()) {
                     val safeSyncMsg = updatedMsg.copy(pendingAction = updatedMsg.pendingAction?.copy(executionToken = null))
                     syncOrEnqueue("volt_message", safeSyncMsg.id, "upsert") {
                         firestoreSync?.syncVoltMessageFull(safeSyncMsg) ?: PathResult.Success(Unit)
@@ -2975,7 +2927,7 @@ class DefaultPathRepository(
                         "Server confirmed this action succeeded.",
                         "أكد الخادم نجاح هذا الإجراء.",
                         "Le serveur a confirmé la réussite de cette action.",
-                    ) + VoltActionVerificationPolicy.localizedSyncSuffix(lang, resolvedSyncStatus)
+                    )
                     "failed" -> lang.tx(
                         "Server confirmed this action failed (0 quota used).",
                         "أكد الخادم فشل هذا الإجراء (0 من الرصيد مستخدم).",
@@ -3001,9 +2953,6 @@ class DefaultPathRepository(
                     VoltConfirmationOutcome(
                         message = message,
                         consumesQuota = remote.quotaConsumed,
-                        syncStatus = resolvedSyncStatus,
-                        localVerified = resolvedLocalVerified,
-                        cloudVerified = resolvedCloudVerified,
                     ),
                 )
             }
@@ -3073,37 +3022,11 @@ class DefaultPathRepository(
         }
 
     override suspend fun clearVoltHistory() {
-        clearVoltHistoryMutex.withLock {
-            val uid = firestoreSync?.activeUid()
-            val localIds = _snapshot.value.voltMessages.map { it.id }
-            val removedQueuedUpserts = if (uid != null && outbox != null) {
-                outbox.removeMatching { mut ->
-                    mut.ownerUid == uid && mut.entityType == "volt_message" && mut.action == "upsert"
-                }.map { it.entityId }
-            } else {
-                emptyList()
-            }
-            val ids = (localIds + removedQueuedUpserts).filter { it.isNotBlank() }.distinct()
-            if (localIds.isNotEmpty() || removedQueuedUpserts.isNotEmpty()) {
-                mutate { snap ->
-                    snap.copy(
-                        voltMessages = emptyList(),
-                        pendingSyncCount = if (uid != null && outbox != null) {
-                            snap.pendingSyncCount.coerceAtLeast(0)
-                        } else {
-                            snap.pendingSyncCount
-                        },
-                    )
-                }
-            }
-            if (uid != null && outbox != null && removedQueuedUpserts.isNotEmpty()) {
-                val count = outbox.pendingCount(uid)
-                mutate { it.copy(pendingSyncCount = count) }
-            }
-            if (hasFirebaseSession() && ids.isNotEmpty()) {
-                syncOrEnqueue("volt_clear", ids.joinToString(","), "delete") {
-                    firestoreSync?.clearVoltMessages(ids) ?: PathResult.Success(Unit)
-                }
+        val ids = _snapshot.value.voltMessages.map { it.id }
+        mutate { it.copy(voltMessages = emptyList()) }
+        if (hasFirebaseSession() && ids.isNotEmpty()) {
+            syncOrEnqueue("volt_clear", ids.joinToString(","), "delete") {
+                firestoreSync?.clearVoltMessages(ids) ?: PathResult.Success(Unit)
             }
         }
     }
@@ -3199,27 +3122,12 @@ class DefaultPathRepository(
                 val report = flushPendingOutbox()
                 pullCloudDataIntoLocal(uid)
                 _isOnline.value = report == null || report.retried == 0
-                if (report != null && report.permanentFailures > 0) {
-                    coroutineContext[VoltSyncCollector]?.recordPermanentFailure(
-                        "Cloud rejected ${report.permanentFailures} pending change(s).",
-                    )
-                    return PathResult.Error(
-                        "Cloud sync failed for ${report.permanentFailures} item(s). Check permissions or try again after signing in.",
-                    )
-                }
-                if (report != null && report.remaining > 0) {
-                    coroutineContext[VoltSyncCollector]?.recordQueuedOffline(
-                        "${report.remaining} offline item(s) waiting to retry.",
-                    )
-                    return PathResult.Success(
-                        "Synced partially with Firestore (${report.remaining} offline item(s) waiting to retry).",
-                    )
-                }
-                coroutineContext[VoltSyncCollector]?.recordSuccess()
-                val msg = if (report != null && report.succeeded > 0) {
-                    "Synced with Firestore (${report.succeeded} queued item(s) uploaded)."
-                } else {
-                    "Synced with Firebase Firestore (Spark)."
+                val msg = when {
+                    report != null && report.remaining > 0 ->
+                        "Synced with Firestore (${report.remaining} offline item(s) waiting to retry)."
+                    report != null && report.succeeded > 0 ->
+                        "Synced with Firestore (${report.succeeded} queued item(s) uploaded)."
+                    else -> "Synced with Firebase Firestore (Spark)."
                 }
                 return PathResult.Success(msg)
             }
@@ -3638,29 +3546,11 @@ class DefaultPathRepository(
         block: suspend () -> PathResult<*>,
     ) {
         val uid = firestoreSync?.activeUid() ?: return
-        val collector = coroutineContext[VoltSyncCollector]
         val res = block()
-        when (res) {
-            is PathResult.Success -> collector?.recordSuccess()
-            is PathResult.Error -> {
-                val classified = PathCloudSyncBridge.classifyResult(res)
-                val isPermanent = classified == MutationReplayOutcome.PERMANENT_FAILURE
-                outbox?.enqueue(
-                    ownerUid = uid,
-                    entityType = entityType,
-                    entityId = entityId,
-                    action = action,
-                    lastError = res.message,
-                    permanentFailure = isPermanent,
-                )
-                if (isPermanent) {
-                    collector?.recordPermanentFailure(res.message)
-                } else {
-                    collector?.recordQueuedOffline(res.message)
-                }
-                val count = outbox?.pendingCount(uid) ?: _snapshot.value.pendingSyncCount
-                mutate { it.copy(pendingSyncCount = count) }
-            }
+        if (res is PathResult.Error) {
+            outbox?.enqueue(uid, entityType, entityId, action, lastError = res.message)
+            val count = outbox?.pendingCount(uid) ?: _snapshot.value.pendingSyncCount
+            mutate { it.copy(pendingSyncCount = count) }
         }
     }
 

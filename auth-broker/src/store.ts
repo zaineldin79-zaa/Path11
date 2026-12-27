@@ -21,7 +21,7 @@ import {
   type VoltRole,
   type WeeklyReportResult,
 } from "./types.js";
-import { isActionAllowedForRole } from "./voltActions.js";
+import { hasValidRawTaskDurationToken, isActionAllowedForRole } from "./voltActions.js";
 import {
   canonicalizeParamsJson,
   computeVoltActionPayloadHash,
@@ -811,6 +811,9 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
     }
     const nowMs = input.nowMs ?? Date.now();
     const ttlMs = input.ttlMs ?? VOLT_PENDING_ACTION_TTL_MS;
+    if (!hasValidRawTaskDurationToken(input.paramsJson, input.actionType)) {
+      throw new Error("INVALID_CANONICAL_PARAMS");
+    }
     const canonicalParams = canonicalizeParamsJson(input.paramsJson);
     if (canonicalParams === null) {
       throw new Error("INVALID_CANONICAL_PARAMS");
@@ -964,6 +967,15 @@ export class FirestoreAuthBrokerStore implements AuthBrokerStore {
         };
       }
       if (input.paramsJson !== undefined) {
+        if (!hasValidRawTaskDurationToken(input.paramsJson, data.actionType)) {
+          return {
+            ok: false,
+            status: 409,
+            errorCode: "PAYLOAD_MISMATCH",
+            actionStatus: data.status,
+            error: "Action parameters contain an invalid task duration format.",
+          };
+        }
         const clientCanonicalParams = canonicalizeParamsJson(input.paramsJson);
         if (clientCanonicalParams === null || clientCanonicalParams !== storedCanonicalParams) {
           return {

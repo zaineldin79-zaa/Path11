@@ -18,7 +18,7 @@ object PathConstants {
     const val SMARTMARK_MAX_FILE_BYTES = 10L * 1024L * 1024L
     val SMARTMARK_ALLOWED_EXTENSIONS = setOf("pdf", "png", "jpg", "jpeg", "doc", "docx")
 
-    const val VOLT_ACTION_DAILY_LIMIT = 10
+    const val VOLT_ACTION_DAILY_LIMIT = 15
     const val VOLT_MAX_FILE_BYTES = 10L * 1024L * 1024L
     const val MAX_EXTRACTED_TEXT_CHARS = 40_000
     val VOLT_ALLOWED_EXTENSIONS = setOf("pdf", "png", "jpg", "jpeg", "webp", "txt", "docx")

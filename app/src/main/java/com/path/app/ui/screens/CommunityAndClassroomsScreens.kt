@@ -516,7 +516,8 @@ fun ClassroomDetailOverlay(snapshot: PathAppSnapshot, classroomId: String?, vm: 
                     }
                     items(cls.messages, key = { it.id }) { m ->
                         PathCard {
-                            Text("${m.senderName} (${m.senderRole.name})", color = PathPalette.Yellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                            val senderLabel = m.senderRole?.let { "${m.senderName} (${it.name})" } ?: m.senderName
+                            Text(senderLabel, color = PathPalette.Yellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
                             Text(m.text, color = colors.textPrimary, fontSize = 14.sp)
                         }
                     }

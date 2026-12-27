@@ -23,3 +23,6 @@ build/
 # Firebase CLI debug logs
 *-debug.log
 
+# Gradle and Kotlin build caches
+.gradle/
+.kotlin/

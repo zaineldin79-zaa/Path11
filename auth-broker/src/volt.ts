@@ -227,6 +227,7 @@ function buildSystemInstruction(params: {
     ? [
         "Authorized PATH action catalog for this role (use exact English snake_case actionType and valid JSON string in actionParamsJson; keep user-authored text values in the user's original language/script):",
         buildCompactActionCatalogPrompt(params.role),
+        "When the user asks for a supported PATH action and all required parameters are clear, set mode=\"action\", hasProposedAction=true, actionType, and actionParamsJson so PATH renders Preview, Cancel, and Confirm buttons. Never claim there is no Confirm button for a supported action.",
         "Rules: Never propose account deletion (delete_local_account_data), backup restore, or direct score/point/rank edits. Standalone Notes do not exist in PATH — only per-task notes and teacher SmartMark notes.",
       ].join("\n")
     : "No PATH action catalog was attached for this casual greeting turn. Reply warmly and naturally with hasProposedAction=false, mode=\"chat\".";

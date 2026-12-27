@@ -9,19 +9,19 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,11 +68,21 @@ fun VoltAssistantOverlay(
     var stagedAttachment by remember { mutableStateOf<VoltAttachmentMeta?>(null) }
     var stagedText by remember { mutableStateOf<String?>(null) }
     var attachmentNote by remember { mutableStateOf<String?>(null) }
-    var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     val today = com.path.app.data.repository.VoltActionCatalog.utcToday()
     val usedToday = if (snapshot.voltActionDate == today) snapshot.voltActionsUsedToday else 0
     val isOnline by vm.isOnline.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
+    val isThinking = ui.voltMood == VoltMood.THINKING
+    val canAttach = snapshot.currentUser?.role != UserRole.PARENT
+    val canSend = !isThinking && (draft.isNotBlank() || stagedAttachment != null)
+
+    LaunchedEffect(snapshot.voltMessages.size, isThinking) {
+        val total = snapshot.voltMessages.size + (if (isThinking) 1 else 0) + (if (snapshot.voltMessages.isEmpty()) 1 else 0)
+        if (total > 0) {
+            listState.animateScrollToItem(total - 1)
+        }
+    }
 
     // Real DocumentTextExtractor (DOCX XML / TXT / PDF fallback, max 10 MB, 40k char cap)
     val docPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -92,12 +102,20 @@ fun VoltAssistantOverlay(
 
     BackHandler { vm.closeOverlay() }
 
-    Column(
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.background)
-            .safeDrawingPadding(),
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {},
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .safeDrawingPadding(),
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -119,89 +137,72 @@ fun VoltAssistantOverlay(
                     )
                 }
             }
-            IconButton(
-                onClick = { showClearHistoryDialog = true },
-                enabled = snapshot.voltMessages.isNotEmpty() && !ui.isClearingVoltHistory,
-                modifier = Modifier.testTag("volt_clear_history_button"),
-            ) {
-                Icon(
-                    Icons.Default.DeleteSweep,
-                    contentDescription = lang.tx("Clear history", "مسح السجل", "Effacer l'historique"),
-                    tint = if (snapshot.voltMessages.isNotEmpty() && !ui.isClearingVoltHistory) colors.textMuted else colors.border,
-                )
+            IconButton(onClick = { scope.launch { vm.repository.clearVoltHistory() } }) {
+                Icon(Icons.Default.DeleteSweep, contentDescription = lang.tx("Clear history", "مسح السجل", "Effacer l'historique"), tint = colors.textMuted)
             }
         }
 
-        if (showClearHistoryDialog) {
-            val messageCount = snapshot.voltMessages.size
-            AlertDialog(
-                onDismissRequest = {
-                    if (!ui.isClearingVoltHistory) showClearHistoryDialog = false
-                },
-                containerColor = colors.surface,
-                titleContentColor = colors.textPrimary,
-                textContentColor = colors.textMuted,
-                title = {
-                    Text(
-                        lang.tx(
-                            "Clear VOLT History?",
-                            "مسح سجل محادثة VOLT؟",
-                            "Effacer l'historique VOLT ?",
-                        ),
-                        fontFamily = PathThemeTokens.displayFont,
-                        fontWeight = FontWeight.Bold,
+        ui.feedbackError?.let { msg ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.errorBg)
+                    .border(1.dp, colors.errorBorder, RoundedCornerShape(14.dp))
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                    .testTag("volt_feedback_error"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = msg,
+                    color = colors.errorText,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                )
+                IconButton(onClick = vm::dismissFeedback) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = lang.tx("Dismiss message", "إغلاق الرسالة", "Fermer le message"),
+                        tint = colors.errorText,
                     )
-                },
-                text = {
-                    Text(
-                        lang.tx(
-                            "This will permanently delete all $messageCount saved VOLT message(s) from this device and your synced history. This action cannot be undone.",
-                            "سيؤدي هذا إلى حذف جميع رسائل VOLT المحفوظة ($messageCount) نهائياً من هذا الجهاز ومن سجلك المتزامن. لا يمكن التراجع عن هذا الإجراء.",
-                            "Cela supprimera définitivement les $messageCount message(s) VOLT enregistrés de cet appareil et de votre historique synchronisé. Cette action est irréversible.",
-                        ),
-                        fontSize = 13.5.sp,
-                    )
-                },
-                confirmButton = {
-                    TextButton(
-                        enabled = !ui.isClearingVoltHistory,
-                        modifier = Modifier.testTag("volt_clear_history_confirm_button"),
-                        onClick = {
-                            if (!ui.isClearingVoltHistory) {
-                                showClearHistoryDialog = false
-                                vm.clearVoltHistory()
-                            }
-                        },
-                    ) {
-                        Text(
-                            lang.tx("Confirm", "تأكيد", "Confirmer"),
-                            color = colors.errorText,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                },
-                dismissButton = {
-                    TextButton(
-                        enabled = !ui.isClearingVoltHistory,
-                        modifier = Modifier.testTag("volt_clear_history_cancel_button"),
-                        onClick = { showClearHistoryDialog = false },
-                    ) {
-                        Text(
-                            lang.tx("Cancel", "إلغاء", "Annuler"),
-                            color = colors.textPrimary,
-                        )
-                    }
-                },
-            )
+                }
+            }
         }
-
-        ui.feedbackError?.let {
-            Box(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
-                PathErrorBanner(it)
+        ui.feedbackInfo?.let { msg ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surface)
+                    .border(1.dp, PathPalette.Yellow.copy(alpha = 0.7f), RoundedCornerShape(14.dp))
+                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+                    .testTag("volt_feedback_info"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = msg,
+                    color = colors.textPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.weight(1f).padding(vertical = 8.dp),
+                )
+                IconButton(onClick = vm::dismissFeedback) {
+                    Icon(
+                        Icons.Default.Close,
+                        contentDescription = lang.tx("Dismiss message", "إغلاق الرسالة", "Fermer le message"),
+                        tint = PathPalette.Yellow,
+                    )
+                }
             }
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -247,46 +248,9 @@ fun VoltAssistantOverlay(
                             PathBadge("📎 ${att.fileName} (${att.extractedCharCount} ch)", tone = if (isUser) PathPalette.Black else PathPalette.Yellow)
                         }
                         m.pendingAction?.let { act ->
-                            val status = act.serverStatus
+                            val status = act.serverStatus?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
                             if (act.confirmed || status == "succeeded") {
-                                val (badgeText, badgeTone) = when (act.syncStatus) {
-                                    VoltSyncStatus.SYNCED -> lang.tx(
-                                        "✓ Applied & synced",
-                                        "✓ تم التنفيذ والمزامنة",
-                                        "✓ Appliqué et synchronisé",
-                                    ) to colors.success
-                                    VoltSyncStatus.SYNC_PENDING -> lang.tx(
-                                        "✓ Applied locally — sync pending",
-                                        "✓ تم محلياً — المزامنة معلّقة",
-                                        "✓ Appliqué localement — synchro en attente",
-                                    ) to PathPalette.Yellow
-                                    VoltSyncStatus.SYNC_FAILED -> lang.tx(
-                                        "⚠ Applied locally — sync failed",
-                                        "⚠ تم محلياً — فشلت المزامنة",
-                                        "⚠ Appliqué localement — échec synchro",
-                                    ) to colors.errorText
-                                    VoltSyncStatus.VERIFICATION_PENDING -> lang.tx(
-                                        "⏳ Verification pending",
-                                        "⏳ التحقق قيد الانتظار",
-                                        "⏳ Vérification en attente",
-                                    ) to PathPalette.Yellow
-                                    VoltSyncStatus.LOCAL_ONLY -> lang.tx(
-                                        "✓ Applied locally",
-                                        "✓ تم التنفيذ محلياً",
-                                        "✓ Appliqué localement",
-                                    ) to colors.success
-                                    VoltSyncStatus.NOT_APPLICABLE -> lang.tx(
-                                        "✓ Done",
-                                        "✓ تم",
-                                        "✓ Terminé",
-                                    ) to colors.success
-                                    else -> lang.tx(
-                                        "✓ Action applied",
-                                        "تم التنفيذ",
-                                        "Action appliquée",
-                                    ) to colors.success
-                                }
-                                PathBadge(badgeText, tone = badgeTone)
+                                PathBadge("✓ ${lang.tx("Action applied", "تم التنفيذ", "Action appliquée")}", tone = colors.success)
                             } else if (status in setOf("expired", "cancelled", "failed")) {
                                 val badgeText = when (status) {
                                     "expired" -> lang.tx("Expired · 0 quota", "منتهي الصلاحية · 0 رصيد", "Expiré · 0 quota")
@@ -298,9 +262,8 @@ fun VoltAssistantOverlay(
                                 val preview = remember(act, snapshot, lang) {
                                     VoltActionPreviewBuilder.build(act, snapshot, lang)
                                 }
-                                val isInFlightHere = m.id in ui.inFlightVoltActionIds
-                                val isExecuting = isInFlightHere || status == "executing"
-                                val needsReconciliation = status == "reconciliation_required" || (status == "executing" && !isInFlightHere)
+                                val isExecuting = m.id in ui.inFlightVoltActionIds || status == "executing"
+                                val needsReconciliation = status == "reconciliation_required"
                                 val blockedOffline = preview.requiresInternet && !isOnline
 
                                 Column(
@@ -485,6 +448,32 @@ fun VoltAssistantOverlay(
                     }
                 }
             }
+            if (isThinking) {
+                item(key = "volt_thinking_indicator") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().testTag("volt_thinking_indicator"),
+                        horizontalArrangement = Arrangement.Start,
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(colors.surface)
+                                .border(1.dp, PathPalette.Yellow.copy(alpha = 0.5f), RoundedCornerShape(18.dp))
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            VoltMascot(mood = VoltMood.THINKING, size = 24.dp)
+                            Text(
+                                lang.tx("VOLT is thinking…", "VOLT يفكّر…", "VOLT réfléchit…"),
+                                color = colors.textMuted,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         Column(
@@ -505,8 +494,18 @@ fun VoltAssistantOverlay(
                 attachmentNote?.let { Text(it, color = colors.textMuted, fontSize = 11.sp) }
             }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                IconButton(onClick = { docPicker.launch(arrayOf("*/*")) }, modifier = Modifier.testTag("volt_attach_button")) {
-                    Icon(Icons.Default.AttachFile, contentDescription = lang.tx("Attach file", "إرفاق ملف", "Joindre un fichier"), tint = PathPalette.Yellow)
+                if (canAttach) {
+                    IconButton(
+                        onClick = { docPicker.launch(arrayOf("*/*")) },
+                        enabled = !isThinking,
+                        modifier = Modifier.testTag("volt_attach_button"),
+                    ) {
+                        Icon(
+                            Icons.Default.AttachFile,
+                            contentDescription = lang.tx("Attach file", "إرفاق ملف", "Joindre un fichier"),
+                            tint = if (isThinking) colors.textMuted else PathPalette.Yellow,
+                        )
+                    }
                 }
                 Box(Modifier.weight(1f)) {
                     PathTextField(
@@ -518,7 +517,9 @@ fun VoltAssistantOverlay(
                     )
                 }
                 IconButton(
+                    enabled = canSend,
                     onClick = {
+                        if (!canSend) return@IconButton
                         vm.sendVolt(draft, stagedAttachment, stagedText)
                         draft = ""
                         stagedAttachment = null
@@ -527,9 +528,14 @@ fun VoltAssistantOverlay(
                     },
                     modifier = Modifier.testTag("volt_send_button"),
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = lang.tx("Send", "إرسال", "Envoyer"), tint = PathPalette.Yellow)
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = lang.tx("Send", "إرسال", "Envoyer"),
+                        tint = if (canSend) PathPalette.Yellow else colors.textMuted,
+                    )
                 }
             }
+        }
         }
     }
 }

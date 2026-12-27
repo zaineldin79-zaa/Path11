@@ -246,7 +246,7 @@ export function generateUid(): string {
   return `usr_${crypto.randomBytes(12).toString("hex")}`;
 }
 
-export const VOLT_DAILY_ACTION_LIMIT = 10;
+export const VOLT_DAILY_ACTION_LIMIT = 15;
 export const FIRST_SUBMISSION_BONUS_POINTS = 10.0;
 export const LOW_MARK_THRESHOLD_PERCENT = 50.0;
 

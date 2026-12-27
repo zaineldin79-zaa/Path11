@@ -66,6 +66,7 @@ interface PathDataRepository {
 
     // Planner, Focus & Study Plans
     suspend fun upsertTask(task: PlannerTask)
+    suspend fun updateTaskPreservingDuration(task: PlannerTask) = upsertTask(task)
     suspend fun toggleTaskCompleted(taskId: String)
     suspend fun deleteTask(taskId: String)
     suspend fun dismissPlannerSuggestion(suggestionKey: String)
@@ -132,6 +133,10 @@ interface PathDataRepository {
             is PathResult.Error -> r
         }
     suspend fun cancelVoltPendingAction(messageId: String)
+    suspend fun cancelVoltPendingActionWithOutcome(messageId: String): PathResult<String> {
+        cancelVoltPendingAction(messageId)
+        return PathResult.Success("Action cancelled (0 quota used).")
+    }
     suspend fun reconcileVoltAction(messageId: String): PathResult<VoltConfirmationOutcome> =
         PathResult.Error("Action status reconciliation is unavailable.")
     suspend fun clearVoltHistory()

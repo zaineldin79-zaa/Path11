@@ -4,6 +4,8 @@ import com.path.app.data.firebase.FullPersonalRestore
 import com.path.app.data.firebase.PartialNotificationPreferences
 import com.path.app.data.firebase.PathAuthBrokerClient
 import com.path.app.data.firebase.PathCloudSyncBridge
+import com.path.app.data.firebase.PathFirestoreCollabRestorer
+import com.path.app.data.firebase.PathFirestoreCollabSync
 import com.path.app.data.local.LocalPathStore
 import com.path.app.data.remote.RenderPathGateway
 import com.path.app.data.repository.DefaultPathRepository
@@ -13,6 +15,8 @@ import com.path.app.data.repository.VoltActionPreviewBuilder
 import com.path.app.domain.model.*
 import com.path.app.domain.pathlock.PathLockPermissionStatus
 import com.path.app.domain.repository.PathResult
+import com.path.app.ui.state.AppScreen
+import com.path.app.ui.state.PathViewModel
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Rule
@@ -291,29 +295,66 @@ class Stage2CSecurityAndValidationTest {
     @Test
     fun taskDurationValidation_rejectsNegativeZeroMalformedAndOutOfRangeValues() = runBlocking {
         val student = UserProfile(id = "u_stu", username = "student", email = "s@path.test", fullName = "Student", role = UserRole.STUDENT)
-        val repo = newRepo(tempFolder.newFolder("durations"), PathAppSnapshot(currentUser = student))
+        val today = LocalDate.now().toString()
+        val legacyTask = PlannerTask("legacy_30", "u_stu", "Legacy Reading", scheduledDate = today, durationMinutes = 30)
+        val repo = newRepo(tempFolder.newFolder("durations"), PathAppSnapshot(currentUser = student, tasks = listOf(legacyTask)))
         repo.hydrate()
         val executor = VoltActionExecutor()
-        val today = LocalDate.now().toString()
 
         // Repository rejects negative, zero, and wildly unreasonable durations
         repo.upsertTask(PlannerTask("bad_neg", "u_stu", "Neg", scheduledDate = today, durationMinutes = -60))
         repo.upsertTask(PlannerTask("bad_zero", "u_stu", "Zero", scheduledDate = today, durationMinutes = 0))
         repo.upsertTask(PlannerTask("bad_huge", "u_stu", "Huge", scheduledDate = today, durationMinutes = 5000))
-        assertTrue(repo.snapshot.value.tasks.isEmpty())
+        assertEquals(listOf("legacy_30"), repo.snapshot.value.tasks.map { it.id })
 
-        // VOLT executor rejects invalid task durations without silent clamping
-        for (raw in listOf("-30", "0", "45", "90", "999", "\"abc\"", "120.5")) {
-            val res = executor.execute(
-                VoltPendingAction("dt_$raw", "create_task", "Bad", """{"title":"Bad","durationMinutes":$raw}"""),
+        // Omitted durationMinutes on create_task defaults to 60 minutes
+        val defaultCreate = executor.execute(
+            VoltPendingAction("def_60", "create_task", "Default Task", """{"title":"Default Task"}"""),
+            repo.snapshot.value,
+            repo,
+        )
+        assertTrue(defaultCreate is PathResult.Success)
+        assertEquals(60, repo.snapshot.value.tasks.first { it.title == "Default Task" }.durationMinutes)
+
+        // Exact same rejected JSON matrix as auth-broker broker.test.mjs
+        val rejectedJsonValues = listOf(
+            "20", "400", "-60", "-30", "0", "15", "30", "45", "90", "250", "9999",
+            "60.0", "120.00", "6e1", "6E1", "6.0e1", "120.5",
+            "\"60\"", "\"120\"", "\"180\"", "\"240\"", "\"60.0\"", "\"6e1\"", "\"0x3c\"", "\"+60\"", "\"abc\"", "\"\"",
+            "true", "false", "null", "{}", "[]",
+        )
+        for (raw in rejectedJsonValues) {
+            val createRes = executor.execute(
+                VoltPendingAction("dt_c_$raw", "create_task", "Bad", """{"title":"Bad","durationMinutes":$raw}"""),
                 repo.snapshot.value,
                 repo,
             )
-            assertTrue("Expected duration $raw to be rejected", res is PathResult.Error)
-        }
-        assertTrue(repo.snapshot.value.tasks.isEmpty())
+            assertTrue("Expected create_task duration $raw to be rejected", createRes is PathResult.Error)
 
-        // Valid 1h..4h increments succeed and match stored
+            val updateRes = executor.execute(
+                VoltPendingAction("dt_u_$raw", "update_task", "Bad Update", """{"taskId":"legacy_30","title":"Should Not Change","durationMinutes":$raw}"""),
+                repo.snapshot.value,
+                repo,
+            )
+            assertTrue("Expected update_task duration $raw to be rejected", updateRes is PathResult.Error)
+        }
+        // Failed updates must leave existing legacy task completely unchanged
+        val untouchedLegacy = repo.snapshot.value.tasks.first { it.id == "legacy_30" }
+        assertEquals("Legacy Reading", untouchedLegacy.title)
+        assertEquals(30, untouchedLegacy.durationMinutes)
+
+        // VOLT update_task omitting durationMinutes preserves legacy 30-min duration verbatim (no silent normalization!)
+        val renameLegacy = executor.execute(
+            VoltPendingAction("ren_leg", "update_task", "Rename", """{"taskId":"legacy_30","title":"Legacy Chapter 2"}"""),
+            repo.snapshot.value,
+            repo,
+        )
+        assertTrue(renameLegacy is PathResult.Success)
+        val renamedLegacy = repo.snapshot.value.tasks.first { it.id == "legacy_30" }
+        assertEquals("Legacy Chapter 2", renamedLegacy.title)
+        assertEquals(30, renamedLegacy.durationMinutes)
+
+        // Valid JSON integer 1h..4h increments succeed on both create_task and update_task
         for (mins in listOf(60, 120, 180, 240)) {
             val res = executor.execute(
                 VoltPendingAction("ok_$mins", "create_task", "Good $mins", """{"title":"Task $mins","durationMinutes":$mins}"""),
@@ -322,7 +363,77 @@ class Stage2CSecurityAndValidationTest {
             )
             assertTrue(res is PathResult.Success)
         }
-        assertEquals(listOf(60, 120, 180, 240), repo.snapshot.value.tasks.map { it.durationMinutes }.sorted())
+        assertEquals(
+            listOf(60, 120, 180, 240),
+            repo.snapshot.value.tasks.filter { it.title.startsWith("Task ") }.map { it.durationMinutes }.sorted(),
+        )
+
+        // Updating an existing task with a valid JSON integer duration updates cleanly
+        val validUpdate = executor.execute(
+            VoltPendingAction("upd_120", "update_task", "Set 120", """{"taskId":"legacy_30","durationMinutes":120}"""),
+            repo.snapshot.value,
+            repo,
+        )
+        assertTrue(validUpdate is PathResult.Success)
+        assertEquals(120, repo.snapshot.value.tasks.first { it.id == "legacy_30" }.durationMinutes)
+    }
+
+    @Test
+    fun stage2cCorrection_roleFallbacksFailClosedAcrossOnboardingClassroomsAndMessages() {
+        // Post-onboarding routing never enters MAIN_SHELL without a valid role
+        assertEquals(AppScreen.WELCOME, PathViewModel.resolvePostOnboardingScreen(null))
+        assertEquals(
+            AppScreen.ONBOARDING_ROLE,
+            PathViewModel.resolvePostOnboardingScreen(
+                UserProfile("u_no_role", "norole", "n@path.test", "No Role", role = null, onboardingCompleted = true),
+            ),
+        )
+        for (validRole in UserRole.entries) {
+            assertEquals(
+                AppScreen.MAIN_SHELL,
+                PathViewModel.resolvePostOnboardingScreen(
+                    UserProfile("u_${validRole.name}", "u", "u@path.test", "U", role = validRole, onboardingCompleted = true),
+                ),
+            )
+        }
+
+        // Strict Firestore role parser rejects missing/invalid/lowercase/whitespace values (never defaults to STUDENT)
+        assertEquals(UserRole.STUDENT, PathFirestoreCollabRestorer.parseStrictUserRole("STUDENT"))
+        assertEquals(UserRole.TEACHER, PathFirestoreCollabRestorer.parseStrictUserRole("TEACHER"))
+        assertEquals(UserRole.PARENT, PathFirestoreCollabRestorer.parseStrictUserRole("PARENT"))
+        for (bad in listOf(null, "", "   ", "student", "teacher", "STUDENT ", "ADMIN", "superuser")) {
+            assertNull("Expected role ${bad?.let { "\"$it\"" } ?: "null"} to be rejected", PathFirestoreCollabRestorer.parseStrictUserRole(bad))
+        }
+
+        // Legacy/malformed ClassroomMessage keeps message visible with nullable senderRole
+        val legacyMsg = ClassroomMessage(
+            id = "msg_legacy",
+            classroomId = "cls_1",
+            senderId = "u_old",
+            senderName = "Old Sender",
+            senderRole = PathFirestoreCollabRestorer.parseStrictUserRole(null),
+            text = "Welcome to class!",
+        )
+        assertNull(legacyMsg.senderRole)
+        assertEquals("Welcome to class!", legacyMsg.text)
+
+        // Classroom creator validation requires matching authenticated UID and TEACHER membership
+        val validTeacherMember = ClassroomMember("t_1", "teach", "Teacher One", UserRole.TEACHER, 0.0)
+        val studentMember = ClassroomMember("t_1", "teach", "Fake Teacher", UserRole.STUDENT, 0.0)
+        val baseCls = Classroom(
+            id = "cls_1",
+            name = "Math",
+            subject = "Math",
+            inviteCode = "ABC123",
+            teacherId = "t_1",
+            teacherName = "Teacher One",
+            members = listOf(validTeacherMember),
+        )
+        assertTrue(PathFirestoreCollabSync.validateClassroomCreator("t_1", baseCls) is PathResult.Success)
+        assertTrue(PathFirestoreCollabSync.validateClassroomCreator("", baseCls) is PathResult.Error)
+        assertTrue(PathFirestoreCollabSync.validateClassroomCreator("other_uid", baseCls) is PathResult.Error)
+        assertTrue(PathFirestoreCollabSync.validateClassroomCreator("t_1", baseCls.copy(members = emptyList())) is PathResult.Error)
+        assertTrue(PathFirestoreCollabSync.validateClassroomCreator("t_1", baseCls.copy(members = listOf(studentMember))) is PathResult.Error)
     }
 
     @Test

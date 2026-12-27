@@ -252,7 +252,7 @@ class VoltAiConfigurationTest {
             // Full chat history remains stored on device even though only the bounded window is sent to AI.
             assertEquals(totalChats * 2, repo.snapshot.value.voltMessages.size)
 
-            // Execute 10 successful actions; the 11th must be rejected by the daily limit.
+            // Execute 15 successful actions; the 16th must be rejected by the daily limit.
             repeat(PathConstants.VOLT_ACTION_DAILY_LIMIT) { idx ->
                 val sendRes = repo.sendVoltMessage("Task $idx") as PathResult.Success
                 val confirmRes = repo.confirmVoltPendingAction(sendRes.value.id)
@@ -334,7 +334,7 @@ class VoltAiConfigurationTest {
                         },
                         "createdAt": "2026-12-24T10:00:01Z"
                       },
-                      "actionQuota": { "used": 2, "limit": 10, "remaining": 8, "limitReached": false }
+                      "actionQuota": { "used": 2, "limit": 15, "remaining": 13, "limitReached": false }
                     }
                 """.trimIndent()
             }
@@ -411,7 +411,7 @@ class VoltAiConfigurationTest {
                     "action": $actionJson,
                     "createdAt": "2026-12-25T10:00:01Z"
                   },
-                  "actionQuota": { "used": 0, "limit": 10, "remaining": 10, "limitReached": false }
+                  "actionQuota": { "used": 0, "limit": 15, "remaining": 15, "limitReached": false }
                 }
             """.trimIndent()
             val bytes = body.toByteArray(Charsets.UTF_8)
@@ -679,5 +679,57 @@ class VoltAiConfigurationTest {
             server.stop(0)
         }
     }
-}
 
+    @Test
+    fun renderPathGateway_preservesValidPendingActionsAcrossJsonVariantsAndRejectsMissingLedgerId() = runBlocking {
+        val bodyRef = java.util.concurrent.atomic.AtomicReference("")
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/api/volt/chat") { ex ->
+            val bytes = bodyRef.get().toByteArray(Charsets.UTF_8)
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        server.start()
+        try {
+            val gw = RenderPathGateway(
+                baseUrl = "http://127.0.0.1:${server.address.port}",
+                voltBaseUrl = "http://127.0.0.1:${server.address.port}",
+            )
+            val req = VoltAiRequest("Create Physics task", emptyList(), language = AppLanguage.EN)
+            val studentSnap = PathAppSnapshot(
+                currentUser = UserProfile(
+                    id = "u_stu_1",
+                    fullName = "Student",
+                    username = "student1",
+                    role = UserRole.STUDENT,
+                ),
+            )
+
+            // 1) paramsJson sent as JSON object + actionId + uppercase PENDING status -> valid confirmable action
+            val validHash = "a".repeat(64)
+            bodyRef.set(
+                """{"assistantMessage":{"id":"vm_1","role":"assistant","mode":"action","content":"Ready to add task.","mood":"excited","action":{"actionId":"vact_real_123","actionType":"create_task","title":"Physics","summary":"Create task Physics","paramsJson":{"title":"Physics","durationMinutes":60},"sensitive":false,"consumesQuota":true,"payloadHash":"$validHash","status":"PENDING"}}}"""
+            )
+            val ok = gw.generateReply(req, "tok") as AiOutcome.Success
+            val pending = ok.data.pendingAction
+            assertNotNull(pending)
+            assertEquals("vact_real_123", pending!!.id)
+            assertEquals("pending", pending.serverStatus)
+            assertTrue(pending.serverManaged)
+            assertEquals(validHash, pending.payloadHash)
+            assertTrue(pending.paramsJson.contains("Physics"))
+            val preview = com.path.app.data.repository.VoltActionPreviewBuilder.build(pending, studentSnap, AppLanguage.EN)
+            assertTrue("Expected preview.canConfirm=true for valid create_task action", preview.canConfirm)
+
+            // 2) payloadHash present but id/actionId missing -> returns MALFORMED_OUTPUT instead of fabricating vact_srv
+            bodyRef.set(
+                """{"assistantMessage":{"id":"vm_2","role":"assistant","mode":"action","content":"Ready.","mood":"excited","action":{"actionType":"create_task","summary":"Create task","paramsJson":"{\"title\":\"NoId\"}","payloadHash":"$validHash","status":"pending"}}}"""
+            )
+            val missingId = gw.generateReply(req, "tok") as AiOutcome.Unavailable
+            assertEquals(com.path.app.domain.repository.VoltErrorKind.MALFORMED_OUTPUT, missingId.errorKind)
+        } finally {
+            server.stop(0)
+        }
+    }
+}

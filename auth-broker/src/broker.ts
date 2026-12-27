@@ -483,7 +483,7 @@ export function createBrokerServer(deps: BrokerDependencies): http.Server {
         return;
       }
 
-      // Server-enforced VOLT daily action limit (10/day on server UTC date) with role & action validation.
+      // Server-enforced VOLT daily action limit (15/day on server UTC date) with role & action validation.
       if (req.method === "POST" && path === "/api/volt/consume-action") {
         const rl = limiter.check("volt-action", clientKey);
         if (!rl.allowed) {

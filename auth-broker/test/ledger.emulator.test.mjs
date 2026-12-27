@@ -98,8 +98,8 @@ test("Firestore emulator: atomic confirm race, reservation cap at 10, idempotent
 
   // 2. Idempotent completion debits quota strictly once with receipt doc keyed by actionId
   const execToken = wins[0].executionToken;
-  const done1 = await store.completeVoltPendingAction({ uid, actionId: act1.actionId, executionToken: execToken, outcome: "succeeded", nowMs: fixedNow + 500 });
-  const done2 = await store.completeVoltPendingAction({ uid, actionId: act1.actionId, executionToken: execToken, outcome: "succeeded", nowMs: fixedNow + 600 });
+  const done1 = await store.completeVoltPendingAction({ uid, actionId: act1.actionId, executionToken: execToken, outcome: "succeeded", localVerified: true, nowMs: fixedNow + 500 });
+  const done2 = await store.completeVoltPendingAction({ uid, actionId: act1.actionId, executionToken: execToken, outcome: "succeeded", localVerified: true, nowMs: fixedNow + 600 });
   assert.equal(done1.ok, true);
   assert.equal(done1.quotaConsumed, true);
   assert.equal(done1.countUsed, 1);
@@ -169,12 +169,12 @@ test("Firestore emulator: atomic confirm race, reservation cap at 10, idempotent
   assert.equal(cancelRes.ok, true);
   assert.equal(cancelRes.quotaConsumed, false);
 
-  // 5. Concurrent quota reservation blocks 11th paid action when countUsed == 9
+  // 5. Concurrent quota reservation blocks 16th paid action when countUsed == 14
   await db.collection("users").doc(uid).collection("voltActionUsage").doc(serverDate).set({
     userId: uid,
     date: serverDate,
-    countUsed: 9,
-    limit: 10,
+    countUsed: 14,
+    limit: 15,
   });
   const slotA = await store.createVoltPendingAction({
     uid,
@@ -358,5 +358,43 @@ test("Firestore emulator (Stage 2C): strict role validation, teacher ownership, 
   });
   assert.equal(legitAward.ok, true);
   assert.equal(legitAward.studentId, studentMember);
+
+  // Stage 2C final parity: real store.ts rejects raw 60.0 and 6e1 duration tokens on create & confirm
+  for (const badRaw of ['{"title":"Math","durationMinutes":60.0}', '{"title":"Math","durationMinutes":6e1}']) {
+    await assert.rejects(
+      () =>
+        store.createVoltPendingAction({
+          uid: studentMember,
+          role: "student",
+          actionType: "create_task",
+          title: "Math",
+          summary: "Add task Math",
+          paramsJson: badRaw,
+          consumesQuota: true,
+          sensitive: false,
+        }),
+      /INVALID_CANONICAL_PARAMS/,
+    );
+  }
+  const okPending = await store.createVoltPendingAction({
+    uid: studentMember,
+    role: "student",
+    actionType: "create_task",
+    title: "Math",
+    summary: "Add task Math",
+    paramsJson: '{"title":"Math","durationMinutes":60}',
+    consumesQuota: true,
+    sensitive: false,
+  });
+  for (const badRaw of ['{"durationMinutes":60.0,"title":"Math"}', '{"durationMinutes":6e1,"title":"Math"}']) {
+    const res = await store.confirmVoltPendingAction({
+      uid: studentMember,
+      actionId: okPending.actionId,
+      payloadHash: okPending.payloadHash,
+      paramsJson: badRaw,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.errorCode, "PAYLOAD_MISMATCH");
+  }
 });
 

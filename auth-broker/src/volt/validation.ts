@@ -6,7 +6,7 @@ import {
   type VoltChatPendingAction,
   type VoltRole,
 } from "../types.ts";
-import { buildValidatedPendingActionWithReason } from "../voltActions.ts";
+import { buildValidatedPendingActionWithReason, recordRawDurationToken } from "../voltActions.ts";
 import { localizedVoltText } from "./errors.ts";
 
 const VALID_MOODS = new Set<VoltChatMood>([
@@ -75,7 +75,13 @@ export function parseGeminiStructuredOutput(rawText: string): StructuredParseRes
   if (!unfenced) return { ok: false, kind: "malformed" };
 
   try {
-    const parsed = JSON.parse(unfenced);
+    const reviver = function (this: unknown, key: string, value: unknown, context?: { source?: string }) {
+      if (key === "durationMinutes" && this && typeof this === "object") {
+        recordRawDurationToken(this, value, context);
+      }
+      return value;
+    };
+    const parsed = JSON.parse(unfenced, reviver as (this: unknown, key: string, value: unknown) => unknown);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
       return { ok: true, kind: "json", data: parsed as Record<string, unknown> };
     }

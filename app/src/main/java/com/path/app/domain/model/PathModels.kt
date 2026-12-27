@@ -214,7 +214,7 @@ data class ClassroomMessage(
     val classroomId: String,
     val senderId: String,
     val senderName: String,
-    val senderRole: UserRole,
+    val senderRole: UserRole? = null,
     val text: String,
     val attachmentName: String? = null,
     val createdAt: Long = System.currentTimeMillis(),

@@ -108,7 +108,7 @@ class VoltLedgerStage2BTest {
                 }
                 "/api/volt/actions/complete" -> {
                     completeCalls.incrementAndGet()
-                    200 to """{"ok":true,"alreadyCompleted":false,"actionId":"vact_111111111111111111111111","status":"succeeded","quotaConsumed":true,"date":"2026-12-26","countUsed":3,"limit":10,"quotaEventId":"vact_111111111111111111111111"}"""
+                    200 to """{"ok":true,"alreadyCompleted":false,"actionId":"vact_111111111111111111111111","status":"succeeded","quotaConsumed":true,"date":"2026-12-26","countUsed":3,"limit":15,"quotaEventId":"vact_111111111111111111111111"}"""
                 }
                 else -> 404 to """{"error":"not found"}"""
             }
@@ -316,7 +316,7 @@ class VoltLedgerStage2BTest {
                     200 to """{"ok":true,"actionId":"vact_666666666666666666666666","actionType":"delete_task","paramsJson":"{\"taskId\":\"missing_id\"}","payloadHash":"${"f".repeat(64)}","consumesQuota":true,"sensitive":true,"status":"executing","executionToken":"vexec_tok6","quotaDate":"2026-12-26","executionLeaseExpiresAtMs":9999999999999,"expiresAtMs":9999999999999}"""
                 "/api/volt/actions/complete" -> {
                     reportedOutcome = Json.parseToJsonElement(body).jsonObject["outcome"]?.jsonPrimitive?.content
-                    200 to """{"ok":true,"alreadyCompleted":false,"actionId":"vact_666666666666666666666666","status":"failed","quotaConsumed":false,"date":"2026-12-26","countUsed":0,"limit":10,"quotaEventId":null}"""
+                    200 to """{"ok":true,"alreadyCompleted":false,"actionId":"vact_666666666666666666666666","status":"failed","quotaConsumed":false,"date":"2026-12-26","countUsed":0,"limit":15,"quotaEventId":null}"""
                 }
                 else -> 404 to """{"error":"not found"}"""
             }
@@ -356,6 +356,55 @@ class VoltLedgerStage2BTest {
             assertEquals("failed", after.serverStatus)
             assertFalse(after.confirmed)
             assertNull(after.executionToken)
+            assertEquals(0, repo.snapshot.value.voltActionsUsedToday)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `cancelVoltPendingActionWithOutcome surfaces broker errors instead of swallowing and daily limit is 15`() = runBlocking {
+        assertEquals(15, com.path.app.domain.model.PathConstants.VOLT_ACTION_DAILY_LIMIT)
+        var mode = "server_error"
+        val (server, url) = startMockServer { path, _ ->
+            if (path == "/api/volt/actions/cancel") {
+                when (mode) {
+                    "server_error" -> 503 to """{"ok":false,"error":"temporary outage"}"""
+                    "ok" -> 200 to """{"ok":true,"alreadyCancelled":false,"actionId":"vact_777777777777777777777777","status":"cancelled","quotaConsumed":false}"""
+                    else -> 404 to """{"error":"not found"}"""
+                }
+            } else {
+                404 to """{"error":"not found"}"""
+            }
+        }
+        try {
+            val action = VoltPendingAction(
+                id = "vact_777777777777777777777777",
+                actionType = "create_task",
+                summary = "Cancel outcome test",
+                paramsJson = """{"title":"Cancel outcome test"}""",
+                consumesQuota = true,
+                payloadHash = "7".repeat(64),
+                serverStatus = "pending",
+                serverManaged = true,
+            )
+            val (_, repoNoToken) = newRepo("cancel_no_token", baseSnapshot(action), url, tokenProvider = { null })
+            repoNoToken.hydrate()
+            val noTokenRes = repoNoToken.cancelVoltPendingActionWithOutcome("msg_1")
+            assertTrue(noTokenRes is PathResult.Error)
+            assertEquals("pending", repoNoToken.snapshot.value.voltMessages.single().pendingAction?.serverStatus)
+
+            val (_, repo) = newRepo("cancel_outcome", baseSnapshot(action), url)
+            repo.hydrate()
+            val errRes = repo.cancelVoltPendingActionWithOutcome("msg_1")
+            assertTrue(errRes is PathResult.Error)
+            assertTrue((errRes as PathResult.Error).isOffline)
+            assertEquals("pending", repo.snapshot.value.voltMessages.single().pendingAction?.serverStatus)
+
+            mode = "ok"
+            val okRes = repo.cancelVoltPendingActionWithOutcome("msg_1")
+            assertTrue(okRes is PathResult.Success)
+            assertNull(repo.snapshot.value.voltMessages.single().pendingAction)
             assertEquals(0, repo.snapshot.value.voltActionsUsedToday)
         } finally {
             server.stop(0)

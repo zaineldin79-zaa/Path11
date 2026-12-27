@@ -10,7 +10,7 @@
     "test": "node --experimental-strip-types --test test/broker.test.mjs"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "firebase-admin": "^13.4.0"

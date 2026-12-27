@@ -59,7 +59,10 @@ export function assessConversationIntent(
   const clean = message.trim();
   const detectedLanguageHint = detectTurnLanguageHint(clean, "en");
 
-  if (!hasAttachment && PURE_CASUAL_GREETING_RE.test(clean)) {
+  const recentText = history.slice(-4).map((h) => h.content).join(" ");
+  const recentHadPath = FULL_PATH_RE.test(recentText) || LIGHT_PATH_RE.test(recentText);
+
+  if (!hasAttachment && !(history.length > 0 && recentHadPath) && PURE_CASUAL_GREETING_RE.test(clean)) {
     return {
       intent: "casual",
       contextTier: "none",
@@ -74,8 +77,6 @@ export function assessConversationIntent(
 
   // Check short recent turns so follow-ups ("do it", "yes", "add that", "make it 30 mins")
   // retain context and action catalog continuity.
-  const recentText = history.slice(-4).map((h) => h.content).join(" ");
-  const recentHadPath = FULL_PATH_RE.test(recentText) || LIGHT_PATH_RE.test(recentText);
   const looksLikeFollowUp = history.length > 0 && clean.split(/\s+/).length <= 10;
 
   if (mentionsActionCue || (looksLikeFollowUp && recentHadPath)) {

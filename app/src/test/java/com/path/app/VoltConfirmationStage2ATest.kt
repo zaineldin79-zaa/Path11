@@ -259,13 +259,13 @@ class VoltConfirmationStage2ATest {
         server.createContext("/api/volt/quota") { ex ->
             precheckCalls.incrementAndGet()
             Thread.sleep(150) // Keep first confirm in-flight while second tap arrives
-            val body = """{"date":"2026-12-26","countUsed":0,"limit":10,"remaining":10,"allowed":true}""".toByteArray()
+            val body = """{"date":"2026-12-26","countUsed":0,"limit":15,"remaining":15,"allowed":true}""".toByteArray()
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }
         server.createContext("/api/volt/consume-action") { ex ->
             val used = consumeCalls.incrementAndGet()
-            val body = """{"date":"2026-12-26","countUsed":$used,"limit":10,"remaining":${10 - used},"allowed":true}""".toByteArray()
+            val body = """{"date":"2026-12-26","countUsed":$used,"limit":15,"remaining":${15 - used},"allowed":true}""".toByteArray()
             ex.sendResponseHeaders(200, body.size.toLong())
             ex.responseBody.use { it.write(body) }
         }

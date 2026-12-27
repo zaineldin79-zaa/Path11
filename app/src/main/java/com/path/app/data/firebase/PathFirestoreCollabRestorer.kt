@@ -274,11 +274,12 @@ open class PathFirestoreCollabRestorer(private val context: Context) {
         val ref = cDoc.reference
 
         val members = runCatching { ref.collection("members").get().await().documents }.getOrDefault(emptyList()).mapNotNull { m ->
+            val memberRole = parseStrictUserRole(m.getString("role")) ?: return@mapNotNull null
             ClassroomMember(
                 userId = m.getString("userId") ?: m.id,
                 username = m.getString("username").orEmpty(),
                 fullName = m.getString("fullName").orEmpty(),
-                role = m.getString("role")?.let { runCatching { UserRole.valueOf(it) }.getOrNull() } ?: UserRole.STUDENT,
+                role = memberRole,
                 points = m.getDouble("points") ?: 0.0,
                 rank = (m.getLong("rank") ?: 1L).toInt(),
                 joinedAt = m.tsMs("joinedAt"),
@@ -290,7 +291,7 @@ open class PathFirestoreCollabRestorer(private val context: Context) {
                 classroomId = cDoc.id,
                 senderId = m.getString("senderId").orEmpty(),
                 senderName = m.getString("senderName").orEmpty(),
-                senderRole = m.getString("senderRole")?.let { runCatching { UserRole.valueOf(it) }.getOrNull() } ?: UserRole.STUDENT,
+                senderRole = parseStrictUserRole(m.getString("senderRole")),
                 text = m.getString("text").orEmpty(),
                 attachmentName = m.getString("attachmentName"),
                 createdAt = m.tsMs("createdAt"),
@@ -526,6 +527,18 @@ open class PathFirestoreCollabRestorer(private val context: Context) {
     private fun DocumentSnapshot.tsMs(field: String): Long =
         getTimestamp(field, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)?.toDate()?.time
             ?: System.currentTimeMillis()
+
+    internal companion object {
+        /**
+         * Strictly parses stored Firestore role values without defaulting missing/invalid entries to STUDENT.
+         */
+        internal fun parseStrictUserRole(raw: String?): UserRole? = when (raw) {
+            UserRole.STUDENT.name -> UserRole.STUDENT
+            UserRole.TEACHER.name -> UserRole.TEACHER
+            UserRole.PARENT.name -> UserRole.PARENT
+            else -> null
+        }
+    }
 }
 
 data class FullCollabRestore(

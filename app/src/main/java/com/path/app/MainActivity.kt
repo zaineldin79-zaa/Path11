@@ -12,6 +12,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -115,8 +116,20 @@ private fun PathRootApp(vm: PathViewModel) {
                 AppScreen.ONBOARDING_SCREEN_TIME_GUESS,
                 AppScreen.ONBOARDING_SCREEN_TIME_REVEAL -> OnboardingRouter(ui, snapshot, vm)
                 AppScreen.MAIN_SHELL -> androidx.compose.runtime.key(snapshot.currentUser?.id) {
-                    val role = snapshot.currentUser?.role ?: UserRole.STUDENT
-                    Box(modifier = Modifier.fillMaxSize()) {
+                    val currentUser = snapshot.currentUser
+                    val role = currentUser?.role
+                    if (currentUser == null) {
+                        LaunchedEffect(Unit) { vm.navigate(AppScreen.WELCOME) }
+                        WelcomeScreen(
+                            lang = s.language,
+                            onGetStarted = { vm.navigate(AppScreen.SIGNUP) },
+                            onLogin = { vm.navigate(AppScreen.LOGIN) },
+                        )
+                    } else if (role == null) {
+                        LaunchedEffect(currentUser.id) { vm.navigate(AppScreen.ONBOARDING_ROLE) }
+                        OnboardingRouter(ui.copy(screen = AppScreen.ONBOARDING_ROLE), snapshot, vm)
+                    } else {
+                        Box(modifier = Modifier.fillMaxSize()) {
                         when (role) {
                             UserRole.STUDENT -> when (ui.studentTab) {
                                 StudentNavTab.HOME -> StudentHomeScreen(snapshot, vm)
@@ -140,7 +153,7 @@ private fun PathRootApp(vm: PathViewModel) {
                             }
                         }
 
-                        // Floating 2D VOLT assistant launcher for Students, Teachers, and Parents
+                        // Floating 2D VOLT assistant launcher for all authenticated roles (role permissions enforced server + client side)
                         if (ui.overlay == SubOverlay.NONE) {
                             Box(
                                 modifier = Modifier
@@ -186,6 +199,7 @@ private fun PathRootApp(vm: PathViewModel) {
                                 )
                             }
                         }
+                    }
                     }
                 }
             }

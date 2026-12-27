@@ -8,6 +8,7 @@ import com.path.app.data.android.PathLockMonitor
 import com.path.app.data.android.PathLockPermissionHelper
 import com.path.app.data.android.PathSoundEngine
 import com.path.app.data.repository.VoltNavigationTargets
+import com.path.app.domain.i18n.tx
 import com.path.app.domain.model.*
 import com.path.app.domain.pathlock.PathLockHealth
 import com.path.app.domain.pathlock.PathLockPermissionStatus
@@ -481,18 +482,33 @@ class PathViewModel(
             else -> "skipped"
         }
         when (val r = repository.auth.completeOnboarding(status, actual, period)) {
-            is PathResult.Success -> _ui.value = _ui.value.copy(
-                screen = AppScreen.MAIN_SHELL,
-                studentTab = StudentNavTab.HOME,
-                teacherTab = TeacherNavTab.HOME,
-                parentTab = ParentNavTab.HOME,
-                feedbackError = null,
-            )
+            is PathResult.Success -> {
+                val targetScreen = resolvePostOnboardingScreen(r.value)
+                _ui.value = _ui.value.copy(
+                    screen = targetScreen,
+                    studentTab = StudentNavTab.HOME,
+                    teacherTab = TeacherNavTab.HOME,
+                    parentTab = ParentNavTab.HOME,
+                    feedbackError = if (targetScreen == AppScreen.ONBOARDING_ROLE) {
+                        repository.snapshot.value.settings.language.tx(
+                            "Please select your account role before continuing.",
+                            "يرجى اختيار نوع حسابك قبل المتابعة.",
+                            "Veuillez sélectionner votre rôle avant de continuer.",
+                        )
+                    } else null,
+                )
+            }
             is PathResult.Error -> _ui.value = _ui.value.copy(feedbackError = r.message)
         }
     }
 
     companion object {
+        internal fun resolvePostOnboardingScreen(user: UserProfile?): AppScreen = when {
+            user == null -> AppScreen.WELCOME
+            user.role == null -> AppScreen.ONBOARDING_ROLE
+            else -> AppScreen.MAIN_SHELL
+        }
+
         internal fun resolvePostAuthScreen(user: UserProfile?): AppScreen = when {
             user == null -> AppScreen.WELCOME
             user.onboardingCompleted && user.role != null -> AppScreen.MAIN_SHELL
@@ -578,9 +594,15 @@ class PathViewModel(
         }
     }
 
+    fun dismissFeedback() {
+        _ui.value = _ui.value.copy(feedbackError = null, feedbackInfo = null)
+    }
+
     fun sendVolt(text: String, attachment: VoltAttachmentMeta? = null, extractedText: String? = null) {
+        if (text.isBlank() && attachment == null) return
+        if (_ui.value.voltMood == VoltMood.THINKING) return
         viewModelScope.launch {
-            _ui.value = _ui.value.copy(voltMood = VoltMood.THINKING)
+            _ui.value = _ui.value.copy(voltMood = VoltMood.THINKING, feedbackError = null, feedbackInfo = null)
             val result = repository.sendVoltMessage(text, attachment, extractedText)
             _ui.value = when (result) {
                 is PathResult.Success -> _ui.value.copy(voltMood = result.value.mood, feedbackError = null)
@@ -594,6 +616,7 @@ class PathViewModel(
         _ui.value = _ui.value.copy(
             inFlightVoltActionIds = _ui.value.inFlightVoltActionIds + messageId,
             feedbackError = null,
+            feedbackInfo = null,
         )
         viewModelScope.launch {
             try {
@@ -626,7 +649,28 @@ class PathViewModel(
 
     fun cancelVoltAction(messageId: String) {
         if (messageId in _ui.value.inFlightVoltActionIds) return
-        viewModelScope.launch { repository.cancelVoltPendingAction(messageId) }
+        _ui.value = _ui.value.copy(
+            inFlightVoltActionIds = _ui.value.inFlightVoltActionIds + messageId,
+            feedbackError = null,
+            feedbackInfo = null,
+        )
+        viewModelScope.launch {
+            try {
+                when (val r = repository.cancelVoltPendingActionWithOutcome(messageId)) {
+                    is PathResult.Success -> _ui.value = _ui.value.copy(
+                        feedbackInfo = r.value,
+                        feedbackError = null,
+                    )
+                    is PathResult.Error -> _ui.value = _ui.value.copy(
+                        feedbackError = r.message,
+                    )
+                }
+            } finally {
+                _ui.value = _ui.value.copy(
+                    inFlightVoltActionIds = _ui.value.inFlightVoltActionIds - messageId,
+                )
+            }
+        }
     }
 
     fun clearVoltHistory() {

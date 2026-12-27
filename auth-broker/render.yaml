@@ -10,6 +10,8 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
       - key: FIRESTORE_DATABASE_ID
         value: ai-studio-android-path10-c9ce8a4e-c7d5-4125-9e19-4d1eff160499
       - key: FIREBASE_SERVICE_ACCOUNT_JSON

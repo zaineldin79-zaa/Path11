@@ -485,29 +485,45 @@ class RenderPathGateway(
                             },
                             errorKind = VoltErrorKind.EMPTY_RESPONSE,
                         )
-                    val pendingObj = assistantObj?.get("action")?.takeUnless { it is JsonNull }?.jsonObject
-                        ?: obj["pendingAction"]?.takeUnless { it is JsonNull }?.jsonObject
+                    val pendingObj = assistantObj?.get("action")?.takeUnless { it is JsonNull }?.let { it as? JsonObject }
+                        ?: obj["pendingAction"]?.takeUnless { it is JsonNull }?.let { it as? JsonObject }
                     val pending = pendingObj?.let { p ->
-                        val rawType = p["actionType"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                        val rawType = (p["actionType"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                         if (rawType.isEmpty()) return@let null
-                        val payloadHash = p["payloadHash"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-                        val expiresAtMs = p["expiresAtMs"]?.jsonPrimitive?.longOrNull
-                        val serverStatus = p["status"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        val payloadHash = (p["payloadHash"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        val serverActionId = (p["id"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                            ?: (p["actionId"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        if (payloadHash != null && serverActionId == null) {
+                            return@use AiOutcome.Unavailable(
+                                reason = when (request.language) {
+                                    AppLanguage.AR -> "وصلت استجابة غير مكتملة من خادم AI VOLT (معرّف الإجراء مفقود). يرجى المحاولة مرة أخرى."
+                                    AppLanguage.FR -> "Réponse incomplète du serveur AI VOLT (identifiant d'action manquant). Veuillez réessayer."
+                                    AppLanguage.EN -> "Received an incomplete pending action from the VOLT backend (missing action ID). Please try again."
+                                },
+                                errorKind = VoltErrorKind.MALFORMED_OUTPUT,
+                            )
+                        }
+                        val expiresAtMs = (p["expiresAtMs"] as? JsonPrimitive)?.longOrNull
+                        val serverStatus = (p["status"] as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+                        val titleText = (p["title"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                        val paramsJsonText = when (val rawParams = p["paramsJson"]) {
+                            is JsonObject -> rawParams.toString()
+                            is JsonPrimitive -> rawParams.contentOrNull?.takeIf { it.isNotBlank() }
+                            else -> null
+                        } ?: titleText ?: "{}"
                         VoltPendingAction(
-                            id = p["id"]?.jsonPrimitive?.contentOrNull ?: "vact_srv",
+                            id = serverActionId ?: "vact_srv",
                             actionType = rawType,
-                            summary = p["summary"]?.jsonPrimitive?.contentOrNull
-                                ?: p["title"]?.jsonPrimitive?.contentOrNull
+                            summary = (p["summary"] as? JsonPrimitive)?.contentOrNull
+                                ?: titleText
                                 ?: when (request.language) {
                                     AppLanguage.AR -> "تطبيق التغيير المقترح"
                                     AppLanguage.FR -> "Appliquer la modification proposée"
                                     AppLanguage.EN -> "Apply suggested change"
                                 },
-                            paramsJson = p["paramsJson"]?.jsonPrimitive?.contentOrNull
-                                ?: p["title"]?.jsonPrimitive?.contentOrNull
-                                ?: "{}",
-                            sensitive = p["sensitive"]?.jsonPrimitive?.booleanOrNull ?: false,
-                            consumesQuota = p["consumesQuota"]?.jsonPrimitive?.booleanOrNull ?: true,
+                            paramsJson = paramsJsonText,
+                            sensitive = (p["sensitive"] as? JsonPrimitive)?.booleanOrNull ?: false,
+                            consumesQuota = (p["consumesQuota"] as? JsonPrimitive)?.booleanOrNull ?: true,
                             payloadHash = payloadHash,
                             expiresAtMs = expiresAtMs,
                             serverStatus = serverStatus ?: if (payloadHash != null) "pending" else null,

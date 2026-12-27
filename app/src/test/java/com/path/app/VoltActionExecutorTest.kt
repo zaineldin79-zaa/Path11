@@ -354,7 +354,7 @@ class VoltActionExecutorTest {
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.createContext("/api/volt/quota") { ex ->
             val used = quotaUsed.get()
-            val body = """{"ok":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$used,"limit":10,"remaining":${10 - used}}"""
+            val body = """{"ok":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$used,"limit":15,"remaining":${15 - used}}"""
             val bytes = body.toByteArray()
             ex.responseHeaders.add("Content-Type", "application/json")
             ex.sendResponseHeaders(200, bytes.size.toLong())
@@ -363,7 +363,7 @@ class VoltActionExecutorTest {
         server.createContext("/api/volt/consume-action") { ex ->
             consumeCalls.incrementAndGet()
             val next = quotaUsed.incrementAndGet()
-            val body = """{"ok":true,"allowed":true,"consumed":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$next,"limit":10}"""
+            val body = """{"ok":true,"allowed":true,"consumed":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$next,"limit":15}"""
             val bytes = body.toByteArray()
             ex.responseHeaders.add("Content-Type", "application/json")
             ex.sendResponseHeaders(200, bytes.size.toLong())
@@ -405,19 +405,19 @@ class VoltActionExecutorTest {
             assertEquals(0, nonFbRepo.snapshot.value.voltActionsUsedToday)
             assertFalse(nonFbRepo.snapshot.value.voltMessages.first { it.id == failMsg.value.id }.pendingAction!!.confirmed)
 
-            // Verify broker-backed precheck blocks BEFORE mutating theme when 10/10 used
-            quotaUsed.set(10)
+            // Verify broker-backed precheck blocks BEFORE mutating theme when 15/15 used
+            quotaUsed.set(15)
             val precheckServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
             precheckServer.createContext("/api/volt/quota") { ex ->
                 val used = quotaUsed.get()
-                val body = """{"ok":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$used,"limit":10,"remaining":${10 - used}}"""
+                val body = """{"ok":true,"date":"${VoltActionCatalog.utcToday()}","countUsed":$used,"limit":15,"remaining":${15 - used}}"""
                 val bytes = body.toByteArray()
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, bytes.size.toLong())
                 ex.responseBody.use { it.write(bytes) }
             }
             precheckServer.createContext("/api/volt/chat") { ex ->
-                val body = """{"assistantMessage":{"id":"a_pre","role":"assistant","mode":"action","content":"Ready","mood":"excited","action":{"id":"p_pre","actionType":"set_theme","title":"Light","summary":"Light","paramsJson":"{\"themeMode\":\"LIGHT\"}","consumesQuota":true}},"actionQuota":{"used":9,"limit":10,"remaining":1,"limitReached":false,"date":"${VoltActionCatalog.utcToday()}"}}"""
+                val body = """{"assistantMessage":{"id":"a_pre","role":"assistant","mode":"action","content":"Ready","mood":"excited","action":{"id":"p_pre","actionType":"set_theme","title":"Light","summary":"Light","paramsJson":"{\"themeMode\":\"LIGHT\"}","consumesQuota":true}},"actionQuota":{"used":14,"limit":15,"remaining":1,"limitReached":false,"date":"${VoltActionCatalog.utcToday()}"}}"""
                 val bytes = body.toByteArray()
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(200, bytes.size.toLong())

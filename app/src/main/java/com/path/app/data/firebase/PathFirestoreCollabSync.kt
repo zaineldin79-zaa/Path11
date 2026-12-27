@@ -28,6 +28,12 @@ open class PathFirestoreCollabSync(private val context: Context) {
 
     open suspend fun createClassroom(cls: Classroom, inv: ClassroomInvitationRecord): PathResult<Unit> {
         val uid = activeUid() ?: return PathResult.Error("Sign in required.")
+        val creatorRole = when (val validation = validateClassroomCreator(uid, cls)) {
+            is PathResult.Success -> validation.value
+            is PathResult.Error -> return validation
+        }
+        val creatorMember = cls.members.firstOrNull { it.userId == uid }
+            ?: return PathResult.Error("Classroom creator membership record is required.")
         val code = inv.code.uppercase(Locale.ROOT)
         return runCollab("classrooms/${cls.id}", OperationType.CREATE) {
             val batch = db.batch()
@@ -50,9 +56,9 @@ open class PathFirestoreCollabSync(private val context: Context) {
                 clsRef.collection("members").document(uid),
                 mapOf(
                     "userId" to uid,
-                    "username" to cls.members.firstOrNull()?.username.orEmpty(),
+                    "username" to creatorMember.username,
                     "fullName" to cls.teacherName.take(100),
-                    "role" to (cls.members.firstOrNull()?.role?.name ?: UserRole.TEACHER.name),
+                    "role" to creatorRole.name,
                     "points" to 0.0,
                     "rank" to 1,
                     "joinedAt" to FieldValue.serverTimestamp(),
@@ -146,6 +152,7 @@ open class PathFirestoreCollabSync(private val context: Context) {
 
     open suspend fun sendClassroomMessage(msg: ClassroomMessage): PathResult<Unit> {
         val uid = activeUid() ?: return PathResult.Error("Sign in required.")
+        val senderRole = msg.senderRole ?: return PathResult.Error("Sender role is required to send classroom messages.")
         return runCollab("classrooms/${msg.classroomId}/messages/${msg.id}", OperationType.CREATE) {
             db.collection("classrooms").document(msg.classroomId)
                 .collection("messages").document(msg.id)
@@ -153,12 +160,26 @@ open class PathFirestoreCollabSync(private val context: Context) {
                     linkedMapOf<String, Any?>(
                         "senderId" to uid,
                         "senderName" to msg.senderName.take(100),
-                        "senderRole" to msg.senderRole.name,
+                        "senderRole" to senderRole.name,
                         "text" to msg.text.take(4000),
                         "attachmentName" to msg.attachmentName,
                         "createdAt" to FieldValue.serverTimestamp(),
                     ).filterValues { it != null },
                 ).await()
+        }
+    }
+
+    internal companion object {
+        internal fun validateClassroomCreator(uid: String, cls: Classroom): PathResult<UserRole> {
+            if (uid.isBlank() || cls.teacherId != uid) {
+                return PathResult.Error("Only the authenticated classroom teacher owner can create this classroom.")
+            }
+            val creator = cls.members.firstOrNull { it.userId == uid }
+                ?: return PathResult.Error("Classroom creator must be included as a TEACHER member.")
+            if (creator.role != UserRole.TEACHER) {
+                return PathResult.Error("Classroom creator membership role must be TEACHER.")
+            }
+            return PathResult.Success(UserRole.TEACHER)
         }
     }
 
